@@ -45,7 +45,7 @@ class FutuDaemonClient(Protocol):
 class EventArchive(Protocol):
     """Past trading days' analysis events (service/market/projection/analysis_event_archive.py)."""
 
-    def read(self, *, date_text: str, limit: int) -> Document: ...
+    def read(self, *, date_text: str, limit: int | None) -> Document: ...
 
 
 @runtime_checkable
@@ -68,8 +68,6 @@ class DayTradeLedger(Protocol):
     """The actual-account ledger's day-trade reads that the replay page lists (交易明細)."""
 
     def get_daytrade_history(self, *args: Any, **kwargs: Any) -> Any: ...
-
-    def get_daytrade_symbol_date_rows(self, *args: Any, **kwargs: Any) -> Any: ...
 
 
 @runtime_checkable

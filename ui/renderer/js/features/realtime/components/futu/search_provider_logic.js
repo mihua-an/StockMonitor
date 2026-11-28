@@ -4,6 +4,8 @@
 // page, which the watchlist is rebuilt from at every start -- so the box reaches every Futu product, not only the
 // listed ones, and what it added stays.
 
+import { matchesStock } from "../../../../core/stock_match.js";
+
 /**
  * @param {{ products: {code:string,name?:string}[], watchlist: {code:string,name?:string}[],
  *           replaceWatchlist: (items:{code:string,name:string}[]) => Promise<any>,
@@ -42,7 +44,7 @@ export function createFutuSearchProvider({ store, searchMaster, addToPage }) {
         console.warn("[futu search: security master] failed; showing listed products", error);
         rows = store.products
           .map((row) => ({ code: upper(row?.code), name: String(row?.name || "") }))
-          .filter((row) => row.code && (row.code.includes(query) || symbol(row.code).startsWith(query) || row.name.toUpperCase().includes(query)));
+          .filter((row) => row.code && matchesStock(row, query));
       }
       // The products already on the list first (marked 列表), then the rest of the master's matches.
       return rows

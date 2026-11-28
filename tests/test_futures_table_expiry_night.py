@@ -11,9 +11,10 @@ from datetime import date, datetime
 from types import SimpleNamespace
 
 from service.market.lifecycle.calendar import MarketSessionCalendar
-from service.market.reference.futures_contracts import rows_from_contracts
+from service.market.reference import futures_contracts
+from service.market.reference.futures_contracts import FuturesTable, contract_day, rows_from_contracts
 from service.market.shioaji import maintenance
-from service.market.shioaji.maintenance import MarketMaintenanceCoordinator, contract_day
+from service.market.shioaji.maintenance import MarketMaintenanceCoordinator
 
 
 def test_the_upcoming_trading_date_moves_on_at_15_00_and_never_goes_back() -> None:
@@ -68,3 +69,36 @@ def test_the_table_is_written_for_the_contract_day(monkeypatch) -> None:
     monkeypatch.setattr(maintenance, "process_market_layout", lambda: SimpleNamespace(shioaji_security_master="unused"))
     MarketMaintenanceCoordinator().refresh_connected(object(), day="2026-11-19")
     assert seen == {"today": date(2026, 11, 19)}
+
+
+def test_the_near_month_moves_on_at_15_00_before_the_table_is_rewritten(monkeypatch) -> None:
+    """The table on disk was written for 11-18 (it still holds the November months). From 15:00 every reader --
+    the 期貨 picker (subscription_ops), the background list (background_demand) and TXFR1 (session._txf_month) --
+    takes December as the near month, without waiting for the refresh to rewrite the table."""
+    from service.market.reference import background_demand, subscription_ops
+
+    contracts = [_contract("TXFK6", "202611", "2026-11-18"), _contract("TXFL6", "202612", "2026-12-16"),
+                 _contract("CDFK6", "202611", "2026-11-18", root="CDF"), _contract("CDFL6", "202612", "2026-12-16", root="CDF")]
+    written = FuturesTable(rows_from_contracts(contracts, today=date(2026, 11, 18))[0])
+    monkeypatch.setattr(futures_contracts, "load_table", lambda path: written)
+    monkeypatch.setattr(futures_contracts, "default_path", lambda: "unused")
+    clock = {"now": datetime(2026, 11, 18, 14, 59)}
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return clock["now"]
+
+    monkeypatch.setattr(futures_contracts, "datetime", Clock)
+    setting = {"on": True, "trade": True, "orderbook": True, "months": []}
+    assert futures_contracts.current_table().near_month("TXF").code == "TXFK6"
+    clock["now"] = datetime(2026, 11, 18, 15, 0)
+    table = futures_contracts.current_table()
+    assert table.trading_date == "2026-11-19"
+    assert table.near_month("TXF").code == "TXFL6" and table.near_month("CDF").code == "CDFL6"
+    assert subscription_ops._near_month(table, "TXF") == "202612"
+    assert [i["code"] for i in background_demand.futures_items(table, "CDF", setting)] == ["CDF202612"]
+    assert "TXF202611" not in table.by_symbol, "the expired month is not subscribable on the night"
+    # A reader holding the night's table still answers for the day session it is asked about.
+    assert table.on("2026-11-18").near_month("TXF").code == "TXFK6"
+    assert table.on("2026-11-19").near_month("TXF").code == "TXFL6"

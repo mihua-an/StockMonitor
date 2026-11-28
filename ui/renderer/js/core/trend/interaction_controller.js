@@ -164,7 +164,7 @@ function fillCard(canvas, state, chart, point) {
   const identity = seriesIdentity(canvas, chart);
   const { price, change, pct } = changeOf(point, chart);
   const move = change > 0 ? "up" : change < 0 ? "down" : "flat";
-  const moveClass = `trend-lookup-${move}`;
+  const moveClass = `price-${move}`;
   const view = state.cardView || (state.cardView = buildCard(state.card));
   setText(view.name, identity?.name || "走勢");
   setText(view.code, identity?.code || "");

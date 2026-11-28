@@ -81,7 +81,8 @@ def test_each_days_part_in_the_models(tmp_path, monkeypatch):
               "dataset": {"dataset_id": "ods-1"}}
     monkeypatch.setattr(training_application.training_job, "latest_run_report", lambda: report)
     monkeypatch.setattr(training_application.TrainingApplication, "today",
-                        lambda self: {"window": {"trained_dates": ["2026-11-20", "2026-11-23"], "test_only_dates": ["2026-11-18"]}})
+                        lambda self: {"trading_date": "2026-11-29", "is_trading_day": False,
+                                      "window": {"trained_dates": ["2026-11-20", "2026-11-23"], "test_only_dates": ["2026-11-18"]}})
     monkeypatch.setattr(training_application.TrainingApplication, "_dataset", staticmethod(
         lambda report, minutes: {"shards": [{"trading_date": "2026-11-19", "samples": 93412}]}))
     by_date = {"2026-11-19": {"samples": 10, "positives": 3, "called": 2, "hits": 1}}
@@ -89,7 +90,10 @@ def test_each_days_part_in_the_models(tmp_path, monkeypatch):
              "3m_down": {"champion": "older", "validation": {}}, "5m_up": {"champion": None, "validation": None}}
     app = training_application.TrainingApplication(training_application.TrainingDependencies(
         registry=lambda: _Dirs(slots, tmp_path), worker_status=lambda: None, enabled_minutes=lambda: (3,)))
-    days = app.days()["days"]
+    answer = app.days()
+    # 資料中心's 今天: the date and whether it trades, one pair from the same clock.
+    assert (answer["trading_date"], answer["is_trading_day"]) == ("2026-11-29", False)
+    days = answer["days"]
     assert days["2026-11-19"] == {"use": "train", "next": None, "samples": 93412, "models": [{"key": "3m_up", **by_date["2026-11-19"]}]}
     assert (days["2026-11-18"]["use"], days["2026-11-18"]["next"]) == ("test", "test")
     assert (days["2026-11-20"]["use"], days["2026-11-20"]["next"]) == ("validation", "train")

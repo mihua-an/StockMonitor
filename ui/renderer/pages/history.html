@@ -1,7 +1,7 @@
 <div class="history-replay-layout">
   <!-- 八個功能是一個可拖曳的工作區（core/tree_workspace.js、features/history/pane_defaults.js）；商品列固定在上排右邊。 -->
   <div class="history-workspace">
-    <aside class="history-stock-sidebar">
+    <aside class="history-stock-sidebar dashboard-card">
       <!-- 留給「資料｜事件｜回放」（pages/data_center.html），它固定在這裡。 -->
       <div class="history-stock-head"></div>
       <div id="historyStockList" class="history-stock-list" role="listbox" aria-label="當日股票清單"></div>
@@ -12,7 +12,7 @@
 
   <!-- 播放列（components/replay-bar.css，與帳務配對回放同一個元件）：« ‹ 播放 › » ↺、目前的時:分:秒、
        時間條（第一筆到最後一筆成交，秒）、速度。 -->
-  <div class="history-timeline-panel panel replay-bar">
+  <div class="history-timeline-panel replay-bar">
     <div class="replay-bar-transport">
       <button data-history-shift="-30" type="button" aria-label="往回 30 秒"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 6L3 12l9 6zM21 6l-9 6 9 6z"/></svg></button>
       <button data-history-shift="-5" type="button" aria-label="往回 5 秒"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M16 6l-9 6 9 6z"/></svg></button>

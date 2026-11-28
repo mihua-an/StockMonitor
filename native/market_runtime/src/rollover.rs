@@ -728,12 +728,7 @@ pub fn coverage_partition(calendar: &TradingCalendar, us: &TradingCalendar, sour
 /// minute starts: [540, 810] is 09:00 through the 13:30 minute). Not hard-coded: a stock whose close is delayed still
 /// prints after 13:30:00, and the minute the file names is the one the screens and the stored session share.
 fn equity_span() -> (i32, i32) {
-    let key = crate::calendar::CalKey { source: "shioaji", market: "STK", session: None, date: None };
-    let segments = trading_sessions().segments(key);
-    // The bundled file is parsed at build time and a market it does not name reads the unknown-market session, so
-    // there is always a segment.
-    let first = segments.iter().map(|s| s.start).min().expect("a calendar market always has a segment");
-    (first, segments.iter().map(|s| s.end).max().expect("a calendar market always has a segment"))
+    (crate::state::stock_open_minute(), crate::state::stock_close_minute())
 }
 
 /// The Shioaji stock session the screens show at `now_ns` (they read it from A, not from
@@ -757,16 +752,10 @@ pub fn equity_session(calendar: &TradingCalendar, opened: &Opened, now_ns: i64) 
                             "awaiting_open": awaiting_open}))
 }
 
-/// config/trading_sessions.json, parsed once: the session windows the screens' session identities name.
-fn trading_sessions() -> &'static crate::calendar::Calendar {
-    static SESSIONS: std::sync::OnceLock<crate::calendar::Calendar> = std::sync::OnceLock::new();
-    SESSIONS.get_or_init(crate::calendar::Calendar::default)
-}
-
 /// First and last trading minute (inclusive minute starts) of a Shioaji FUT session's partition.
 fn futures_span(session: &str) -> Option<(i32, i32)> {
     let key = crate::calendar::CalKey { source: "shioaji", market: "FUT", session: Some(session), date: None };
-    let segments = trading_sessions().segments(key);
+    let segments = crate::calendar::Calendar::bundled().segments(key);
     Some((segments.iter().map(|s| s.start).min()?, segments.iter().map(|s| s.end).max()?))
 }
 

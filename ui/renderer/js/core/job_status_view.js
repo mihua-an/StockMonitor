@@ -114,7 +114,7 @@ export function phasePip(phases, phase, figures, left) {
   const marks = phases.map((name, index) => `<span class="job-log-phase${index < at ? " done" : index === at ? " now" : ""}">${name}</span>`).join("");
   const pct = Math.floor(fraction * 100);
   return `<div class="job-log-pip"><div class="job-log-phases">${marks}</div>`
-    + `<div class="job-log-bar-line"><span>${phase}</span><span class="job-log-bar"><i style="width:${pct}%"></i></span>`
+    + `<div class="job-log-bar-line"><span>${phase}</span><span class="job-bar"><i class="job-bar-fill" style="width:${pct}%"></i></span>`
     + `<span class="job-log-figs"><b>${pct}%</b>  ${compactCount(done)}/${compactCount(total)}  ${rate === null ? "--" : `${compactCount(rate)}/s`}`
     + `  ${clockSpan(seconds)}  eta ${left == null ? "--" : clockSpan(left)}</span></div></div>`;
 }

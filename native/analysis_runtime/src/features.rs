@@ -39,6 +39,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
+use market_runtime::calendar::{Calendar, Segment};
 use market_runtime::event::{partition_local_minute, MarketEvent, Payload, COVERAGE_CONTROL, COVERAGE_SUBSCRIBED, PRICE_SCALE};
 use market_runtime::state::Reference;
 use serde::{Deserialize, Serialize};
@@ -54,13 +55,28 @@ pub const FOLD_VERSION: &str = "single-fold-3";
 /// The book per minute kept for the book_flow windows (the longest window plus its margin).
 const KEEP_BOOK_MINUTES: i32 = 64;
 const WARMUP_MINUTES: i32 = 5;
-/// 09:00, the TWSE continuous session's first minute: no window reaches before it.
-const SESSION_OPEN: i32 = 540;
-/// 13:30, the closing auction's minute.
-const CLOSING_AUCTION: i32 = 810;
-/// 13:25: from here the book is the closing auction's.
-const CLOSING_BOOK: i32 = 805;
 const WINDOWS: [i32; 7] = [1, 3, 5, 10, 15, 30, 60];
+
+/// The TW stock day session the features are defined on (config/trading_sessions.json `shioaji|STK` DAY), from the
+/// bundled calendar: its hours are the calendar's, never a copy of them.
+pub(crate) fn stock_day() -> &'static Segment {
+    Calendar::bundled().session("shioaji", "STK", "DAY").expect("the bundled calendar names shioaji|STK DAY")
+}
+
+/// 09:00, the continuous session's first minute: no window reaches before it.
+fn session_open() -> i32 {
+    stock_day().start
+}
+
+/// 13:30, the closing auction's minute.
+fn closing_auction() -> i32 {
+    stock_day().end
+}
+
+/// 13:25: from here the book is the closing auction's.
+fn closing_book() -> i32 {
+    stock_day().last_continuous() + 1
+}
 const STD_WINDOWS: [i32; 5] = [5, 10, 15, 30, 60];
 /// One print of at least this many lots is large (the user's single-print 大單 threshold), under SMALL_LOTS small.
 const LARGE_LOTS: f64 = 50.0;
@@ -794,7 +810,7 @@ fn apply(event: &MarketEvent, state: &mut KeyState, scope: &mut ScopeState) -> E
     let (minute, units, volume, side, kind) = match &event.payload {
         Payload::OrderBook { bids, asks, simtrade } => {
             let minute = clock_minute(event.exchange_ts_ns);
-            if *simtrade && (SESSION_OPEN..CLOSING_BOOK).contains(&minute) {
+            if *simtrade && (session_open()..closing_book()).contains(&minute) {
                 state.intraday_auction = true;
             }
             if !event.flags.backfill {
@@ -837,7 +853,7 @@ fn apply(event: &MarketEvent, state: &mut KeyState, scope: &mut ScopeState) -> E
             if *auction {
                 state.session.auction_volume += *volume;
                 state.session.auction_amount += *amount;
-                if *minute != SESSION_OPEN && *minute < CLOSING_AUCTION {
+                if *minute != session_open() && *minute < closing_auction() {
                     state.intraday_auction = true;
                 }
                 return Effect::None;
@@ -990,9 +1006,9 @@ fn apply(event: &MarketEvent, state: &mut KeyState, scope: &mut ScopeState) -> E
 /// how often this runs is cost only: a snapshot folds whatever is still ahead of the cursor.
 fn advance_day(day: &mut DayMinutes, state: &KeyState, scope: &ScopeState) {
     let Some(last) = scope.clock.map(|c| c - 1) else { return };
-    let from = day.upto.map_or(SESSION_OPEN, |u| (u + 1).max(SESSION_OPEN));
+    let from = day.upto.map_or(session_open(), |u| (u + 1).max(session_open()));
     for m in from..=last {
-        if m > SESSION_OPEN && usable(status(state, scope, m)) && usable(status(state, scope, m - 1)) {
+        if m > session_open() && usable(status(state, scope, m)) && usable(status(state, scope, m - 1)) {
             if let (Some(c1), Some(c0)) = (close_at(state, scope, m), close_at(state, scope, m - 1)) {
                 if c0 > 0.0 {
                     let r = c1 / c0 - 1.0;
@@ -1035,7 +1051,7 @@ fn usable(s: Status) -> bool {
 }
 
 fn window_ok(state: &KeyState, scope: &ScopeState, first: i32, last: i32) -> bool {
-    first >= SESSION_OPEN && (first..=last).all(|m| usable(status(state, scope, m)))
+    first >= session_open() && (first..=last).all(|m| usable(status(state, scope, m)))
 }
 
 /// close(L) / close(L - n) - 1, both minutes inside the session and every minute between usable.
@@ -1155,7 +1171,7 @@ fn evaluate(state: &KeyState, scope: &ScopeState, refs: &Refs) -> FeatureSnapsho
     advance_day(&mut day_minutes, state, scope);
     let lp = opt(state.last_price);
     let distance = |level: Option<f64>| level.map_or(f64::NAN, |l| ratio(lp - l, lp));
-    let session_minutes = last.map_or(f64::NAN, |l| (l - SESSION_OPEN + 1) as f64);
+    let session_minutes = last.map_or(f64::NAN, |l| (l - session_open() + 1) as f64);
     let since = |minute: Option<i32>| match (last, minute) {
         (Some(l), Some(m)) => (l - m).max(0) as f64,
         _ => f64::NAN,
@@ -1331,7 +1347,7 @@ fn evaluate(state: &KeyState, scope: &ScopeState, refs: &Refs) -> FeatureSnapsho
     };
     let book_last = last.and_then(|l| book_at(state, l));
     row.windows("book_flow", WINDOWS.iter().map(|n| match last {
-        Some(l) if l - n >= SESSION_OPEN => flow(book_at(state, l - n), book_last),
+        Some(l) if l - n >= session_open() => flow(book_at(state, l - n), book_last),
         _ => f64::NAN,
     }).chain([flow(state.first_book, book_last)]));
 
@@ -1398,11 +1414,11 @@ fn evaluate(state: &KeyState, scope: &ScopeState, refs: &Refs) -> FeatureSnapsho
     row.push("intraday_auction", if state.intraday_auction { 1.0 } else { 0.0 });
 
     // 這一分鐘到目前為止
-    let current = scope.clock.filter(|c| *c >= SESSION_OPEN);
+    let current = scope.clock.filter(|c| *c >= session_open());
     let this_minute = current.map(|c| state.minutes.get(&c).cloned().unwrap_or_default());
     row.push("minute_elapsed_seconds", if state.cutoff_ns > 0 { state.cutoff_ns.rem_euclid(60_000_000_000) as f64 / 1e9 } else { f64::NAN });
     row.push("ret_this_minute", match last {
-        Some(l) if current.is_some() && l >= SESSION_OPEN && usable(status(state, scope, l)) => {
+        Some(l) if current.is_some() && l >= session_open() && usable(status(state, scope, l)) => {
             close_at(state, scope, l).map_or(f64::NAN, |c| ratio(lp, c) - 1.0)
         }
         _ => f64::NAN,
@@ -1445,6 +1461,11 @@ fn index_returns(index: Option<(&KeyState, &ScopeState)>, last: Option<i32>) -> 
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn the_stock_session_minutes_are_the_calendars() {
+        assert_eq!((session_open(), closing_book(), closing_auction()), (540, 805, 810), "09:00, the 13:25 closing book, 13:30");
+    }
 
     fn event(seq: u64, code: &str, date: &str, generation: u64, payload: Value) -> MarketEvent {
         serde_json::from_value(json!({

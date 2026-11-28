@@ -41,7 +41,7 @@ assert.deepEqual(timed.map((r) => [r.event_id, eventDisplayTime(r)]),
 const predicted = normalizeHistoryEvents([record("p", 600, "1分急拉", { model_predictions: { "3m_up": { probability: 0.7 } } })])[0];
 assert.equal(predicted.model_predictions["3m_up"].probability, 0.7);
 assert.deepEqual(EVENT_FEED_COLUMNS.filter((c) => c.slot).map((c) => [c.slot, c.title]),
-  [["3m_up", "3分上漲"], ["3m_down", "3分下跌"], ["5m_up", "5分上漲"], ["5m_down", "5分下跌"]]);
+  [["3m_up", "3 分上漲"], ["3m_down", "3 分下跌"], ["5m_up", "5 分上漲"], ["5m_down", "5 分下跌"]]);
 const feed = readFileSync(new URL("../ui/renderer/js/core/components/event_feed_component.js", import.meta.url), "utf8");
 assert.match(feed, /event\?\.model_predictions\?\.\[column\.slot\]\?\.probability/);
 assert.doesNotMatch(feed, /orderbook_(up|down)_prob/, "no field nothing produces");

@@ -6,7 +6,7 @@ from datetime import date, datetime
 from zoneinfo import ZoneInfo
 
 from service.analysis.online_training.today import training_today
-from service.market.shared.session_identity_contract import trading_span
+from service.market.shared.session_identity_contract import session_minute_span
 
 TPE = ZoneInfo("Asia/Taipei")
 DATA = {d: {"date": d, "instruments": 70 + i, "events": 1000 * (i + 1), "bytes": 10 * (i + 1)} for i, d in
@@ -24,7 +24,7 @@ def run(clock: str, *, day="2026-10-07", state=None, schedule=None, running=Fals
     return training_today(now, schedule=schedule or {}, window_days=3, state=state or {}, job=None, running=running,
                           available=available, window=window or (available[-3:], []),
                           materialized=ready, is_trading=weekdays, data_of=lambda d: DATA[d],
-                          session_span=trading_span("shioaji", "STK", "DAY", day))
+                          session_span=session_minute_span("shioaji", "STK", "DAY"))
 
 
 def test_phases_through_a_trading_day_predict_no_clock_time():

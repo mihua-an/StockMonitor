@@ -40,8 +40,9 @@ pub(crate) fn rollover_loop(hub: Arc<Hub>) {
 }
 
 /// The Futu US session moves on the clock (盤前 -> 盤中 -> 盤後 -> 夜盤, a holiday, a half day's 13:00), not only at a
-/// rollover: every viewer gets `session.current` again the moment it changes, so the screens never read a clock of
-/// their own. `last` is what was pushed (or sent on connect) last; the first pass only records it.
+/// rollover: every viewer, and every provider's adapter-control connection, gets `session.current` again the moment it
+/// changes, so neither the screens nor a provider read a clock of their own. `last` is what was pushed (or sent on
+/// connect / registration) last; the first pass only records it.
 pub(crate) fn push_us_session(hub: &Arc<Hub>, now: i64, last: &mut Value) {
     let us = crate::us_session::us_session(&hub.us_calendar.get(), now).unwrap_or(Value::Null);
     if us == *last {
@@ -53,7 +54,7 @@ pub(crate) fn push_us_session(hub: &Arc<Hub>, now: i64, last: &mut Value) {
         return;
     }
     let bytes = Arc::new(json!({"type": "session.current", "payload": session_current(hub)}).to_string().into_bytes());
-    broadcast_role(hub, |c| c.role == Role::Viewer, Outgoing { kind: OutKind::Adapter, bytes, trace: None });
+    broadcast_role(hub, |c| c.role == Role::Viewer || c.adapter.load(Ordering::Acquire), Outgoing { kind: OutKind::Adapter, bytes, trace: None });
 }
 
 /// The markets (`source|MARKET`) whose session moved in one rollover pass: a `source|MARKET|SESSION` family whose

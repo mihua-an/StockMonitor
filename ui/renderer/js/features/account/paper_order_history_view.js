@@ -8,6 +8,7 @@
 
 import { taipeiDateKey } from "../../market_data/taipei_time.js";
 import { escapeHtml } from "../../core/utility.js";
+import { matchesStock } from "../../core/stock_match.js";
 import { morphInto } from "../../core/dom_morph.js";
 import { userFacingMessage } from "../../core/user_action.js";
 import { PAPER_HISTORY_FILL_COLUMNS, PAPER_HISTORY_ORDER_COLUMNS } from "../../core/column_schemas.js";
@@ -37,12 +38,6 @@ export function matchesState(order, state) {
   if (state === "working") return !order.final;
   if (state === "partial") return Number(order.filled) > 0 && Number(order.filled) < Number(order.qty);
   return order.state === state;
-}
-
-/** Whether a row matches the stock filter (股號 or 股名, any part, case-insensitive). */
-export function matchesStock(row, text) {
-  const needle = String(text || "").trim().toUpperCase();
-  return !needle || String(row.code || "").toUpperCase().includes(needle) || String(row.name || "").toUpperCase().includes(needle);
 }
 
 const amount = (order, shares) => paperOrderUnits(order.lot, shares);

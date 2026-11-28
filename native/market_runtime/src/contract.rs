@@ -133,13 +133,14 @@ fn parse_tables(text: &str) -> Result<Tables, String> {
     if !ingest_kinds.contains_key("provider") {
         return Err("role_ingest_kinds: role provider missing".into());
     }
-    Ok(Tables {
-        permissions,
-        ingest_kinds,
-        windows: minutes("windows_minutes", raw.windows_minutes)?,
-        fixed_kbars: minutes("fixed_kbar_minutes", raw.fixed_kbar_minutes)?,
-        kbar_tiers: kbar_tiers(raw.kbar_retention_months)?,
-    })
+    let fixed_kbars = minutes("fixed_kbar_minutes", raw.fixed_kbar_minutes)?;
+    let kbar_tiers = kbar_tiers(raw.kbar_retention_months)?;
+    // A stored date keeps the bars of every timeframe it can show; aging drops the finer ones, so each tier it ages to
+    // has to be one of them.
+    if let Some((timeframe, _)) = kbar_tiers.iter().find(|(timeframe, _)| *timeframe > 1 && !fixed_kbars.contains(timeframe)) {
+        return Err(format!("kbar_retention_months: {timeframe} is no fixed_kbar_minutes timeframe"));
+    }
+    Ok(Tables { permissions, ingest_kinds, windows: minutes("windows_minutes", raw.windows_minutes)?, fixed_kbars, kbar_tiers })
 }
 
 /// The compiled-in contract, checked at startup (`server::start`) so a bad one stops the listener with the reason
@@ -294,6 +295,7 @@ mod tests {
         assert!(refused(&|d| d["fixed_kbar_minutes"] = serde_json::json!([5, 3])).contains("increasing"));
         assert!(refused(&|d| d["kbar_retention_months"] = serde_json::json!({"1": 3, "3": 4, "5": 5})).contains("multiple"), "5 is no multiple of 3");
         assert!(refused(&|d| d["kbar_retention_months"] = serde_json::json!({"5": 5})).contains("start at 1"));
+        assert!(refused(&|d| d["kbar_retention_months"] = serde_json::json!({"1": 3, "2": 5})).contains("no fixed_kbar_minutes"));
     }
 
     #[test]

@@ -132,10 +132,6 @@ def create_history_router(deps: HistoryRouteDependencies) -> APIRouter:
         items = actual_account_service.get_daytrade_history(market="台股")
         return {"ok": True, "count": len(items), "items": items}
 
-    @router.get('/api/history/daytrade-markers')
-    def get_history_daytrade_markers(date: str, code: str):
-        items = actual_account_service.get_daytrade_symbol_date_rows(date, code, market="台股")
-        return {"ok": True, "date": date, "code": code, "count": len(items), "items": items}
 
     return router
 

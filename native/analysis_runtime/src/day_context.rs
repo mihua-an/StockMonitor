@@ -37,10 +37,6 @@ pub const BEHAVIOUR_MIN_SESSIONS: usize = 10;
 const GAP_SESSIONS: usize = 60;
 const GAP_MIN_DAYS: usize = 5;
 const GAP_UP: f64 = 0.01;
-/// Continuous trading: 09:00 (540) to the last minute before the 13:25 closing book (804).
-const FIRST_MINUTE: i32 = 540;
-const LAST_MINUTE: i32 = 804;
-const SESSION_MINUTES: f64 = (LAST_MINUTE - FIRST_MINUTE + 1) as f64;
 /// A burst minute traded at least this many times the day's average minute volume.
 const BURST: f64 = 3.0;
 /// How far after a burst or a large net buying minute its return is measured.
@@ -49,6 +45,20 @@ const AFTER_MINUTES: i32 = 5;
 /// 09:30 (the close of 09:29).
 const TAIL_FROM: i32 = 774;
 const MORNING_TO: i32 = 569;
+
+/// Continuous trading, from the calendar (config/trading_sessions.json `shioaji|STK` DAY): 09:00 (540) to the last
+/// minute before the 13:25 closing book (804).
+fn first_minute() -> i32 {
+    crate::features::stock_day().start
+}
+
+fn last_minute() -> i32 {
+    crate::features::stock_day().last_continuous()
+}
+
+fn session_minutes() -> f64 {
+    (last_minute() - first_minute() + 1) as f64
+}
 
 /// The behaviour columns, in spec order (features.rs NUMERIC_COLUMNS ends with them).
 pub const BEHAVIOUR_COLUMNS: [&str; 11] = [
@@ -161,10 +171,10 @@ impl DayBehaviour {
             _ => None,
         };
         let mut day = DayBehaviour::default();
-        let average = volume.map(|v| v / SESSION_MINUTES).filter(|a| *a > 0.0);
-        for m in minutes.iter().filter(|m| (FIRST_MINUTE..=LAST_MINUTE).contains(&m.minute)) {
+        let average = volume.map(|v| v / session_minutes()).filter(|a| *a > 0.0);
+        for m in minutes.iter().filter(|m| (first_minute()..=last_minute()).contains(&m.minute)) {
             day.traded_minutes += 1.0;
-            let after = if m.minute + AFTER_MINUTES <= LAST_MINUTE { ret(close_at(m.minute + AFTER_MINUTES), Some(m.close)) } else { None };
+            let after = if m.minute + AFTER_MINUTES <= last_minute() { ret(close_at(m.minute + AFTER_MINUTES), Some(m.close)) } else { None };
             if average.is_some_and(|a| m.volume >= BURST * a) {
                 // Up or down against the price before it: the previous traded minute's close, else the open.
                 match close_at(m.minute - 1).or(open).map(|before| m.close.total_cmp(&before)) {
@@ -177,12 +187,12 @@ impl DayBehaviour {
                 day.large_buy.add(after);
             }
         }
-        day.tail = ret(close_at(LAST_MINUTE), close_at(TAIL_FROM));
+        day.tail = ret(close_at(last_minute()), close_at(TAIL_FROM));
         day.morning = ret(close_at(MORNING_TO), open);
         // 5-minute returns 09:00-09:04, 09:05-09:09, ... (the first from the open); each next to the one before.
         let mut previous: Option<f64> = None;
         let mut from = open;
-        for end in (FIRST_MINUTE + 4..=LAST_MINUTE).step_by(5) {
+        for end in (first_minute() + 4..=last_minute()).step_by(5) {
             let close = close_at(end);
             let r = ret(close, from).unwrap_or(f64::NAN);
             if let Some(p) = previous {
@@ -277,7 +287,7 @@ fn behaviour(days: &[PastDay]) -> [f64; BEHAVIOUR_COLUMNS.len()] {
             }
         }
         let Some(b) = &day.behaviour else { continue };
-        Mean::add(&mut no_trade, Some(1.0 - b.traded_minutes / SESSION_MINUTES));
+        Mean::add(&mut no_trade, Some(1.0 - b.traded_minutes / session_minutes()));
         Mean::merge(&mut up, b.up_burst);
         Mean::merge(&mut down, b.down_burst);
         Mean::merge(&mut large, b.large_buy);
@@ -520,6 +530,11 @@ fn industry_map(indexes: &Path, master: &Path) -> Result<IndustryMaps, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn continuous_trading_is_the_calendars() {
+        assert_eq!((first_minute(), last_minute(), session_minutes()), (540, 804, 265.0), "09:00 to the minute before 13:25");
+    }
 
     fn write(dir: &Path, market: &str, date: &str, codes: Value) {
         let path = dir.join("source=shioaji").join(format!("market={market}")).join(format!("trading_date={date}"));

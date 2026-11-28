@@ -11,7 +11,9 @@ import { tabDragSession } from "./tab_drag_session.js";
 import { beginSplitterDrag, splitPair } from "./splitter_drag.js";
 import { discardTrendSurfaces } from "./trend_surface_state.js";
 
-const GAP = 8;               // the space between panes (the splitters live in it)
+// The space between panes (the splitters live in it): the layout here and its pages size panes with it, and
+// layout/workspace.css reads it as --pane-gap, which mount() sets on the workspace.
+export const GAP = 8;
 const MIN_PANE_PX = 160;
 const MIN_ROW_PX = 150;
 const EDGE_SHARE = 0.22;     // a drop in a pane's outer 22% opens a new pane on that side
@@ -58,6 +60,7 @@ export class TreeWorkspace {
   mount() {
     this.layout = this._normalize(this.initialTree);
     this.element.classList.add("pane-mode");
+    setExtent(this.element, "--pane-gap", GAP);
     this.indicator = document.createElement("div");
     this.indicator.className = "pane-drop-indicator";
     this.indicator.hidden = true;

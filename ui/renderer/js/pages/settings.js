@@ -1,6 +1,7 @@
 // 設定: one category at a time, each owned by its own module with init / dispose (and refresh where it reads the
 // backend). This page only switches the categories and runs their lifecycles.
 
+import { markPageFrameItems, showPageFrameView } from "../core/page_frame.js";
 import { readPreference, writePreference } from "../core/preferences.js";
 import { disposeSystemSettings, initSystemSettings } from "./settings_system.js";
 import { disposeStorageSettings, initStorageSettings } from "./settings_storage.js";
@@ -25,14 +26,12 @@ function rememberedSection() {
 
 function showSettingsSection(section) {
   const target = SETTINGS_SECTIONS.includes(section) ? section : "display";
-  document.querySelectorAll("[data-settings-section]").forEach((item) => {
-    const active = item.dataset.settingsSection === target;
-    item.classList.toggle("is-active", active);
-    item.setAttribute("aria-current", active ? "page" : "false");
-  });
-  document.querySelectorAll("[data-settings-panel]").forEach((panel) => {
-    panel.hidden = panel.dataset.settingsPanel !== target;
-  });
+  const root = document.querySelector(".settings-page");
+  markPageFrameItems(root, (item) => item.dataset.settingsSection === target);
+  showPageFrameView(root, "data-settings-panel", target);
+  const title = document.getElementById("settingsTitle");
+  const label = root.querySelector(`[data-settings-section="${target}"]`)?.textContent || "";
+  if (title.textContent !== label) title.textContent = label;
   if (target === "subscription") subscriptionSettingsShown();
   writePreference(SETTINGS_SECTION_KEY, target, { context: "settings section" });
 }

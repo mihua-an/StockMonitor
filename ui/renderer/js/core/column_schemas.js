@@ -2,6 +2,7 @@
 // Every Renderer data-column Title, including DataGrid consumers, resolves through these schemas.
 
 import { ensureColumnSchema, defineColumnSchema } from "./column_title.js";
+import { slotLabel } from "./model_predictions.js";
 
 function withCapabilities(columns, capabilities = {}) {
   return (Array.isArray(columns) ? columns : []).map((column) => ({ ...capabilities, ...column }));
@@ -15,10 +16,10 @@ export const EVENT_FEED_COLUMNS = defineColumnSchema(withCapabilities([
   { id: "info", title: "資訊", minWidth: 82, flex: 3.5, align: "center", className: "event-feed-col-info", colClassName: "event-feed-col-info" },
   // The model's predictions when the event triggered (Rust B writes them into the event: model_predictions[slot]).
   // Shown as the minutes and a trend icon in the user's 漲跌 colours; the full title is the tooltip.
-  { id: "model_3m_up", slot: "3m_up", title: "3分上漲", shortTitle: "3", icon: "trend-up", width: 64, minWidth: 54, flex: 1, className: "event-feed-col-up", colClassName: "event-feed-col-up" },
-  { id: "model_3m_down", slot: "3m_down", title: "3分下跌", shortTitle: "3", icon: "trend-down", width: 64, minWidth: 54, flex: 1, className: "event-feed-col-down", colClassName: "event-feed-col-down" },
-  { id: "model_5m_up", slot: "5m_up", title: "5分上漲", shortTitle: "5", icon: "trend-up", width: 64, minWidth: 54, flex: 1, className: "event-feed-col-up", colClassName: "event-feed-col-up" },
-  { id: "model_5m_down", slot: "5m_down", title: "5分下跌", shortTitle: "5", icon: "trend-down", width: 64, minWidth: 54, flex: 1, className: "event-feed-col-down", colClassName: "event-feed-col-down" },
+  { id: "model_3m_up", slot: "3m_up", title: slotLabel("3m_up"), shortTitle: "3", icon: "trend-up", width: 64, minWidth: 54, flex: 1, className: "event-feed-col-up", colClassName: "event-feed-col-up" },
+  { id: "model_3m_down", slot: "3m_down", title: slotLabel("3m_down"), shortTitle: "3", icon: "trend-down", width: 64, minWidth: 54, flex: 1, className: "event-feed-col-down", colClassName: "event-feed-col-down" },
+  { id: "model_5m_up", slot: "5m_up", title: slotLabel("5m_up"), shortTitle: "5", icon: "trend-up", width: 64, minWidth: 54, flex: 1, className: "event-feed-col-up", colClassName: "event-feed-col-up" },
+  { id: "model_5m_down", slot: "5m_down", title: slotLabel("5m_down"), shortTitle: "5", icon: "trend-down", width: 64, minWidth: 54, flex: 1, className: "event-feed-col-down", colClassName: "event-feed-col-down" },
 ], { divider: false, sortable: false, resizable: true }), { id: "eventFeed" });
 
 const tickDetailsColumns = (volume) => defineColumnSchema(withCapabilities([

@@ -1,11 +1,14 @@
 //! The K-bar store: 技術分析's history, one JSON file per product (`<kbars>/source=../market=../<CODE>.json`).
 //!
-//! A date holds its intraday bars at ONE timeframe. It is written at 1 minute by the close-of-day materialization, from
-//! the same fold as the day's live bars (call auctions included), and as it ages it is folded in place to the next
-//! coarser timeframe of the chain in config/system_contract.json (`kbar_retention_months`: 1 -> 5 -> 15 -> 30 -> 60); past
-//! the last one its intraday bars are gone. The aging runs in the close-of-day materialization, over every file. Every timeframe is a multiple of the one before, so a fold loses nothing a
-//! coarser bar can show. 3 minutes is no tier: it is not a multiple of 5, so it is read from the 1-minute rows and lasts
-//! as long as they do. The readers make the other timeframes from what a date holds (features/realtime/technical_series.js).
+//! A date holds its intraday bars already folded to every timeframe 技術分析 shows it at (1 minute and the fixed K of
+//! config/system_contract.json: 3/5/15/30/60), each cut on that date's own sessions by the calendar Rust A keeps (a US
+//! half day's are shorter). This is the one place a stored day becomes N-minute bars: the readers (history_api, the
+//! renderer) show the bars of a timeframe as they are. A date is written at 1 minute by the close-of-day
+//! materialization, from the same fold as the day's live bars (call auctions included), and as it ages its finer
+//! timeframes are dropped along the chain of `kbar_retention_months` (1 -> 5 -> 15 -> 30 -> 60); past the last one its
+//! intraday bars are gone. The aging runs in the close-of-day materialization, over every file. Every tier is a multiple
+//! of the one before, so what a date keeps is what a fold of its minutes would show. 3 minutes is no tier: it is not a
+//! multiple of 5, so it lasts as long as the 1-minute bars do.
 //!
 //! The daily bar is kept apart from the intraday bars and never removed: it is the session's own OHLCV, which also counts
 //! the volume the exchange's total proves traded at an unknown minute, so it cannot be summed back from minutes.
@@ -18,7 +21,7 @@ use std::path::{Path, PathBuf};
 
 use market_runtime::calendar::{CalKey, Calendar};
 use market_runtime::config_store::{read_active_revision, RevisionRead};
-use market_runtime::contract::kbar_retention_months;
+use market_runtime::contract::{fixed_kbar_minutes, kbar_retention_months};
 use market_runtime::event::{days_from_civil, is_session_partitioned, market_local_minute, parse_calendar_date};
 use market_runtime::fsutil::atomic_write;
 use serde::{Deserialize, Serialize};
@@ -26,7 +29,7 @@ use serde_json::{json, Value};
 
 use crate::accum::{money, Instrument, Minute};
 
-const SCHEMA: &str = "kbar-code-v1";
+const SCHEMA: &str = "kbar-code-v2";
 const LOCK_FILE: &str = ".store.lock";
 const RETENTION_DOMAIN: &str = "kbar_retention";
 
@@ -34,11 +37,39 @@ const RETENTION_DOMAIN: &str = "kbar_retention";
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Row(pub i32, pub Option<f64>, pub Option<f64>, pub Option<f64>, pub Option<f64>, pub f64);
 
-/// The bars one date holds: at one timeframe.
+/// The bars one date holds: timeframe (minutes) -> its bars, for every timeframe the date can still show.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(transparent)]
 pub struct DayBars {
-    pub timeframe: i32,
-    pub bars: Vec<Row>,
+    pub frames: BTreeMap<i32, Vec<Row>>,
+}
+
+impl DayBars {
+    /// A date's minutes (`[start minute, ...]`) as the bars of every shown timeframe, folded on the date's own
+    /// trading-minute timelines (`timelines`).
+    fn of(minutes: &[Row], lines: &[Vec<i32>]) -> Self {
+        Self { frames: shown_timeframes().map(|k| (k, fold(minutes, k, lines))).collect() }
+    }
+
+    /// The finest timeframe the date still holds (the tests read it; the store itself walks `frames`).
+    #[cfg(test)]
+    pub fn finest(&self) -> Option<i32> {
+        self.frames.keys().next().copied()
+    }
+
+    /// Only what a date kept at `target` minutes shows: the timeframes of `target` and coarser that are multiples of it.
+    /// True when something was dropped.
+    fn age_to(&mut self, target: i32) -> bool {
+        let before = self.frames.len();
+        self.frames.retain(|k, _| *k >= target && k % target == 0);
+        self.frames.len() != before
+    }
+}
+
+/// The timeframes 技術分析 shows intraday: 1 minute and the fixed K (config/system_contract.json `fixed_kbar_minutes`,
+/// the periods of the live day's `fixed_k`).
+fn shown_timeframes() -> impl Iterator<Item = i32> {
+    std::iter::once(1).chain(fixed_kbar_minutes().iter().copied())
 }
 
 /// One session of a product: its daily bars and intraday bars.
@@ -208,21 +239,16 @@ fn daily_of(rows: &[Row]) -> Option<[f64; 5]> {
     Some([bar.1?, bar.2?, bar.3?, bar.4?, bar.5])
 }
 
-/// Every date at the timeframe its age calls for, folded on that date's own timelines (`lines_on`). True when
-/// something changed.
-fn compact(session: &mut SessionDoc, lines_on: impl Fn(&str) -> Vec<Vec<i32>>, tiers: &[(i32, i64)], today: &str) -> bool {
+/// Every date down to the timeframes its age keeps (`DayBars::age_to`). True when something changed.
+fn compact(session: &mut SessionDoc, tiers: &[(i32, i64)], today: &str) -> bool {
     let before = session.intraday.len();
-    let mut folded = false;
+    let mut aged = false;
     session.intraday.retain(|date, day| {
         let Some(target) = tier_of(date, today, tiers) else { return false };
-        if target > day.timeframe && target % day.timeframe == 0 {
-            day.bars = fold(&day.bars, target, &lines_on(date));
-            day.timeframe = target;
-            folded = true;
-        }
+        aged |= day.age_to(target);
         true
     });
-    folded || session.intraday.len() != before
+    aged || session.intraday.len() != before
 }
 
 /// The active retention, finest timeframe first. A revision that does not match the contract's tiers is unusable.
@@ -261,11 +287,7 @@ impl Store {
     }
 
     fn lock(&self) -> Result<File, String> {
-        fs::create_dir_all(&self.root).map_err(|e| format!("mkdir {}: {e}", self.root.display()))?;
-        let file = File::options().create(true).truncate(false).write(true).open(self.root.join(LOCK_FILE))
-            .map_err(|e| format!("K-bar store lock: {e}"))?;
-        file.lock().map_err(|e| format!("K-bar store lock: {e}"))?;
-        Ok(file)
+        market_runtime::fsutil::lock_file(&self.root, LOCK_FILE).map_err(|e| format!("K-bar store lock: {e}"))
     }
 
     fn retention(&self) -> Result<Vec<(i32, i64)>, String> {
@@ -298,11 +320,12 @@ impl Store {
         atomic_write(path, &serde_json::to_vec(doc).map_err(|e| e.to_string())?).map_err(|e| format!("write {}: {e}", path.display()))
     }
 
-    /// One session's products into their files, at 1 minute. A date already held is replaced (a refold). Err: the job
-    /// fails and is retried.
+    /// One session's products into their files, at every shown timeframe from 1 minute. A date already held is replaced
+    /// (a refold). Err: the job fails and is retried.
     pub fn publish(&self, id: &SessionId<'_>, days: &[(String, SessionDay)]) -> Result<usize, String> {
         let _lock = self.lock()?;
         let (source, market, session_name) = (id.source.to_lowercase(), id.market.to_uppercase(), id.session.to_uppercase());
+        let lines = timelines(Calendar::bundled(), &source, &market, &session_name, id.trading_date);
         let mut written = 0;
         for (code, day) in days {
             if day.daily.is_none() && day.minutes.is_empty() {
@@ -317,7 +340,7 @@ impl Store {
             if day.minutes.is_empty() {
                 session.intraday.remove(id.trading_date);
             } else {
-                session.intraday.insert(id.trading_date.to_owned(), DayBars { timeframe: 1, bars: day.minutes.clone() });
+                session.intraday.insert(id.trading_date.to_owned(), DayBars::of(&day.minutes, &lines));
             }
             Self::write(&path, &doc)?;
             written += 1;
@@ -325,9 +348,8 @@ impl Store {
         Ok(written)
     }
 
-    /// A broker download into the product's file: each date at the finest timeframe the active retention still keeps at
-    /// its age (`tier_of`, folded by `fold`: what the aging would have left), its daily bar always; past every tier only
-    /// the daily bar. A date this store holds stays as it is: it is built from the exchange's own prints.
+    /// A broker download into the product's file: each date at the timeframes the active retention still keeps at its
+    /// age (`tier_of`: what the aging would have left of it), its daily bar always; past every tier only the daily bar. A date this store holds stays as it is: it is built from the exchange's own prints.
     pub fn import(&self, file: &ImportFile) -> Result<Value, String> {
         self.import_at(file, &today())
     }
@@ -336,7 +358,7 @@ impl Store {
         let _lock = self.lock()?;
         let tiers = self.retention().map_err(|reason| format!("{RETENTION_DOMAIN}: {reason}"))?;
         let (source, market, session_name) = (file.source.to_lowercase(), file.market.to_uppercase(), file.session.to_uppercase());
-        let cal = Calendar::default();
+        let cal = Calendar::bundled();
         let path = self.path(&source, &market, &file.code)?;
         let mut doc = Self::read(&path)?.unwrap_or_else(|| CodeDoc { schema: SCHEMA.into(), source: source.clone(), market: market.clone(), code: file.code.clone(), sessions: BTreeMap::new() });
         let session = doc.sessions.entry(session_name.clone()).or_default();
@@ -350,8 +372,9 @@ impl Store {
                 session.daily.insert(day.date.clone(), daily);
             }
             if let Some(timeframe) = tier_of(&day.date, today, &tiers) {
-                let lines = timelines(&cal, &source, &market, &session_name, &day.date);
-                session.intraday.insert(day.date.clone(), DayBars { timeframe, bars: fold(&day.minutes, timeframe, &lines) });
+                let mut bars = DayBars::of(&day.minutes, &timelines(cal, &source, &market, &session_name, &day.date));
+                bars.age_to(timeframe);
+                session.intraday.insert(day.date.clone(), bars);
             }
             imported += 1;
         }
@@ -370,7 +393,6 @@ impl Store {
     fn compact_all_at(&self, today: &str) -> Result<usize, String> {
         let _lock = self.lock()?;
         let tiers = self.retention().map_err(|reason| format!("{RETENTION_DOMAIN}: {reason}"))?;
-        let cal = Calendar::default();
         let mut files = Vec::new();
         for source in children(&self.root).into_iter().filter(|p| name_of(p).starts_with("source=")) {
             for market in children(&source).into_iter().filter(|p| name_of(p).starts_with("market=")) {
@@ -382,8 +404,8 @@ impl Store {
             match Self::read(&path) {
                 Ok(Some(mut doc)) => {
                     let mut any = false;
-                    for (name, session) in &mut doc.sessions {
-                        any |= compact(session, |date| timelines(&cal, &doc.source, &doc.market, name, date), &tiers, today);
+                    for session in doc.sessions.values_mut() {
+                        any |= compact(session, &tiers, today);
                     }
                     if any {
                         Self::write(&path, &doc)?;
@@ -496,9 +518,9 @@ mod tests {
     /// and the after-hours one starts at 13:00, so a K bar never joins after-hours minutes onto the regular session.
     #[test]
     fn a_us_half_days_timelines_are_its_shortened_sessions() {
-        let cal = Calendar::default();
-        let half = timelines(&cal, "futu", "US", "FULL", "2026-11-27");
-        let whole = timelines(&cal, "futu", "US", "FULL", "2026-11-26");
+        let cal = Calendar::bundled();
+        let half = timelines(cal, "futu", "US", "FULL", "2026-11-27");
+        let whole = timelines(cal, "futu", "US", "FULL", "2026-11-26");
         let regular = |lines: &[Vec<i32>]| lines.iter().find(|line| line.first() == Some(&570)).cloned().unwrap();
         assert_eq!(regular(&half).last(), Some(&779));
         assert_eq!(regular(&whole).last(), Some(&959));
@@ -519,9 +541,27 @@ mod tests {
         Row(minute, Some(open), Some(high), Some(low), Some(close), volume)
     }
 
-    fn session(days: &[(&str, i32, Vec<Row>)]) -> SessionDoc {
+    fn session(days: &[(&str, Vec<Row>)]) -> SessionDoc {
         SessionDoc { daily: BTreeMap::new(),
-                     intraday: days.iter().map(|(date, timeframe, bars)| ((*date).to_owned(), DayBars { timeframe: *timeframe, bars: bars.clone() })).collect() }
+                     intraday: days.iter().map(|(date, minutes)| ((*date).to_owned(), DayBars::of(minutes, &stock_lines()))).collect() }
+    }
+
+    /// What each date holds: its finest timeframe, that timeframe's bar count, and every timeframe it holds.
+    fn holdings(session: &SessionDoc) -> Vec<(&str, i32, usize, Vec<i32>)> {
+        session.intraday.iter().map(|(date, day)| {
+            let finest = day.finest().unwrap();
+            (date.as_str(), finest, day.frames[&finest].len(), day.frames.keys().copied().collect())
+        }).collect()
+    }
+
+    fn starts(rows: &[Row]) -> Vec<i32> {
+        rows.iter().map(|row| row.0).collect()
+    }
+
+    fn live_bars(live: &Value, k: i32) -> Vec<Row> {
+        live["fixed_k"][format!("k{k}")].as_array().unwrap().iter().filter(|bar| bar["close"].is_f64())
+            .map(|bar| row(bar["start_minute"].as_i64().unwrap() as i32, bar["open"].as_f64().unwrap(), bar["high"].as_f64().unwrap(),
+                           bar["low"].as_f64().unwrap(), bar["close"].as_f64().unwrap(), bar["volume"].as_f64().unwrap())).collect()
     }
 
     fn stock_id(date: &str) -> SessionId<'_> {
@@ -545,11 +585,10 @@ mod tests {
         let inst = engine.instruments.get(&InstrumentId::of(&events[0])).unwrap();
         let after_close = (days_from_civil(2026, 10, 27) * 86_400 + (15 * 60 - 8 * 60) * 60) * 1_000_000_000;
         let (live, _) = inst.day_wire(&Calendar::default(), &RuleSet::default(), after_close, None, None);
-        let bars = fold(&day.minutes, 5, &stock_lines());
-        let live_bars: Vec<Row> = live["fixed_k"]["k5"].as_array().unwrap().iter().filter(|bar| bar["close"].is_f64())
-            .map(|bar| row(bar["start_minute"].as_i64().unwrap() as i32, bar["open"].as_f64().unwrap(), bar["high"].as_f64().unwrap(),
-                           bar["low"].as_f64().unwrap(), bar["close"].as_f64().unwrap(), bar["volume"].as_f64().unwrap())).collect();
-        assert_eq!(bars, live_bars, "a fold of the stored minutes is the fixed K the day showed");
+        let stored = DayBars::of(&day.minutes, &stock_lines());
+        for &k in fixed_kbar_minutes() {
+            assert_eq!(stored.frames[&k], live_bars(&live, k), "the stored {k}-minute bars are the fixed K the day showed");
+        }
         let daily = day.daily.unwrap();
         assert_eq!((daily[0], daily[1], daily[2], daily[3]), (live["open"].as_f64().unwrap(), live["high"].as_f64().unwrap(), live["low"].as_f64().unwrap(), live["close"].as_f64().unwrap()));
         assert_eq!(daily[4], live["volume"].as_f64().unwrap());
@@ -581,16 +620,16 @@ mod tests {
     fn each_date_is_held_at_the_timeframe_its_age_calls_for_and_never_twice() {
         let minutes: Vec<Row> = (540..600).map(|m| row(m, 1.0, 1.0, 1.0, 1.0, 1.0)).collect();
         let today = "2026-11-08";
-        let mut doc = session(&[("2026-11-06", 1, minutes.clone()), ("2026-08-08", 1, minutes.clone()), ("2026-08-07", 1, minutes.clone()),
-                                ("2026-05-01", 1, minutes.clone()), ("2026-03-01", 1, minutes.clone()), ("2026-01-05", 1, minutes.clone()),
-                                ("2025-12-20", 1, minutes.clone()), ("2025-12-07", 1, minutes)]);
+        let mut doc = session(&[("2026-11-06", minutes.clone()), ("2026-08-08", minutes.clone()), ("2026-08-07", minutes.clone()),
+                                ("2026-05-01", minutes.clone()), ("2026-03-01", minutes.clone()), ("2026-01-05", minutes.clone()),
+                                ("2025-12-20", minutes.clone()), ("2025-12-07", minutes)]);
         doc.daily.insert("2025-12-07".into(), [1.0; 5]);
-        assert!(compact(&mut doc, |_| stock_lines(), &TIERS, today));
-        let held: Vec<(&str, i32, usize)> = doc.intraday.iter().map(|(date, day)| (date.as_str(), day.timeframe, day.bars.len())).collect();
-        assert_eq!(held, [("2025-12-20", 60, 1), ("2026-01-05", 60, 1), ("2026-03-01", 30, 2), ("2026-05-01", 15, 4),
-                          ("2026-08-07", 5, 12), ("2026-08-08", 1, 60), ("2026-11-06", 1, 60)]);
+        assert!(compact(&mut doc, &TIERS, today));
+        assert_eq!(holdings(&doc), [("2025-12-20", 60, 1, vec![60]), ("2026-01-05", 60, 1, vec![60]), ("2026-03-01", 30, 2, vec![30, 60]),
+                                    ("2026-05-01", 15, 4, vec![15, 30, 60]), ("2026-08-07", 5, 12, vec![5, 15, 30, 60]),
+                                    ("2026-08-08", 1, 60, vec![1, 3, 5, 15, 30, 60]), ("2026-11-06", 1, 60, vec![1, 3, 5, 15, 30, 60])]);
         assert!(doc.daily.contains_key("2025-12-07"), "past every tier the daily bar stays");
-        assert!(!compact(&mut doc, |_| stock_lines(), &TIERS, today), "nothing left to do: the file is not written again");
+        assert!(!compact(&mut doc, &TIERS, today), "nothing left to do: the file is not written again");
     }
 
     #[test]
@@ -610,7 +649,8 @@ mod tests {
         store.publish(&stock_id("2026-11-05"), &[("2330".into(), second)]).unwrap();
         let doc = Store::read(&store.path("shioaji", "STK", "2330").unwrap()).unwrap().unwrap();
         assert_eq!(doc.sessions["DAY"].daily["2026-11-05"][0], 9.0, "a refold replaces the date");
-        assert_eq!(doc.sessions["DAY"].intraday["2026-11-05"].timeframe, 1);
+        assert_eq!(doc.sessions["DAY"].intraday["2026-11-05"].frames.keys().copied().collect::<Vec<_>>(), [1, 3, 5, 15, 30, 60],
+                   "a fresh date holds every shown timeframe");
         let _ = fs::remove_dir_all(root);
     }
 
@@ -623,7 +663,7 @@ mod tests {
         assert_eq!(store.compact_all_at("2026-11-08").unwrap(), 1);
         assert_eq!(store.compact_all_at("2026-11-08").unwrap(), 0, "aged already: not written again");
         let doc = Store::read(&store.path("shioaji", "STK", "2330").unwrap()).unwrap().unwrap();
-        assert_eq!(doc.sessions["DAY"].intraday["2026-07-01"].timeframe, 5);
+        assert_eq!(doc.sessions["DAY"].intraday["2026-07-01"].finest(), Some(5));
         let _ = fs::remove_dir_all(root);
     }
 
@@ -664,19 +704,18 @@ mod tests {
         assert_eq!(store.import_at(&file, "2026-11-08").unwrap()["imported"], 4);
         let doc = Store::read(&store.path("shioaji", "STK", "2330").unwrap()).unwrap().unwrap();
         let session = &doc.sessions["DAY"];
-        let held: Vec<(&str, i32, usize)> = session.intraday.iter().map(|(date, day)| (date.as_str(), day.timeframe, day.bars.len())).collect();
-        assert_eq!(held, [("2026-03-02", 30, 2), ("2026-07-01", 5, 12), ("2026-09-01", 1, 60)]);
+        assert_eq!(holdings(session), [("2026-03-02", 30, 2, vec![30, 60]), ("2026-07-01", 5, 12, vec![5, 15, 30, 60]),
+                                       ("2026-09-01", 1, 60, vec![1, 3, 5, 15, 30, 60])]);
         assert!(session.daily.contains_key("2025-01-02") && !session.intraday.contains_key("2025-01-02"), "past every tier only the daily bar");
         let _ = fs::remove_dir_all(root);
     }
 
     #[test]
     fn an_imported_date_is_what_the_aging_would_have_left() {
-        let lines = stock_lines();
         let minutes: Vec<Row> = (540..600).map(|m| row(m, f64::from(m), f64::from(m) + 1.0, f64::from(m) - 1.0, f64::from(m) + 0.5, 2.0)).collect();
         let today = "2026-11-08";
-        let mut aged = session(&[("2026-07-01", 1, minutes.clone())]);
-        compact(&mut aged, |_| lines.clone(), &TIERS, today);
+        let mut aged = session(&[("2026-07-01", minutes.clone())]);
+        compact(&mut aged, &TIERS, today);
         let root = temp("import-aged");
         let store = Store::new(root.clone(), None);
         store.import_at(&import_file(vec![imported("2026-07-01", minutes)]), today).unwrap();
@@ -729,6 +768,44 @@ mod tests {
         assert!(store.publish(&stock_id("2026-11-05"), &[("2330".into(), day)]).is_err());
         assert_eq!(fs::read_to_string(&path).unwrap(), "{broken");
         assert_eq!(store.compact_all_at("2026-11-08").unwrap(), 0, "the rest of the store is still aged");
+        let _ = fs::remove_dir_all(root);
+    }
+
+    /// A Taiwan stock's day: 60-minute bars open on the hour from 09:00, and the last one (13:00) runs through 13:30, the
+    /// minute of the closing auction, as the live day's k60 does.
+    #[test]
+    fn taiwan_60_minute_bars_open_on_the_hour_and_the_last_takes_the_closing_auction() {
+        let root = temp("tw-60");
+        let store = Store::new(root.clone(), None);
+        let minutes: Vec<Row> = (540..=810).map(|m| row(m, 10.0, 11.0, 9.0, 10.0, 1.0)).collect();
+        store.publish(&stock_id("2026-11-27"), &[("2330".into(), SessionDay { daily: None, minutes })]).unwrap();
+        let doc = Store::read(&store.path("shioaji", "STK", "2330").unwrap()).unwrap().unwrap();
+        let hours = &doc.sessions["DAY"].intraday["2026-11-27"].frames[&60];
+        assert_eq!(starts(hours), [540, 600, 660, 720, 780]);
+        assert_eq!(hours.iter().map(|bar| bar.5).collect::<Vec<_>>(), [60.0, 60.0, 60.0, 60.0, 31.0], "13:00 through the 13:30 auction");
+        assert_eq!(starts(&doc.sessions["DAY"].intraday["2026-11-27"].frames[&30]).last(), Some(&810), "271 minutes: the 13:30 auction is a 30-minute bar of its own");
+        let _ = fs::remove_dir_all(root);
+    }
+
+    /// The US 2026-11-27 half day closes at 13:00: the 12:30 hour holds only 12:30-12:59 and a 13:00 bar opens the
+    /// after-hours session. On a whole day (11-25) the 12:30 hour runs to 13:29.
+    #[test]
+    fn a_us_half_day_is_cut_at_its_1300_close() {
+        let root = temp("us-half");
+        let store = Store::new(root.clone(), None);
+        let minutes: Vec<Row> = (570..1020).map(|m| row(m, 100.0, 101.0, 99.0, 100.0, 1.0)).collect();
+        for date in ["2026-11-25", "2026-11-27"] {
+            let id = SessionId { source: "futu", market: "US", session: "FULL", trading_date: date };
+            store.publish(&id, &[("US.MU".into(), SessionDay { daily: None, minutes: minutes.clone() })]).unwrap();
+        }
+        let doc = Store::read(&store.path("futu", "US", "US.MU").unwrap()).unwrap().unwrap();
+        let hour = |date: &str, start: i32| doc.sessions["FULL"].intraday[date].frames[&60].iter().find(|bar| bar.0 == start).cloned();
+        assert_eq!(hour("2026-11-27", 750).map(|bar| bar.5), Some(30.0), "12:30-12:59 is the regular session's last hour");
+        assert_eq!(hour("2026-11-27", 780).map(|bar| bar.5), Some(60.0), "13:00 opens the after-hours session");
+        assert_eq!(hour("2026-11-25", 750).map(|bar| bar.5), Some(60.0));
+        assert_eq!(hour("2026-11-25", 780), None, "13:00 is inside the 12:30 hour of a whole day");
+        let five = &doc.sessions["FULL"].intraday["2026-11-27"].frames[&5];
+        assert!(starts(five).contains(&775) && starts(five).contains(&780));
         let _ = fs::remove_dir_all(root);
     }
 

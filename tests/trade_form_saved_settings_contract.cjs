@@ -58,6 +58,7 @@ const confirmed = (url) => ({ ok: true, status: 200, url,
   const unsetAnswer = await unset.submitGoogleFormTrade({ trade });
   assert.equal(unsetAnswer.ok, false);
   assert.match(unsetAnswer.error, /尚未設定完成/);
+  assert.equal(unsetAnswer.reason, "NOT_CONFIGURED", "the trade window shows this text as it is");
   assert.deepEqual(none, []);
   console.log("trade form saved-settings contract passed");
 })().catch((error) => { console.error(error); process.exitCode = 1; });

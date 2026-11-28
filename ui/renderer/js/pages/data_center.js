@@ -14,7 +14,6 @@ import { bytesText } from "../core/diagnostics_format.js";
 import { int } from "../core/job_status_view.js";
 import { normalizeHistoryEvents } from "../core/event_feed_format.js";
 import { getTrendFooterHorizons } from "../core/trend_footer_horizons.js";
-import { taipeiDateKey } from "../market_data/taipei_time.js";
 import { startClosingCard, stopClosingCard } from "../features/data_center/closing_card.js";
 import { completeText, dayStorage, dayTitle, dayUse, renderDayCategories, renderDayClosing, renderDayEvents, renderDayModels, renderDayNav, renderDayTiles,
   recentDays, renderDayUse, renderEventTiles, renderModelDays, renderRecentDays } from "../features/data_center/days_view.js";
@@ -22,7 +21,6 @@ import { onHistoryDateChange, setHistoryDateValue } from "../features/history/pi
 import { bindTrainingEvents, disposeTrainingPage, refreshTrainingStatus } from "./training.js";
 
 const DAY_VIEWS = ["day-data", "day-events", "replay"];
-const EVENTS_LIMIT = 20000;
 const EVENT_ROWS = 200;        // the rows drawn at first, and added each time the list's end comes near
 const EVENTS_AHEAD_PX = 600;
 
@@ -34,14 +32,16 @@ let pageTab = "day-data";
 let dailySummaries = [];
 let eventCounts = null;       // date -> { events, up, down, codes }, null until read
 let modelDays = null;         // date -> { use, next, samples, models }, null until read
-let marketHoliday = false;    // today has no trading session: it is not one of the days
+// 今天 and whether it trades, one pair from /api/training/days (its clock decides both): a page left open past
+// midnight keeps the pair it read until the next read, never a new date with the old day's answer. "" until read.
+let marketToday = { date: "", trading: null };
 const dailyDetailCache = new Map();
 let dataCenterGeneration = 0;
 let dayGeneration = 0;        // one per day drawn: an answer for an earlier one is dropped
 
 const page = () => document.querySelector(".data-center-page");
 const isDayView = (name) => DAY_VIEWS.includes(name);
-const today = () => taipeiDateKey(Date.now());
+const today = () => marketToday.date;
 const dayOf = (date) => dailySummaries.find((day) => day.date === date) || { date };
 
 // ---- the frame ----
@@ -78,7 +78,8 @@ function daySubtitle() {
 // The page's days: the stored ones, and a trading day's today before it is one of them.
 function listedDays() {
   const todayDate = today();
-  const listed = marketHoliday || dailySummaries.some((day) => day.date === todayDate) ? dailySummaries : [{ date: todayDate, complete: null }, ...dailySummaries];
+  const listed = !todayDate || marketToday.trading === false || dailySummaries.some((day) => day.date === todayDate)
+    ? dailySummaries : [{ date: todayDate, complete: null }, ...dailySummaries];
   return [...listed].sort((a, b) => b.date.localeCompare(a.date));
 }
 
@@ -130,7 +131,10 @@ async function refreshDayNotes(generation) {
   };
   await Promise.all([
     read("the event counts", `/api/monitor/event-counts?${new URLSearchParams({ dates: recentDays(dailySummaries).map((day) => day.date).join() })}`, (answer) => { eventCounts = answer.dates || {}; }),
-    read("the models' days", "/api/training/days", (answer) => { modelDays = answer.days || {}; marketHoliday = answer.is_trading_day === false; }),
+    read("the models' days", "/api/training/days", (answer) => {
+      modelDays = answer.days || {};
+      marketToday = { date: String(answer.trading_date || ""), trading: typeof answer.is_trading_day === "boolean" ? answer.is_trading_day : null };
+    }),
   ]);
 }
 
@@ -217,7 +221,7 @@ async function drawDay() {
     morphInto($("dataCenterEvents"), loadStateHtml("loading"));
   }
   try {
-    const answer = await apiGetOk(`/api/monitor/events?${new URLSearchParams({ date, limit: String(EVENTS_LIMIT), view: "list" })}`);
+    const answer = await apiGetOk(`/api/monitor/events?${new URLSearchParams({ date, view: "list" })}`);
     if (!current()) return;
     const events = normalizeHistoryEvents(answer.events);
     morphInto($("dataCenterEventTiles"), renderEventTiles(events));

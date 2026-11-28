@@ -399,7 +399,8 @@ body.workspace-page {
 
 /* ===== Pane workspace (core/tree_workspace.js) =====
  * Panes the user can rearrange by dragging tabs, in a tree of rows and columns. The workspace sizes every split and pane
- * inline in whole pixels; the 8 px between them is exactly the splitter, so nothing here may add gaps or margins. */
+ * inline in whole pixels; the space between them (--pane-gap, set from tree_workspace.js GAP) is exactly the splitter,
+ * so nothing here may add gaps or margins. */
 .pane-mode {
   display: flex;
   flex-direction: column;
@@ -436,21 +437,21 @@ body.workspace-page {
 /* The space beside a pinned element, which keeps its width: not a handle. */
 .pane-gap-col {
   flex: none;
-  width: 8px;
+  width: var(--pane-gap);
 }
 
 .pane-gap-row {
   flex: none;
-  height: 8px;
+  height: var(--pane-gap);
 }
 
 .pane-mode .pane-splitter-col {
-  width: 8px;
+  width: var(--pane-gap);
   cursor: col-resize;
 }
 
 .pane-mode .pane-splitter-row {
-  height: 8px;
+  height: var(--pane-gap);
   width: 100%;
   cursor: row-resize;
 }

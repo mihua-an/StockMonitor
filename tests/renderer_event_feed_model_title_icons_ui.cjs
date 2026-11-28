@@ -1,7 +1,7 @@
 const { makeTempDir } = require("./support/temp_dirs.cjs");
 // 即時資訊's model columns in a real Chromium (run with Electron), the event feed mounted on a fake data source (user
 // 11-07): each title shows its minutes and then a trend icon -- "3" then up, "3" then down, "5" up, "5" down -- with no
-// 分; the full title (3分上漲 ...) stays as the accessible name; the up icon is the user's up colour
+// 分; the full title (3 分上漲 ...) stays as the accessible name; the up icon is the user's up colour
 // and the down icon the down colour, and both follow a change of that setting (--price-up-color / --price-down-color)
 // without a redraw.
 const { app, BrowserWindow } = require("electron");
@@ -33,7 +33,7 @@ async function scenario(base) {
   const ids = ["model_3m_up", "model_3m_down", "model_5m_up", "model_5m_down"];
   const cells = ids.map((id) => host.querySelector(`thead th[data-column-id="${id}"]`));
   if (cells.some((cell) => !cell)) fail("the four model titles are drawn");
-  const expected = [["3", "up", "3分上漲"], ["3", "down", "3分下跌"], ["5", "up", "5分上漲"], ["5", "down", "5分下跌"]];
+  const expected = [["3", "up", "3 分上漲"], ["3", "down", "3 分下跌"], ["5", "up", "5 分上漲"], ["5", "down", "5 分下跌"]];
   cells.forEach((cell, index) => {
     const [text, icon, full] = expected[index];
     const label = cell.querySelector(".canonical-title-label");

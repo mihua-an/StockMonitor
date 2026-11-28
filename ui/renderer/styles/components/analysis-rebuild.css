@@ -36,15 +36,7 @@
   font-variant-numeric: tabular-nums;
 }
 
+/* The progress is the shared .job-bar; here only its place under the text. */
 .analysis-rebuild-bar {
-  height: 4px;
   margin-top: 8px;
-  border-radius: 2px;
-  background: var(--surface-inset);
-  overflow: hidden;
-}
-
-.analysis-rebuild-fill {
-  height: 100%;
-  background: var(--slate-400);
 }

@@ -1,6 +1,7 @@
 // A ledger's list (styles/components/ledger-list.css): the table, a realized pair's row and what the row opens to. 模擬帳務's
 // lists and 歷史回放's 交易明細 are drawn from here.
 import { escapeHtml } from "../utility.js";
+import { loadStateRowHtml } from "../load_state_view.js";
 import { renderColumnGroupHtml, renderColumnHeaderHtml } from "../column_title.js";
 import { expandDetailRowHtml } from "../data_grid.js";
 import { signedValueClass } from "../market_color_policy.js";
@@ -13,14 +14,12 @@ export const ledgerTinted = (text, cls) => (cls ? `<span class="${cls}">${escape
 /** A pair leg's time: a 當沖's clock (HH:MM), an earlier day's date as MM/DD. */
 const legTime = (ref) => (/^\d{4}-\d{2}-\d{2}/.test(String(ref || "")) ? String(ref).slice(5, 10).replace("-", "/") : String(ref || "--"));
 
-export function ledgerTableHtml({ role, wrapRole, columns, empty }) {
+/** A ledger's table; it reads as 載入中… until its owner draws the rows (or the shared empty / failed row). */
+export function ledgerTableHtml({ role, wrapRole, columns }) {
   return `<div class="ledger-table-wrap" data-role="${wrapRole}" data-grid-x="hidden" data-grid-variant="card" data-row-stops="1">
       <table class="data-table ledger-table">${renderColumnGroupHtml(columns)}${renderColumnHeaderHtml(columns)}
-        <tbody data-role="${role}">${ledgerMessageHtml(columns.length, empty)}</tbody></table></div>`;
+        <tbody data-role="${role}">${loadStateRowHtml(columns.length, "loading")}</tbody></table></div>`;
 }
-
-/** The one row a list without rows shows. */
-export const ledgerMessageHtml = (colspan, text, cls = "muted") => `<tr><td colspan="${colspan}" class="${cls}">${escapeHtml(text)}</td></tr>`;
 
 /** An open row's detail; "" while it is closed. */
 export function ledgerDetailRowHtml({ key, colspan, open, contentHtml }) {

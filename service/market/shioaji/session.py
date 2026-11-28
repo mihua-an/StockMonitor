@@ -1365,14 +1365,10 @@ class ShioajiBrokerService:
         return api.contracts.get(code)
 
     def _txf_month(self, trading_date: str) -> Any | None:
-        """The TXF month a trading date trades as its front month: the first month of the futures contract table
-        whose last trading day (delivery_date) is not before it. On an expiry day that is the expiring month for
-        the day session and the next month for the night that opens at 15:00 (it belongs to the next trading
-        date)."""
-        for month in self.subscription_manager.futures_table().months("TXF"):
-            if month.delivery_date >= str(trading_date or "")[:10]:
-                return month
-        return None
+        """The TXF month a trading date trades as its front month: the contract table's near month as of that date
+        (FuturesTable.on). On an expiry day that is the expiring month for the day session and the next month for
+        the night that opens at 15:00 (it belongs to the next trading date)."""
+        return self.subscription_manager.futures_table().on(trading_date).near_month("TXF")
 
     @staticmethod
     def _contract_code(contract: Any) -> str:

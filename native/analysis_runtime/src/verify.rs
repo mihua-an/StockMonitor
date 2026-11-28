@@ -15,43 +15,50 @@ use std::path::Path;
 use market_runtime::event::MarketEvent;
 use serde_json::{json, Value};
 
-use market_runtime::replay::read_lines;
+use market_runtime::replay::{check_committed, read_lines, Committed};
+
+/// Reads the events.jsonl of the partition in `dir` once: each non-blank line goes to `each` with its 1-based line
+/// number (blank lines counted), and the bytes are checked against the partition's manifest (replay::read_lines and
+/// check_committed, the rule replay applies). Err: the file cannot be read, the first error `each` returns, or the
+/// manifest does not vouch for the bytes (NOT_COMMITTED, CORRUPT: truncated, extended or changed). The one reader of
+/// a materialized partition in Rust B.
+pub fn read_partition(dir: &Path, each: impl FnMut(u64, &[u8]) -> Result<(), String>) -> Result<Committed, String> {
+    let path = dir.join("events.jsonl");
+    let file = File::open(&path).map_err(|e| format!("NOT_AVAILABLE: {}: {e}", path.display()))?;
+    let (lines, hash) = read_lines(BufReader::with_capacity(1 << 20, file), |e| format!("NOT_AVAILABLE: {}: {e}", path.display()), each)?;
+    check_committed(&path, lines, hash).map_err(|e| format!("{}: {e}", path.display()))
+}
+
+/// The events of the committed partition in `dir`, in file order. Err: what `read_partition` refuses, or a line that
+/// is no current market event (an older format included).
+pub fn committed_events(dir: &Path) -> Result<Vec<MarketEvent>, String> {
+    let mut events = Vec::new();
+    read_partition(dir, |number, line| {
+        let event = MarketEvent::decode_slice(line)
+            .map_err(|e| format!("{} line {number} is undecodable: {}", dir.join("events.jsonl").display(), e.reason()))?;
+        events.push(event);
+        Ok(())
+    })?;
+    Ok(events)
+}
 
 /// The verdict on one partition directory: `problem` is "" when intact.
 pub fn partition(dir: &Path) -> Value {
     let name = dir.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-    let verdict = |problem: String, lines: u64, bad: u64| json!({"dir": dir.display().to_string(), "problem": problem,
-                                                              "lines": lines, "bad": bad});
-    let manifest: Value = match std::fs::read(dir.join("manifest.json")).map_err(|e| e.to_string())
-        .and_then(|raw| serde_json::from_slice(&raw).map_err(|e| e.to_string())) {
-        Ok(value) => value,
-        Err(error) => return verdict(format!("manifest.json of {name} is unreadable: {error}"), 0, 0),
-    };
-    let file = match File::open(dir.join("events.jsonl")) {
-        Ok(file) => file,
-        Err(error) => return verdict(format!("events.jsonl of {name} is unreadable: {error}"), 0, 0),
-    };
-    let (mut read, mut bad) = (0u64, 0u64);
-    let measured = read_lines(BufReader::with_capacity(1 << 20, file), |error| error, |_, line| {
-        read += 1;
+    let (mut lines, mut bad) = (0u64, 0u64);
+    let read = read_partition(dir, |_, line| {
+        lines += 1;
         if MarketEvent::decode_slice(line).is_err() {
             bad += 1;
         }
         Ok(())
     });
-    let (lines, actual) = match measured {
-        Ok(measured) => measured,
-        Err(error) => return verdict(format!("events.jsonl of {name} is unreadable: {error}"), read, bad),
-    };
-    let problem = match (manifest.get("content_hash_fnv1a64").and_then(Value::as_str), manifest.get("event_count").and_then(Value::as_u64)) {
+    let problem = match read {
         _ if bad > 0 => format!("{bad} undecodable lines in events.jsonl of {name}"),
-        (None, _) => format!("the manifest of {name} names no content hash"),
-        (_, None) => format!("the manifest of {name} names no event count"),
-        (_, Some(count)) if count != lines => format!("{lines} events in events.jsonl of {name}, its manifest says {count}"),
-        (Some(expected), _) if expected != actual => format!("events.jsonl of {name} hashes to {actual}, its manifest says {expected}"),
-        _ => String::new(),
+        Ok(_) => String::new(),
+        Err(error) => error,
     };
-    verdict(problem, lines, bad)
+    json!({"dir": dir.display().to_string(), "problem": problem, "lines": lines, "bad": bad})
 }
 
 pub fn run(dirs: &[&str]) -> Value {
@@ -87,7 +94,7 @@ mod tests {
         let changed = good.replacen("\"sequence\":1", "\"sequence\":7", 1);
         let dir = root.join("changed");
         write(&dir, &changed, json!({"event_count": 2, "content_hash_fnv1a64": hash(&good)}));
-        assert!(partition(&dir)["problem"].as_str().unwrap().contains("hashes to"));
+        assert!(partition(&dir)["problem"].as_str().unwrap().contains("CORRUPT: content hash"));
 
         // JSON that is not a market event is damage, even under a matching hash.
         let foreign = format!("{EVENT}\n{{\"durable_sequence\":3}}\n");
@@ -103,13 +110,13 @@ mod tests {
 
         let dir = root.join("unhashed");
         write(&dir, &good, json!({"event_count": 2}));
-        assert!(partition(&dir)["problem"].as_str().unwrap().contains("no content hash"));
+        assert!(partition(&dir)["problem"].as_str().unwrap().contains("manifest None"));
 
         let dir = root.join("short");
         write(&dir, &format!("{EVENT}\n"), json!({"event_count": 2, "content_hash_fnv1a64": hash(&good)}));
-        assert!(partition(&dir)["problem"].as_str().unwrap().contains("manifest says 2"));
+        assert!(partition(&dir)["problem"].as_str().unwrap().contains("CORRUPT: 1 lines, manifest event_count Some(2)"));
 
-        assert!(partition(&root.join("missing"))["problem"].as_str().unwrap().contains("unreadable"));
+        assert!(partition(&root.join("missing"))["problem"].as_str().unwrap().contains("NOT_AVAILABLE"));
         let _ = std::fs::remove_dir_all(&root);
     }
 }

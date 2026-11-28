@@ -1,21 +1,23 @@
-<div class="page-frame">
-  <div class="settings-layout">
-    <nav class="settings-nav" aria-label="設定分類">
-      <h2>設定</h2>
-      <button class="settings-nav-item" type="button" data-settings-section="display">顯示</button>
-      <button class="settings-nav-item" type="button" data-settings-section="broker">券商帳號</button>
-      <button class="settings-nav-item" type="button" data-settings-section="subscription">訂閱管理</button>
-      <button class="settings-nav-item" type="button" data-settings-section="account">實際帳務</button>
-      <button class="settings-nav-item" type="button" data-settings-section="capital">資金</button>
-      <button class="settings-nav-item" type="button" data-settings-section="storage">資料儲存</button>
-      <button class="settings-nav-item" type="button" data-settings-section="system">系統</button>
-    </nav>
+<!-- 設定：外框由 core/page_frame.js 產生（和帳務中心、資料中心同一個）；標題列固定，分類的內容在下面捲動。 -->
+<div class="settings-page" data-page-frame="設定">
+  <div data-frame-part="nav">
+    <button data-settings-section="display">顯示</button>
+    <button data-settings-section="broker">券商帳號</button>
+    <button data-settings-section="subscription">訂閱管理</button>
+    <button data-settings-section="account">實際帳務</button>
+    <button data-settings-section="capital">資金</button>
+    <button data-settings-section="storage">資料儲存</button>
+    <button data-settings-section="system">系統</button>
+  </div>
 
-    <div class="settings-page-scroll">
+  <div data-frame-part="head">
+    <h1 id="settingsTitle" class="settings-page-title is-inline"></h1>
+  </div>
+
+  <div data-frame-part="body" id="settingsScroll">
 
       <!-- 顯示：點選即生效 -->
-      <div class="settings-pagewrap" data-settings-panel="display" hidden>
-        <h1 class="settings-page-title">顯示</h1>
+      <div class="page-frame-view settings-pagewrap" data-settings-panel="display" hidden>
 
         <div class="settings-group-title"><span>漲跌顏色</span></div>
         <div class="settings-group" role="group" aria-label="漲跌顏色慣例">
@@ -47,8 +49,7 @@
       </div>
 
       <!-- 券商帳號 -->
-      <div class="settings-pagewrap" data-settings-panel="broker" hidden>
-        <h1 class="settings-page-title">券商帳號</h1>
+      <div class="page-frame-view settings-pagewrap" data-settings-panel="broker" hidden>
 
         <div class="settings-group-title">
           <span>永豐 Shioaji API 金鑰</span>
@@ -97,8 +98,7 @@
       </div>
 
       <!-- 訂閱管理：跟商品頁設定改的是同一份（settings_api 的商品頁與訂閱偏好），儲存只送出這裡改的項目 -->
-      <div class="settings-pagewrap" data-settings-panel="subscription" hidden>
-        <h1 class="settings-page-title">訂閱管理</h1>
+      <div class="page-frame-view settings-pagewrap" data-settings-panel="subscription" hidden>
 
         <!-- Both providers' quotas side by side: what each list takes is seen at once (user 11-14). -->
         <div class="settings-group">
@@ -109,7 +109,7 @@
                 <div class="settings-quota-num"><span id="subShioajiUsed">0</span><small>／<span id="subShioajiLimit">0</span></small></div>
                 <span id="subShioajiNote" class="settings-item-value"></span>
               </div>
-              <div id="subShioajiBar" class="settings-quota-bar"></div>
+              <div id="subShioajiBar" class="dg-kpi-bar settings-quota-bar"></div>
               <div id="subShioajiConns" class="settings-quota-conns"></div>
             </div>
             <div class="settings-quota">
@@ -118,7 +118,7 @@
                 <div class="settings-quota-num"><span id="subFutuUsed">0</span><small>／<span id="subFutuLimit">—</span></small></div>
                 <span id="subFutuNote" class="settings-item-value"></span>
               </div>
-              <div id="subFutuBar" class="settings-quota-bar"></div>
+              <div id="subFutuBar" class="dg-kpi-bar settings-quota-bar"></div>
             </div>
           </div>
         </div>
@@ -179,8 +179,7 @@
       </div>
 
       <!-- 實際帳務 -->
-      <div class="settings-pagewrap" data-settings-panel="account" hidden>
-        <h1 class="settings-page-title">實際帳務</h1>
+      <div class="page-frame-view settings-pagewrap" data-settings-panel="account" hidden>
 
         <div class="settings-group-title">
           <span>同步</span>
@@ -233,14 +232,12 @@
       </div>
 
       <!-- 資金：實際帳務的每日交易額度、模擬帳務（只有台股）的起始本金與每日交易額度（pages/settings_capital.js 建立兩組） -->
-      <div class="settings-pagewrap" data-settings-panel="capital" hidden>
-        <h1 class="settings-page-title">資金</h1>
+      <div class="page-frame-view settings-pagewrap" data-settings-panel="capital" hidden>
         <div id="settingsCapitalGroups"></div>
       </div>
 
       <!-- 資料儲存：原始逐筆／五檔的保存天數、模型訓練資料，與會逐漸變大的資料的位置 -->
-      <div class="settings-pagewrap" data-settings-panel="storage" hidden>
-        <h1 class="settings-page-title">資料儲存</h1>
+      <div class="page-frame-view settings-pagewrap" data-settings-panel="storage" hidden>
 
         <div class="settings-group-title"><span>原始歷史資料</span></div>
         <div id="storageRetentionGroup" class="settings-group"></div>
@@ -280,8 +277,7 @@
       </div>
 
       <!-- 系統：服務狀態與連接埠（按「編輯連接埠」才出現改連接埠的欄位與步驟） -->
-      <div class="settings-pagewrap is-wide" data-settings-panel="system" hidden>
-        <h1 class="settings-page-title">系統</h1>
+      <div class="page-frame-view settings-pagewrap is-wide" data-settings-panel="system" hidden>
 
         <div class="settings-group-title"><span>啟動</span></div>
         <div class="settings-group">
@@ -320,7 +316,6 @@
         </div>
       </div>
 
-    </div>
   </div>
   <!-- 成功訊息（與包 2 的「復原」）：畫面上方浮出幾秒後消失；錯誤固定在那組按鈕左邊，不用這個 -->
   <div id="settingsToast" class="settings-toast-stack" role="status" aria-live="polite" hidden></div>

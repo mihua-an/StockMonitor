@@ -27,21 +27,12 @@ pub fn read_active_revision(config_root: &Path, domain: &str) -> RevisionRead {
             // Absent only when the revisions folder is missing or provably empty: any other error reading it
             // is an unusable store, so a default such as Futu persist:false never prunes on an I/O failure.
             // Only `r<digits>.json` is a revision (as config_revisions.py counts them): a leftover tmp is not.
-            return match fs::read_dir(dir.join("revisions")) {
-                Err(e) if e.kind() == io::ErrorKind::NotFound => RevisionRead::Absent,
+            return match crate::fsutil::list_dir(&dir.join("revisions")) {
                 Err(e) => RevisionRead::Unusable(format!("pointer missing and revisions unreadable: {e}")),
-                Ok(entries) => {
-                    for entry in entries {
-                        match entry {
-                            Ok(entry) if is_revision_file(&entry.file_name().to_string_lossy()) => {
-                                return RevisionRead::Unusable("pointer missing while revisions exist".into());
-                            }
-                            Ok(_) => {}
-                            Err(e) => return RevisionRead::Unusable(format!("pointer missing and revisions unreadable: {e}")),
-                        }
-                    }
-                    RevisionRead::Absent
+                Ok(entries) if entries.iter().any(|p| p.file_name().is_some_and(|n| is_revision_file(&n.to_string_lossy()))) => {
+                    RevisionRead::Unusable("pointer missing while revisions exist".into())
                 }
+                Ok(_) => RevisionRead::Absent,
             };
         }
         Err(e) => return RevisionRead::Unusable(format!("pointer unreadable: {e}")),

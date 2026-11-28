@@ -61,7 +61,7 @@ export function tradeEditorMarkup({ idPrefix, variant = "modal" }) {
   const windowed = variant === "window";
   const header = windowed ? "" : `<div class="account-trade-modal-header">
         <div><h3 id="${id("EditorTitle")}">新增交易</h3></div>
-        <button id="${id("CloseBtn")}" class="account-trade-modal-close" type="button" aria-label="關閉">×</button>
+        <button id="${id("CloseBtn")}" class="settings-icon-btn is-close" type="button" aria-label="關閉">×</button>
       </div>`;
   const dialogAttrs = windowed
     ? 'class="trade-window-dialog"'
@@ -96,7 +96,7 @@ export function tradeEditorMarkup({ idPrefix, variant = "modal" }) {
         <div class="account-trade-actions-right">
           <button id="${id("ResetBtn")}" class="btn secondary" type="button">清空</button>
           <button id="${id("CancelBtn")}" class="btn secondary" type="button">${windowed ? "關閉" : "取消"}</button>
-          <button id="${id("SubmitBtn")}" class="btn primary account-trade-submit-btn" type="button">送出</button>
+          <button id="${id("SubmitBtn")}" class="btn primary is-compact account-trade-submit-btn" type="button">送出</button>
         </div>
       </div>
     </section>`;

@@ -8,11 +8,12 @@ listing it twice. Nothing here writes.
 from __future__ import annotations
 
 import json
+import os
 import threading
 import time
 from collections import OrderedDict
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 import logging
 from service.platform.failure_record import record_failure
 from service.market.shared.session_identity_contract import iso_trading_date
@@ -42,11 +43,53 @@ class AnalysisEventArchive:
         self._lock = threading.Lock()
         # Each day's counts by its file's signature: a past day is parsed for them once.
         self._counts: dict[str, tuple[tuple[int, int], dict[str, int]]] = {}
+        # The damage last recorded for each file, by its signature: the event list and the counts parse the same file,
+        # and a damaged line is recorded once per version of it, by whichever reads it first.
+        self._damage_recorded: dict[Path, tuple[tuple[int, int], int]] = {}
+
+    def _newest_revisions(self, path: Path, stat: os.stat_result,
+                          keep: Callable[[dict[str, Any]], Any]) -> tuple[dict[str, tuple[int, int, Any]], int]:
+        """Every event's newest revision in a day's file -- event_id -> (revision, line number, keep(record)) -- and how
+        many lines were damaged (not JSON, not an object, no event_id). The line number is that of the kept revision: a
+        later revision of an older event is as new as its line. A last line without its newline is one B is still
+        writing while the file is fresh (not read yet); in a file untouched for longer it is a write that never
+        finished, and counts as damage."""
+        newest: dict[str, tuple[int, int, Any]] = {}
+        damage: list[tuple[str, Exception]] = []
+        line_number = 0
+        with path.open("r", encoding="utf-8") as handle:
+            for line in handle:
+                if not line.endswith("\n"):
+                    if time.time() - stat.st_mtime > TORN_LINE_AFTER_S:
+                        damage.append(("reading an analysis event archive", ValueError("its last line never finished")))
+                    break
+                if not line.strip():
+                    continue
+                line_number += 1
+                try:
+                    record = json.loads(line)
+                except ValueError as exc:
+                    damage.append(("decoding an analysis event archive line", exc))
+                    continue
+                event_id = str(record.get("event_id") or "") if isinstance(record, dict) else ""
+                if not event_id:
+                    damage.append(("reading an analysis event archive line", ValueError("no event_id")))
+                    continue
+                revision = int(record.get("revision") or 0)
+                held = newest.get(event_id)
+                if held is None or revision >= held[0]:
+                    newest[event_id] = (revision, line_number, keep(record))
+        recorded = ((stat.st_size, stat.st_mtime_ns), len(damage))
+        with self._lock:
+            first = self._damage_recorded.get(path) != recorded
+            self._damage_recorded[path] = recorded
+        if first:
+            for context, exc in damage:
+                record_failure(_failure_log, context, exc)
+        return newest, len(damage)
 
     def _newest_first(self, path: Path) -> tuple[list[dict[str, Any]], int]:
-        """The day's events newest first, and how many lines were damaged (not JSON, not an object, no event_id). A
-        last line without its newline is one B is still writing while the file is fresh (not read yet); in a file
-        untouched for longer it is a write that never finished, and counts as damage."""
+        """The day's events newest first, and how many lines were damaged."""
         try:
             stat = path.stat()
         except FileNotFoundError:  # not an error: no archive for that day yet
@@ -57,37 +100,8 @@ class AnalysisEventArchive:
             if hit and hit[0] == signature:
                 self._cache.move_to_end(path)
                 return hit[1], hit[2]
-        latest: dict[str, dict[str, Any]] = {}
-        # Line number of each event's kept revision: a later revision of an older event is as new as its line.
-        position: dict[str, int] = {}
-        line_number = 0
-        damaged = 0
-        with path.open("r", encoding="utf-8") as handle:
-            for line in handle:
-                if not line.endswith("\n"):
-                    if time.time() - stat.st_mtime > TORN_LINE_AFTER_S:
-                        damaged += 1
-                        record_failure(_failure_log, "reading an analysis event archive", ValueError("its last line never finished"))
-                    break
-                if not line.strip():
-                    continue
-                line_number += 1
-                try:
-                    record = json.loads(line)
-                except ValueError as exc:
-                    damaged += 1
-                    record_failure(_failure_log, "decoding an analysis event archive line", exc)
-                    continue
-                event_id = str(record.get("event_id") or "") if isinstance(record, dict) else ""
-                if not event_id:
-                    damaged += 1
-                    record_failure(_failure_log, "reading an analysis event archive line", ValueError("no event_id"))
-                    continue
-                previous = latest.get(event_id)
-                if previous is None or int(record.get("revision") or 0) >= int(previous.get("revision") or 0):
-                    latest[event_id] = record
-                    position[event_id] = line_number
-        events = [latest[e] for e in sorted(latest, key=position.__getitem__, reverse=True)]
+        newest, damaged = self._newest_revisions(path, stat, lambda record: record)
+        events = [record for _revision, _line, record in sorted(newest.values(), key=lambda held: held[1], reverse=True)]
         with self._lock:
             self._cache[path] = (signature, events, damaged)
             self._cache.move_to_end(path)
@@ -122,29 +136,24 @@ class AnalysisEventArchive:
             signature = (stat.st_size, stat.st_mtime_ns)
             held = self._counts.get(date_text)
             if held is None or held[0] != signature:
-                held = (signature, self._count_day(path))
+                held = (signature, self._count_day(path, stat))
                 self._counts[date_text] = held
             out[date_text] = held[1]
         return out
 
-    def _count_day(self, path: Path) -> dict[str, int]:
-        newest: dict[str, tuple[int, str, str]] = {}
-        with path.open("r", encoding="utf-8") as handle:
-            for line in handle:
-                try:
-                    record = json.loads(line)
-                except ValueError:  # not an error: a damaged line is recorded where the day's events are read (_newest_first)
-                    continue
-                event_id = str(record.get("event_id") or "") if isinstance(record, dict) else ""
-                revision = int(record.get("revision") or 0) if event_id else 0
-                if event_id and (event_id not in newest or revision >= newest[event_id][0]):
-                    newest[event_id] = (revision, str(record.get("direction") or "") if record.get("state") != "REVOKED" else "REVOKED", str(record.get("code") or ""))
-        shown = [(direction, code) for _revision, direction, code in newest.values() if direction != "REVOKED"]
+    def _count_day(self, path: Path, stat: os.stat_result) -> dict[str, int]:
+        # What is counted of each event's newest revision; a revoked event is not one (as the event list shows it,
+        # ui/renderer/js/core/event_feed_format.js).
+        newest, _damaged = self._newest_revisions(
+            path, stat, lambda record: (record.get("state") == "REVOKED", str(record.get("direction") or ""), str(record.get("code") or "")))
+        shown = [(direction, code) for _revision, _line, (revoked, direction, code) in newest.values() if not revoked]
         return {"events": len(shown), "up": sum(d == "up" for d, _ in shown), "down": sum(d == "down" for d, _ in shown),
                 "codes": len({code for _, code in shown})}
 
-    def read(self, date_text: str, limit: int = 500) -> dict[str, Any]:
-        """One trading day's events. ValueError for a value that is not a trading date: it becomes a file name
+    def read(self, date_text: str, limit: int | None = None) -> dict[str, Any]:
+        """One trading day's events: all of them, or the newest `limit` for a view that shows only the latest (the live
+        tape's ARCHIVE). A page that shows the day (資料中心's 事件, 歷史回放) names no limit: a bound it chose would
+        drop the day's earliest events. ValueError for a value that is not a trading date: it becomes a file name
         (`?date=../x` would read a sibling .jsonl outside the events directory)."""
         date_text = iso_trading_date(str(date_text or "").strip())
         root = self.root.resolve()
@@ -152,9 +161,10 @@ class AnalysisEventArchive:
         if path.parent != root:
             return {"ok": False, "error": "INVALID_DATE", "date": None, "events": [], "count": 0,
                     "authority": "analysis_runtime", "source": "analysis_event_archive"}
-        # Newest first, like the live tape; bounded to the newest `limit`.
+        # Newest first, like the live tape.
         events, damaged = self._newest_first(path)
-        events = events[:max(1, int(limit))]
+        if limit is not None:
+            events = events[:max(1, int(limit))]
         # Whether B wrote this day's archive at all: a day archived with no events is not a missing archive. Damaged
         # lines say the events read are not all the day had.
         return {"ok": True, "date": date_text, "events": events, "count": len(events), "archived": path.is_file(),

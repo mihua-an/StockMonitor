@@ -61,6 +61,15 @@ pub fn list_dir(dir: &Path) -> io::Result<Vec<PathBuf>> {
     Ok(paths)
 }
 
+/// Takes the exclusive lock of the lock file `name` in `dir` (both created when absent), waiting while another
+/// process holds it; held until the returned file is dropped. The one directory lock of Rust A and Rust B.
+pub fn lock_file(dir: &Path, name: &str) -> io::Result<fs::File> {
+    fs::create_dir_all(dir)?;
+    let file = fs::File::options().create(true).truncate(false).write(true).open(dir.join(name))?;
+    file.lock()?;
+    Ok(file)
+}
+
 /// A failed atomic write that the caller keeps running after: counted per target and logged once per distinct
 /// error (repeats of the same error are counted, not printed again). Returns the running failure count.
 pub struct WriteFailures {

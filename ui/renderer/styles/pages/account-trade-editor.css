@@ -25,23 +25,6 @@
   backdrop-filter: blur(3px);
 }
 
-.account-trade-modal-close {
-  width: 32px;
-  height: 32px;
-  border: 1px solid var(--slate-700);
-  border-radius: 8px;
-  background: var(--blue-900x-16);
-  color: var(--slate-300);
-  font-size: 22px;
-  line-height: 1;
-  cursor: pointer;
-}
-
-.account-trade-modal-close:hover {
-  background: var(--slate-800);
-  color: var(--white);
-}
-
 .account-trade-modal-body {
   padding: 16px 18px;
 }
@@ -172,22 +155,13 @@
 
 .account-trade-time-field input:disabled {
   cursor: not-allowed;
-  opacity: .45;
   background: var(--gray-900);
   color: var(--slate-500);
 }
 
+/* 送出 is a shared .btn.primary.is-compact; here only its width. */
 .account-trade-submit-btn {
   min-width: 86px;
-  background: var(--blue-600);
-  border-color: var(--blue-600);
-  color: var(--white);
-  font-weight: 800;
-}
-
-.account-trade-submit-btn:hover {
-  background: var(--blue-700);
-  border-color: var(--blue-700);
 }
 
 @media (max-width: 760px) {

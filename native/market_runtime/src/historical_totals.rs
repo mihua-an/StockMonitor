@@ -96,24 +96,18 @@ fn stamp(meta: &fs::Metadata) -> io::Result<u64> {
 /// read as an absent partition.
 fn listing(date_dir: &Path) -> io::Result<BTreeMap<(String, String), u64>> {
     let mut found = BTreeMap::new();
-    let sessions = match fs::read_dir(date_dir) {
-        Ok(sessions) => sessions,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(found),
-        Err(e) => return Err(e),
-    };
-    for session in sessions {
-        let session = session?;
-        let name = session.file_name().to_string_lossy().into_owned();
+    let name_of = |path: &Path| path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    for session in crate::fsutil::list_dir(date_dir)? {
+        let name = name_of(&session);
         let Some(session_name) = name.strip_prefix("session=") else { continue };
-        for code in fs::read_dir(session.path())? {
-            let code = code?;
-            let code_name = code.file_name().to_string_lossy().into_owned();
+        for code in crate::fsutil::list_dir(&session)? {
+            let code_name = name_of(&code);
             if code_name.starts_with('.') {
                 continue;
             }
             // The folder's own metadata, not the listing's copy: NTFS updates a child's times in its parent's listing
             // lazily, so the listing can show a time the folder no longer has.
-            let meta = fs::metadata(code.path())?;
+            let meta = fs::metadata(&code)?;
             if !meta.is_dir() {
                 continue;
             }
@@ -147,12 +141,11 @@ fn read_partition(partition_dir: &Path, session: &str, code: &str, stamp_ns: u64
         .map(|(lane, report)| (lane.clone(), report.get("events").and_then(Value::as_u64).unwrap_or(0))).collect())
         .unwrap_or_default();
     let mut bytes = 0;
-    for file in fs::read_dir(partition_dir)? {
-        let file = file?;
-        if file.file_name().to_string_lossy().starts_with('.') {
+    for file in crate::fsutil::list_dir(partition_dir)? {
+        if file.file_name().is_some_and(|n| n.to_string_lossy().starts_with('.')) {
             continue;
         }
-        let meta = file.metadata()?;
+        let meta = fs::symlink_metadata(&file)?;
         if meta.is_file() {
             bytes += meta.len();
         }

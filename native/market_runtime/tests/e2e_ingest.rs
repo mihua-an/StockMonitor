@@ -328,7 +328,7 @@ fn an_identity_that_is_no_path_component_is_refused_and_counted() {
     let d = Daemon::start("bad_identity", &[]);
     let mut p = d.client(SHIOAJI);
     let mut c = d.client(CONTROLLER);
-    for code in ["../2330", "23/30", "A".repeat(33).as_str()] {
+    for code in ["../2330", "23/30", "A".repeat(33).as_str(), " 2330", "2330 "] {
         let a = ingest(&mut p, trade("shioaji", "STK", code, "DAY", 1, 1_000_000));
         assert_eq!(a["accepted"], false, "{code}: {a}");
         assert_eq!(a["reason"], "INVALID_IDENTITY: code", "{code}: {a}");
@@ -340,7 +340,7 @@ fn an_identity_that_is_no_path_component_is_refused_and_counted() {
     assert_eq!(ok["accepted"], true, "{ok}");
     c.send(json!({"type": "metrics"}));
     let metrics = c.await_type("metrics")["payload"].clone();
-    assert_eq!(metrics["ingest"]["rejected_parse"], 4, "{metrics}");
+    assert_eq!(metrics["ingest"]["rejected_parse"], 6, "{metrics}");
     d.shutdown();
 }
 

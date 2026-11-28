@@ -151,7 +151,8 @@ export function buildHistoryTradeEntryMarkers() {
 
   const activeId = String(historyState.selectedDaytradeId || "");
   const uniqueEntries = new Map();
-  (Array.isArray(historyState.daytradeMarkerRows) ? historyState.daytradeMarkerRows : [])
+  // 交易明細's pairs, as last read: none are drawn before the first read answers.
+  historyState.tradeDetails.rows
     .filter((item) => String(item?.realized_date || "").slice(0, 10) === selectedDate)
     .filter((item) => String(item?.code || "") === selectedCode)
     .filter((item) => {

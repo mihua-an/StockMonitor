@@ -271,7 +271,7 @@ export function productListShellMarkup({ ariaLabel = "商品頁", provider = "sh
     <div data-role="product-list-pages" data-provider="${source}" class="tab-list product-list-pages" role="tablist" aria-label="${escapeHtml(ariaLabel)}"></div>
     <div class="product-list-tools" data-role="product-list-tools">
       ${columnSettingsButtonHtml({ label: "設定商品列表欄位", attributes: `data-role="product-column-settings" data-provider="${source}"` })}
-      <button data-role="product-page-edit" data-provider="${source}" class="product-list-tool-btn" type="button" aria-label="編輯商品頁">✎</button>
+      <button data-role="product-page-edit" data-provider="${source}" class="settings-icon-btn" type="button" aria-label="編輯商品頁">✎</button>
     </div>
   </div>
   <div class="table-wrap-plain product-list-table-wrap">

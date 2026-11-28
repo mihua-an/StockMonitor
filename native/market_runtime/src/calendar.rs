@@ -142,14 +142,19 @@ impl Calendar {
         BUNDLED.get_or_init(Calendar::default)
     }
 
+    /// `source|market`'s session named `session` on a whole day.
+    pub fn session(&self, source: &str, market: &str, session: &str) -> Option<&Segment> {
+        self.segments(CalKey { source, market, session: None, date: None }).iter().find(|s| s.name == session)
+    }
+
     /// The first trading minute of `source|market`'s session named `session` on a whole day.
     pub fn session_open(&self, source: &str, market: &str, session: &str) -> Option<i32> {
-        self.segments(CalKey { source, market, session: None, date: None }).iter().find(|s| s.name == session).map(|s| s.start)
+        self.session(source, market, session).map(|s| s.start)
     }
 
     /// The last trading minute of `source|market`'s session named `session` on a whole day.
     pub fn session_close(&self, source: &str, market: &str, session: &str) -> Option<i32> {
-        self.segments(CalKey { source, market, session: None, date: None }).iter().find(|s| s.name == session).map(|s| s.end)
+        self.session(source, market, session).map(|s| s.end)
     }
 
     pub fn from_json(text: &str) -> Result<Self, String> {

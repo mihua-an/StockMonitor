@@ -6,6 +6,7 @@ import { syncEventMarkerToggle } from "../../core/components/trend_header_presen
 import { bindProductQuoteHeaders, productQuoteSearchHtml, registerProductQuoteSearchProvider } from "../../core/components/product_quote_search.js";
 import { setStockTrendEventMarkersVisible, stockTrendEventMarkersVisible, subscribeStockTrendEventMarkers } from "../../core/event_markers.js";
 import { displayInstrumentName, onInstrumentNamesLearned, requestInstrumentNames } from "../../core/instrument_names.js";
+import { matchesStock } from "../../core/stock_match.js";
 import { canonicalMoomooCode, formatMoomooDisplaySymbol } from "../../market_data/moomoo_symbol.js";
 import { renderProductCards } from "../realtime/components/product_cards.js";
 import { instrumentOf, loadProductSides, productMonths, productSides, setProductChoice, sidePickerOf, productChoice, subscribeProductSides } from "../realtime/product_sides.js";
@@ -200,7 +201,7 @@ export class WorkspaceProductDock {
       if (item.futu) continue;
       const name = displayInstrumentName("shioaji", item.code, item.name);
       const fut = productSides(item.code).fut;
-      if (!fut || !(item.code.includes(query) || name.includes(query) || fut.category.includes(query))) continue;
+      if (!fut || !(matchesStock({ code: item.code, name }, query) || matchesStock({ code: fut.category }, query))) continue;
       for (const month of productMonths(item.code)) found.push({ code: `${fut.category}${month}`, name: `${name} ${month.slice(4)}月`, note: "期貨" });
     }
     return found;

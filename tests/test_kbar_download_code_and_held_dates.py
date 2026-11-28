@@ -43,8 +43,8 @@ def test_a_held_date_is_read_by_the_charts_reader(tmp_path, monkeypatch):
     monkeypatch.setattr(history_download, "tw_is_trading_day", lambda day: day.weekday() < 5)
     path = tmp_path / "kbars" / "source=shioaji" / "market=STK" / "2330.json"
     path.parent.mkdir(parents=True)
-    path.write_text(json.dumps({"sessions": {"DAY": {"daily": {"2026-11-03": [1, 2, 0, 1, 5]},
-                                                      "intraday": {"2026-11-04": {"timeframe": 1, "bars": []}}}}}),
+    path.write_text(json.dumps({"schema": "kbar-code-v2", "sessions": {"DAY": {"daily": {"2026-11-03": [1, 2, 0, 1, 5]},
+                                                                             "intraday": {"2026-11-04": {"1": []}}}}}),
                     encoding="utf-8")
     plan = manager_on(tmp_path).preview(" 2330 ", "2026-11-02", "2026-11-06")
     assert plan["code"] == "2330"

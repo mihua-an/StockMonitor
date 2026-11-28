@@ -64,7 +64,7 @@ assert.ok(pip, "the running date has a progress block");
 assert.match(live, /job-log-row now[^>]*>.*?10\/28 原始行情 → 特徵檔.*?<div class="job-log-pip">/, "inside the running date's line");
 assert.deepEqual([...pip.matchAll(/class="job-log-phase( \w+)?">(\w+)</g)].map((m) => `${m[2]}${m[1] ? `:${m[1].trim()}` : ""}`),
   ["verify:done", "replay:now", "labels", "write", "load"]);
-assert.match(pip, /<i style="width:51%"><\/i>/);
+assert.match(pip, /<span class="job-bar"><i class="job-bar-fill" style="width:51%"><\/i><\/span>/);
 const figs = pip.match(/class="job-log-figs">(.*?)<\/span>/)[1].replace(/<\/?b>/g, "");
 assert.equal(figs, "51%  1.25M/2.41M  9.8k/s  0:02:08  eta 0:01:58");
 assert.doesNotMatch(running, /job-log-pip/, "no progress block on a line that is not computing a date");

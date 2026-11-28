@@ -49,6 +49,11 @@ async function scenario(base) {
   layout.messageSuccess = measure(message);
   message.classList.remove("success");
   message.textContent = "";
+  // 交易時間 disabled: the form's disabled field at .65 (docs/decisions.md, A-1116-34).
+  const time = document.getElementById("twTime");
+  time.disabled = true;
+  layout.timeDisabledOpacity = getComputedStyle(time).opacity;
+  time.disabled = false;
   const classes = [...shell.querySelectorAll("[class]")].flatMap((node) => [...node.classList]);
   return { layout, modalClasses: [...new Set(classes.filter((name) => name.startsWith("account-trade-modal")))] };
 }
@@ -72,6 +77,11 @@ app.whenReady().then(async () => {
     if (grid.columns.split(" ").length !== 2) problems.push(`two field columns at 504 px: ${grid.columns}`);
     if (footer.padding !== "0px 18px 16px" || footer.border !== "0px 0px 0px 0px" || footer.display !== "flex") problems.push(`the footer: ${JSON.stringify(footer)}`);
     if (messageError.padding !== "7px 9px") problems.push(`the message: ${JSON.stringify(messageError)}`);
+    if (seen.layout.timeDisabledOpacity !== "0.65") problems.push(`交易時間 disabled opacity: ${seen.layout.timeDisabledOpacity}`);
+    // One rule gives a disabled field its opacity (.finance-field .search:disabled); the 交易時間 rule sets none.
+    const editorCss = fs.readFileSync(path.join(__dirname, "..", "ui", "renderer", "styles", "pages", "account-trade-editor.css"), "utf8");
+    const timeRule = /\.account-trade-time-field input:disabled\s*\{([^}]*)\}/.exec(editorCss)?.[1] ?? "";
+    if (/opacity/.test(timeRule)) problems.push(`a second disabled opacity on 交易時間: ${timeRule.trim()}`);
     if (problems.length) throw new Error(problems.join("; "));
     console.log("trade window form layout ui contract passed");
     app.exit(0);

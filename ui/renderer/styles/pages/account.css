@@ -38,10 +38,6 @@
   cursor: pointer;
 }
 
-.account-trade-row:hover {
-  background: var(--blue-500-a13);
-}
-
 .account-load-error-banner {
   max-width: var(--page-frame-max);
   margin: 0 auto 12px;
@@ -63,14 +59,6 @@
 
 .account-notice-text {
   min-width: 0;
-}
-
-/* A number at a row's end (資金, 績效亮點, 當沖數據). */
-.account-item-number {
-  color: var(--slate-300);
-  font-size: 14px;
-  font-variant-numeric: tabular-nums;
-  white-space: nowrap;
 }
 
 /* A short note beside a group title or under an empty group's line. */
@@ -208,7 +196,8 @@
   cursor: pointer;
 }
 
-.account-row-icon-btn:hover:not(:disabled) {
+.account-row-icon-btn:hover:not(:disabled),
+.account-row-icon-btn.active {
   border-color: var(--blue-500);
   background: var(--blue-950);
   color: var(--white);
@@ -229,11 +218,6 @@
   stroke-linejoin: round;
 }
 
-.account-row-icon-btn[data-daily-action="play"] svg {
-  fill: currentColor;
-  stroke: currentColor;
-}
-
 .account-direction-filter-table {
   min-width: 980px;
 }
@@ -247,12 +231,6 @@
 }
 
 /* The day's trades wrap as text does, not as the table's one-line cells. */
-
-.account-row-icon-btn.active {
-  border-color: var(--blue-500);
-  background: var(--blue-950);
-  color: var(--white);
-}
 
 /* 矩陣固定欄寬與置中，標題與收益數字垂直對齊同一欄。 */
 .account-matrix-table {
@@ -461,44 +439,6 @@
   font-weight: 800;
 }
 
-/* 零股 / 當沖是緊湊的 segmented control。 */
-.account-stock-inline-mode-switch {
-  display: inline-flex;
-  align-items: center;
-  gap: 3px;
-  padding: 3px;
-  border: 1px solid var(--blue-800x-20);
-  border-radius: 11px;
-  background: var(--surface-panel);
-  box-shadow: inset 0 0 0 1px var(--slate-400-a03);
-}
-
-.account-stock-inline-mode-btn {
-  min-width: 58px;
-  height: 30px;
-  padding: 0 13px;
-  border: 0;
-  border-radius: 8px;
-  background: transparent;
-  color: var(--slate-400);
-  font: inherit;
-  font-size: 13px;
-  font-weight: 800;
-  cursor: pointer;
-  transition: background .15s ease, color .15s ease, box-shadow .15s ease;
-}
-
-.account-stock-inline-mode-btn:hover:not(.active) {
-  background: var(--slate-700-a42);
-  color: var(--blue-100);
-}
-
-.account-stock-inline-mode-btn.active {
-  background: var(--blue-600);
-  color: var(--white);
-  box-shadow: 0 2px 8px var(--blue-600-a30);
-}
-
 .account-stock-inline-table-wrap {
   max-height: none;
 }
@@ -662,7 +602,7 @@
 
 /* 個股數據：主表只保留快速比較欄位，完整統計在列內展開。 */
 .account-daily-raw-row:hover {
-  background: var(--blue-600-a06);
+  background: var(--row-hover-bg);
 }
 
 /* ===== Diagnostic fixes / compact transaction details ===== */
@@ -877,15 +817,6 @@
   transition: background-color .14s ease, box-shadow .14s ease;
 }
 
-.account-daytrade-bucket-row:hover {
-  background: var(--sky-400-a08);
-}
-
-.account-daytrade-bucket-row.active {
-  background: var(--sky-400-a14);
-  box-shadow: inset 3px 0 0 var(--sky-400-a85);
-}
-
 .account-daytrade-bucket-detail {
   border-top: 1px solid var(--slate-400-a18);
 }
@@ -1021,10 +952,6 @@
   cursor: pointer;
 }
 
-.account-stock-inline-daytrade-table tbody tr.account-stock-inline-replayable:hover > td {
-  background-color: var(--blue-600-a10);
-}
-
 .account-page .account-pair-table {
   min-width: 0;
   max-width: 100%;
@@ -1053,11 +980,6 @@
   cursor: pointer;
 }
 
-.account-daytrade-detail-replayable:hover > td,
-.account-daytrade-report-replayable:hover > td {
-  background: var(--blue-600-a10);
-}
-
 /* 每日 / 配對主表讓 wrapper 負責真正的圓角裁切；排序 th 反白不會把角落蓋成直角。 */
 .account-page .account-daily-table,
 .account-page .account-pair-table {
@@ -1074,11 +996,9 @@
   border-bottom-right-radius: 11px;
 }
 
-/* 回放來源 Row 持續保留選取提示，使用者在 Replay 展開後仍能辨認自己點的是哪一筆。 */
-.account-active-source-row > td,
-.account-active-source-row.account-daily-pair-row {
+/* The row whose replay is open keeps the shared selected-row colour, so the clicked row stays recognisable. */
+.account-active-source-row {
   background: var(--row-active-bg);
-  box-shadow: inset 3px 0 0 var(--blue-400);
 }
 
 /* Keep the complete segmented control on one line even when the account pane
@@ -1163,18 +1083,6 @@
   transition: background-color .14s ease, box-shadow .14s ease;
 }
 
-.account-daytrade-weekday-row:hover > td {
-  background: var(--sky-400-a08);
-}
-
-.account-daytrade-weekday-row.active > td {
-  background: var(--sky-400-a14);
-}
-
-.account-daytrade-weekday-row.active > td:first-child {
-  box-shadow: inset 3px 0 0 var(--sky-400-a90);
-}
-
 .account-daytrade-weekday-detail {
   padding: 7px 7px 10px;
   border-top: 1px solid var(--sky-400-a22);
@@ -1190,16 +1098,13 @@
   }
 }
 
-/* 「交易資料」頁沒有外層卡片/說明框，只有表格本身。 */
+/* 「交易資料」is the table alone; its card (rounded, dark header) is the data grid's page variant. */
 .account-trades-view {
   min-width: 0;
 }
 
 .account-page .account-trades-wrap {
   max-height: 520px;
-  border: 0;
-  border-radius: 0;
-  background: transparent;
 }
 
 .account-page .account-trades-table {

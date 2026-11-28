@@ -165,12 +165,8 @@ impl Publisher {
 
     /// Takes the lock, waiting while another process holds it.
     fn lock(&self) -> Result<PublisherLock, String> {
-        std::fs::create_dir_all(&self.dir).map_err(|e| format!("mkdir {}: {e}", self.dir.display()))?;
-        let path = self.dir.join(LOCK_FILE);
-        let file = File::options().create(true).truncate(false).write(true).open(&path)
-            .map_err(|e| format!("daily summary lock {}: {e}", path.display()))?;
-        file.lock().map_err(|e| format!("daily summary lock {}: {e}", path.display()))?;
-        Ok(PublisherLock(file))
+        market_runtime::fsutil::lock_file(&self.dir, LOCK_FILE).map(PublisherLock)
+            .map_err(|e| format!("daily summary lock {}: {e}", self.dir.join(LOCK_FILE).display()))
     }
 
     /// A session's materialization: its summary, of every code the session held, is the session's summary.
@@ -222,28 +218,36 @@ impl Publisher {
     }
 }
 
+/// The entries of `dir` whose name starts with `prefix`; a directory that cannot be listed is recorded and read as
+/// holding none (its summaries get no verdict this time).
+fn verdict_entries(dir: &Path, prefix: &str) -> Vec<std::path::PathBuf> {
+    match market_runtime::fsutil::list_dir(dir) {
+        Ok(paths) => paths.into_iter().filter(|p| p.file_name().is_some_and(|n| n.to_string_lossy().starts_with(prefix))).collect(),
+        Err(e) => {
+            eprintln!("[analysis_runtime] daily summary verdict: listing {}: {e}", dir.display());
+            Vec::new()
+        }
+    }
+}
+
 fn write_missing_verdicts(dir: &Path) -> usize {
     let mut written = 0;
-    let Ok(sources) = std::fs::read_dir(dir) else { return 0 };
-    for source in sources.flatten().filter(|e| e.file_name().to_string_lossy().starts_with("source=")) {
-        let Ok(dates) = std::fs::read_dir(source.path().join("market=STK")) else { continue };
-        for date in dates.flatten().filter(|e| e.file_name().to_string_lossy().starts_with("trading_date=")) {
-            let Ok(files) = std::fs::read_dir(date.path()) else { continue };
-            for file in files.flatten() {
-                let name = file.file_name().to_string_lossy().into_owned();
-                if !name.starts_with("session=") || !name.ends_with(".json") || name.ends_with(".verdict.json")
-                    || verdict_path(&file.path()).exists() {
+    for source in verdict_entries(dir, "source=") {
+        for date in verdict_entries(&source.join("market=STK"), "trading_date=") {
+            for file in verdict_entries(&date, "session=") {
+                let name = file.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                if !name.ends_with(".json") || name.ends_with(".verdict.json") || verdict_path(&file).exists() {
                     continue;
                 }
-                let summary = match std::fs::read(file.path()).map_err(|e| e.to_string())
+                let summary = match std::fs::read(&file).map_err(|e| e.to_string())
                     .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).map_err(|e| e.to_string())) {
                     Ok(summary) => summary,
                     Err(e) => {
-                        eprintln!("[analysis_runtime] daily summary verdict: reading {}: {e}", file.path().display());
+                        eprintln!("[analysis_runtime] daily summary verdict: reading {}: {e}", file.display());
                         continue;
                     }
                 };
-                match write_verdict(&file.path(), &summary) {
+                match write_verdict(&file, &summary) {
                     Ok(()) if verdict_doc(&summary).is_some() => written += 1,
                     Ok(()) => {}
                     Err(e) => eprintln!("[analysis_runtime] daily summary verdict: {e}"),
@@ -255,18 +259,11 @@ fn write_missing_verdicts(dir: &Path) -> usize {
 }
 
 /// One committed partition's entry, only from a partition that is still the content its manifest describes
-/// (verify.rs): Err says why not.
+/// (verify::committed_events): Err says why not.
 fn partition_entry(market: &str, dir: &Path) -> Result<Value, String> {
-    let verdict = crate::verify::partition(dir);
-    match verdict["problem"].as_str() {
-        Some("") => {}
-        problem => return Err(problem.unwrap_or("the partition has no verdict").to_string()),
-    }
+    let events = crate::verify::committed_events(dir)?;
     let manifest: Value = std::fs::read(dir.join("manifest.json")).map_err(|e| e.to_string())
         .and_then(|raw| serde_json::from_slice(&raw).map_err(|e| e.to_string()))?;
-    let text = std::fs::read_to_string(dir.join("events.jsonl")).map_err(|e| e.to_string())?;
-    let events = text.lines().filter(|l| !l.trim().is_empty())
-        .map(|l| MarketEvent::decode_slice(l.as_bytes()).map_err(|e| e.to_string())).collect::<Result<Vec<_>, _>>()?;
     Ok(code_entry(market, &events, manifest["completeness"].as_str().unwrap_or("unknown"), manifest["volume_gaps"].as_u64()))
 }
 
@@ -281,24 +278,33 @@ pub fn summarize_history(historical_root: &Path, out_dir: &Path, source: &str, d
     for date in dates {
         for market in ["STK", "IDX"] {
             let day = PartitionKey::new(source, market, date, "", "").date_dir(historical_root);
-            let Ok(sessions) = std::fs::read_dir(&day) else { continue };
-            for session in sessions.flatten() {
-                let name = session.file_name().to_string_lossy().into_owned();
+            let sessions = match market_runtime::fsutil::list_dir(&day) {
+                Ok(sessions) => sessions,
+                Err(e) => {
+                    problems.push(json!({"date": day.to_string_lossy(), "error": format!("cannot be listed: {e}")}));
+                    continue;
+                }
+            };
+            for session in sessions {
+                let name = session.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
                 let Some(session_name) = name.strip_prefix("session=").map(str::to_owned) else { continue };
                 let mut codes = Map::new();
-                let Ok(dirs) = std::fs::read_dir(session.path()) else {
-                    problems.push(json!({"session": day.join(&name).to_string_lossy(), "error": "cannot be listed"}));
-                    continue;
+                let dirs = match market_runtime::fsutil::list_dir(&session) {
+                    Ok(dirs) => dirs,
+                    Err(e) => {
+                        problems.push(json!({"session": session.to_string_lossy(), "error": format!("cannot be listed: {e}")}));
+                        continue;
+                    }
                 };
                 let mut damaged = false;
-                for dir in dirs.flatten().filter(|d| !market_runtime::historical_store::is_hidden(&d.path())) {
-                    match partition_entry(market, &dir.path()) {
+                for dir in dirs.into_iter().filter(|d| !market_runtime::historical_store::is_hidden(d)) {
+                    match partition_entry(market, &dir) {
                         Ok(entry) => {
-                            codes.insert(dir.file_name().to_string_lossy().to_uppercase(), entry);
+                            codes.insert(dir.file_name().map(|n| n.to_string_lossy().to_uppercase()).unwrap_or_default(), entry);
                         }
                         Err(error) => {
                             damaged = true;
-                            problems.push(json!({"partition": dir.path().to_string_lossy(), "error": error}));
+                            problems.push(json!({"partition": dir.to_string_lossy(), "error": error}));
                         }
                     }
                 }

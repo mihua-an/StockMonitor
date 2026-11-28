@@ -19,7 +19,7 @@ let draggingKey = "";
 // The ⚙ that opens the panel: one button for every table that has one (商品列表's tools, 成交明細's title bar).
 // `attributes` are the host's own data-* attributes (its role, its provider), already escaped.
 export function columnSettingsButtonHtml({ label = "欄位設定", attributes = "" } = {}) {
-  return `<button type="button" class="product-list-tool-btn" ${attributes} aria-label="${escapeHtml(label)}">⚙</button>`;
+  return `<button type="button" class="settings-icon-btn" ${attributes} aria-label="${escapeHtml(label)}">⚙</button>`;
 }
 
 // `anchor`: the component the ⚙ belongs to (its whole card); the panel opens beside it.
@@ -62,12 +62,12 @@ function ensurePanel() {
       <div class="product-list-column-settings-head">
         <span class="product-list-column-settings-icon" aria-hidden="true">⚙</span>
         <b>欄位設定</b>
-        <button type="button" class="product-list-column-settings-close" data-column-settings-close aria-label="取消">✕</button>
+        <button type="button" class="settings-icon-btn" data-column-settings-close aria-label="取消">✕</button>
       </div>
       <div id="quoteColumnSettingsList" class="product-list-column-settings-list"></div>
       <div class="product-list-column-settings-actions">
-        <button id="quoteColumnCancelBtn" class="product-list-column-settings-cancel" type="button">取消</button>
-        <button id="quoteColumnDoneBtn" class="product-list-column-settings-done" type="button">完成</button>
+        <button id="quoteColumnCancelBtn" class="btn secondary is-compact" type="button">取消</button>
+        <button id="quoteColumnDoneBtn" class="btn primary is-compact" type="button">完成</button>
       </div>
     </div>`;
   document.body.appendChild(overlay);

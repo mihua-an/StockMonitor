@@ -51,14 +51,15 @@ async function scenario(base) {
     fail(`the notice must cover the pane: ${JSON.stringify(box)} vs ${JSON.stringify(hostBox)}`);
   }
   if (getComputedStyle(overlay).position !== "absolute") fail("the notice is laid over, not in the flow");
-  const fill = overlay.querySelector(".analysis-rebuild-fill");
+  const fill = overlay.querySelector(".analysis-rebuild-bar > .job-bar-fill");
   const bar = overlay.querySelector(".analysis-rebuild-bar");
   const ratio = (el) => el.getBoundingClientRect().width / bar.getBoundingClientRect().width;
   if (Math.abs(ratio(fill) - 0.4) > 0.02) fail(`bar fill ${ratio(fill)}`);
 
   push({ state: "CATCHING_UP", progress: 0.75, cursor: 750, head: 1000, catch_up_from: 0 });
-  if (host.querySelector(".analysis-rebuild-fill") !== fill) fail("a new progress must update the same bar, not rebuild it");
-  if (!overlay.textContent.includes("75%") || Math.abs(ratio(fill) - 0.75) > 0.02) fail(`progress not updated: ${overlay.textContent}`);
+  if (host.querySelector(".analysis-rebuild-bar > .job-bar-fill") !== fill) fail("a new progress must update the same bar, not rebuild it");
+  // The shared bar eases to a new width (job-status.css .job-bar-fill): the width set is checked, not the one drawn mid-way.
+  if (!overlay.textContent.includes("75%") || parseFloat(fill.style.width) !== 75) fail(`progress not updated: ${overlay.textContent} ${fill.style.width}`);
 
   push({ state: "CATCHING_UP", progress: null, cursor: 750, head: 1000, catch_up_from: null });
   if (overlay.hidden || overlay.querySelector(".analysis-rebuild-bar") || /%/.test(overlay.textContent)) {

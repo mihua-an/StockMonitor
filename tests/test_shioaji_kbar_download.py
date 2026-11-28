@@ -43,7 +43,7 @@ def test_success_aggregates_daily_and_persists_minutes(tmp_path):
     assert len(repo.calls) == 1
     session = json.loads((tmp_path / "kbars" / "source=shioaji" / "market=STK" / "2330.json").read_bytes())["sessions"]["DAY"]
     assert session["daily"] == {}, "the daily bar is folded by Rust B from the minutes, not sent"
-    assert session["intraday"]["2026-09-01"]["bars"][0][0] == 539
+    assert session["intraday"]["2026-09-01"]["1"][0][0] == 539
 
 
 def test_unknown_usage_and_no_samples_are_conservative(tmp_path):

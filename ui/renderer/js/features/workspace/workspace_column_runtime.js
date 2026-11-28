@@ -10,8 +10,8 @@ import { StockOrderBookAdapter } from "../../core/orderbook_adapters.js";
 import { resolveInstrumentDisplayName } from "../../core/instrument_names.js";
 import { projectBenchmarkSeries } from "../../core/trend_overlay.js";
 import { createRealtimeTradeDetailController, TRADE_DETAIL_PAGE_SIZE } from "../../market_data/trade_detail_controller.js";
-import { tickVolume, tickTime, canonicalTradeSide, canonicalDisplayFrame, normalizeDaemonPriceVolume } from "../../market_data/realtime_market_math.js";
-import { mergeFirstPage } from "../../market_data/trade_detail/tape_rows.js";
+import { canonicalDisplayFrame, normalizeDaemonPriceVolume } from "../../market_data/realtime_market_math.js";
+import { mergeFirstPage, tapeRow } from "../../market_data/trade_detail/tape_rows.js";
 import { positiveNumberOrNull, numberOrNull } from "../../core/numbers.js";
 import { withMarketRead } from "../../core/market_read_adapters.js";
 import { INDEX_FUTURE_PRODUCTS, stockCanonicalViewSpec } from "../../market_data/stock_view_spec.js";
@@ -236,17 +236,9 @@ export class WorkspaceColumn {
     let mapped = this.tickRows?.pageRows === pagerState.rows && this.tickRows?.trades === trades ? this.tickRows.mapped : null;
     if (!mapped) {
       const rows = mergeFirstPage(pagerState.rows, trades, { limit: TRADE_DETAIL_PAGE_SIZE });
-      mapped = rows.map((tick) => ({
-        time: tickTime(tick),
-        price: numberOrNull(tick?.price ?? tick?.current ?? tick?.close),
-        volume: Number(tickVolume(tick) || 0),
-        tradeSide: canonicalTradeSide(tick),
-        ingestSequence: tick?.ingest_sequence ?? tick?.ingestSequence ?? null,
-        // The print's identity fields: the workspace tape keys its rows with tradeRowKey.
-        durable_sequence: tick?.durable_sequence ?? tick?.ingest_sequence ?? null,
-        exchange_ts_ns: tick?.exchange_ts_ns ?? null,
-        trade_id: tick?.trade_id ?? null,
-      }));
+      // The 成交明細 tape's one row (its identity fields included: the workspace tape keys its rows with tradeRowKey);
+      // the workspace shows no 大單 badge.
+      mapped = rows.map((tick) => tapeRow(tick, false));
       this.tickRows = { pageRows: pagerState.rows, trades, mapped };
     }
     const referencePrice = displayQuote(summary || {}).reference;

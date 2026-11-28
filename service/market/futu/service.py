@@ -28,7 +28,6 @@ from service.market.shared.provider_contract import (
     provider_readiness,
 )
 from service.market.shared.rust_live import RustDaemonEventSink, RustEventSink
-from service.market.lifecycle.session import futu_session_spec, resolve_session
 import logging
 from service.platform.failure_record import record_failure
 from service.market.futu.clock import utc_now
@@ -95,6 +94,8 @@ class FutuMarketService:
         # step is reported here, the context is kept.
         self.operation_state: dict[str, dict[str, Any]] = {}
         self._last_callback_at = ""
+        # When Market Runtime's US session became unknown here (None: known, or not read yet) -- _note_us_session.
+        self._us_session_unknown_since: str | None = None
         self.event_sink = event_sink or RustDaemonEventSink()
         # The OpenD connection the lifecycle runs (opend_lifecycle.py), reported here.
         self._opend = OpenDConnectionState(context_generation=_load_and_advance_persisted_generation_seed())
@@ -236,20 +237,51 @@ class FutuMarketService:
         return pollable, unknown
 
 
-    def _silent_watch_codes(self, watch_codes: list[str], now_monotonic: float) -> tuple[list[str], list[str]]:
+    def _us_session(self) -> dict[str, Any] | None:
+        """Market Runtime's US session (``session.current`` ``us``, native/market_runtime/src/us_session.rs), told on
+        the adapter-control connection -- A is the one judge of US trading days and sessions, half days included
+        (decisions.md 美股假日與時段). None while A has not told it: nothing is then judged against the US session.
+        Caller holds the lock."""
+        read = getattr(self.event_sink, "us_session", None)
+        us, reason = read() if callable(read) else (None, "NO_ADAPTER_REGISTERED")
+        self._note_us_session(us is not None, reason)
+        return us
+
+    def _note_us_session(self, known: bool, reason: str | None) -> None:
+        """One record when A's US session becomes unknown here and one when it is known again -- never one per status
+        read. Caller holds the lock."""
+        if not known and self._us_session_unknown_since is None:
+            self._us_session_unknown_since = utc_now()
+            _failure_log.warning(
+                "Futu US session unknown (%s): Market Runtime has not told it, so whether US data should be arriving "
+                "is not judged (no lane is called stale or idle for its session) until it does", reason)
+        elif known and self._us_session_unknown_since is not None:
+            _failure_log.info("Futu US session known again from Market Runtime (unknown since %s): freshness is judged again",
+                              self._us_session_unknown_since)
+            self._us_session_unknown_since = None
+
+    @staticmethod
+    def _session_active(code: str, us: dict[str, Any] | None) -> bool | None:
+        """Whether ``code``'s session trades now: crypto around the clock; a US code by A's phase (pre / regular /
+        after / overnight trade, closed does not -- a half day closes at 17:00); None when A's US session is unknown."""
+        if str(code or "").strip().upper().startswith("CC."):
+            return True
+        if us is None:
+            return None
+        return str(us.get("phase") or "") != "closed"
+
+    def _silent_watch_codes(self, watch_codes: list[str], now_monotonic: float,
+                            us: dict[str, Any] | None) -> tuple[list[str], list[str]]:
         """(watch codes in their session, "CODE:LANE" of each subscribed lane silent for WATCH_SILENT_SECONDS). Caller
         holds the lock. Diagnostics only: a quiet name is usually just quiet, so silence never decides readiness
         Each lane is judged on its own -- the newest mark across a code's lanes would hide one callback
-        family that stopped while another kept delivering.
+        family that stopped while another kept delivering. A code whose session is unknown (A has not told the US
+        session) is not judged.
         """
         in_session: list[str] = []
         silent: list[str] = []
         for code in watch_codes:
-            try:
-                if not resolve_session(futu_session_spec(code)).active:
-                    continue
-            except Exception as exc:
-                record_failure(_failure_log, "resolving the Futu session for a subscribed code", exc)
+            if not self._session_active(code, us):
                 continue
             in_session.append(code)
             for lane in self.subscription_manager.subscription_plan(code).watchlist_lanes:
@@ -276,13 +308,12 @@ class FutuMarketService:
             # is the one demand authority; the product the user opened is the instrument planned with its order book).
             lane_freshness = []
             active_codes: set[str] = set()
+            unjudged_codes: set[str] = set()
+            us = self._us_session()
             for (_market, code), lanes in sorted(planned.items(), key=lambda item: item[0][1]):
                 plan = self.subscription_manager.subscription_plan(code)
-                try:
-                    code_active = bool(resolve_session(futu_session_spec(code)).active)
-                except Exception as exc:
-                    record_failure(_failure_log, "resolving the Futu session for a planned code", exc)
-                    code_active = False
+                session_active = self._session_active(code, us)
+                code_active = bool(session_active)
                 for lane in lanes:
                     key = (code, lane)
                     last_monotonic = self._lane_last_event_monotonic.get(key)
@@ -295,6 +326,10 @@ class FutuMarketService:
                     delivering = age_seconds is not None and age_seconds <= threshold
                     if code_active or delivering:
                         active_codes.add(code)
+                    # A's US session unknown and nothing arriving: neither stale nor idle -- not judged.
+                    session_known = session_active is not None or delivering
+                    if not session_known:
+                        unjudged_codes.add(code)
                     lane_status = provider_lane_freshness(
                         provider="futu",
                         code=code,
@@ -304,6 +339,7 @@ class FutuMarketService:
                         last_event_at=self._lane_last_event_at.get(key),
                         age_seconds=age_seconds,
                         expected_active=code_active or delivering,
+                        session_known=session_known,
                         stale_after_seconds=threshold,
                     )
                     lane_status["stale_after_seconds"] = threshold
@@ -313,7 +349,7 @@ class FutuMarketService:
             # Readiness is what OpenD confirmed: every planned subscription acknowledged. Whether a name traded lately
             # proves nothing about the link -- a quiet name must not read as "not ready" until its first callback.
             watch_ready = desired_pairs <= confirmed_pairs
-            in_session, silent = self._silent_watch_codes(watch_codes, now_monotonic)
+            in_session, silent = self._silent_watch_codes(watch_codes, now_monotonic, us)
             worker_alive = bool(self._thread and self._thread.is_alive())
             # A fault of the link itself makes the provider STALE; silent lanes are reported below, never a verdict.
             stale_reason = None
@@ -327,7 +363,8 @@ class FutuMarketService:
                 connected=self._opend.connected,
                 worker_alive=worker_alive,
                 market_data_ready=watch_ready,
-                market_closed=bool(planned) and not active_codes,
+                # Closed only by A's word: a code whose session is unknown keeps the market from reading closed.
+                market_closed=bool(planned) and not active_codes and not unjudged_codes,
                 stale_reason=stale_reason,
             )
             return {

@@ -2,6 +2,7 @@
 // Pure HTML from the /api/training/models payload (api/training_application.py: models() with today()).
 import { escapeHtml } from "../../core/utility.js";
 import { numberOrNull } from "../../core/numbers.js";
+import { slotLabel } from "../../core/model_predictions.js";
 import { bytesText } from "../../core/diagnostics_format.js";
 import { formatSpan, compactCount, clockTime, int, stepCard, progressBar, figure, runningFigures, logRow, logGroup, logList, logEmpty,
   phasePip, phaseRemaining } from "../../core/job_status_view.js";
@@ -41,7 +42,7 @@ function localDateTime(iso, { year = true } = {}) {
   return `${year ? `${d.getFullYear()}/` : ""}${pad(d.getMonth() + 1)}/${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
 }
 
-const slotName = (slot) => escapeHtml(`${slot.horizon_minutes} 分${DIRECTION[slot.direction] || ""}`);
+const slotName = (slot) => escapeHtml(slotLabel(`${slot.horizon_minutes}m_${slot.direction}`));
 
 /** Which of the four steps a job is on: 檢查 → 計算特徵與標籤 (per date) → 訓練模型 (per slot) → 上線. */
 export function jobStep(job, running) {
@@ -51,11 +52,6 @@ export function jobStep(job, running) {
   if (/^(split|train|promote)\b/.test(step)) return 2;
   if (/^(features|dataset)\b/.test(step)) return 1;
   return 0;
-}
-
-function slotLabel(code) {
-  const m = /^(\d+)m_(up|down)$/.exec(String(code || ""));
-  return m ? `${m[1]} 分${DIRECTION[m[2]]}` : String(code || "");
 }
 
 const shortDate = (date) => String(date || "").slice(5).replace("-", "/");
@@ -375,7 +371,7 @@ export function renderImportanceCards(slots, selected) {
   return ["up", "down"].map((direction) => {
     const slot = (slots || []).find((s) => s.direction === direction && Number(s.horizon_minutes) === shown);
     const imp = slot?.feature_importance;
-    const title = `<div class="mc-imp-title"><span>${escapeHtml(`${shown ?? "--"} 分${DIRECTION[direction]}`)}</span>`
+    const title = `<div class="mc-imp-title"><span>${escapeHtml(shown === null ? DIRECTION[direction] : slotLabel(`${shown}m_${direction}`))}</span>`
       + (imp ? `<span class="mc-imp-method">${kindName(imp.kind)} · ${escapeHtml(IMPORTANCE_METHOD[imp.method] || imp.method || "")}</span>` : "")
       + "</div>";
     if (!imp?.top?.length) {

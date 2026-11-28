@@ -40,7 +40,8 @@ function createTradeForm({ fetch: transport, urlFor, timeoutMs = 20000, unconfir
     const mapping = Object.fromEntries(FORM_FIELDS.map((key) => [key, String(config?.[`google_form_param_${key}`] || "")]));
     const prefillUrl = String(config?.google_form_prefill_url || "").trim();
     if (!prefillUrl || FORM_FIELDS.some((key) => !mapping[key].trim())) {
-      throw new Error("Google Form 尚未設定完成。請先到主 App 的設定頁完成預填連結與對應參數。");
+      // The trade window shows this text as it is (trade_window.js): the settings are checked here only.
+      throw Object.assign(new Error("Google Form 尚未設定完成。請先到主 App 的設定頁完成預填連結與對應參數。"), { reason: "NOT_CONFIGURED" });
     }
     return { prefillUrl, mapping };
   }

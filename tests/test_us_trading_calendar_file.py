@@ -10,7 +10,6 @@ import pytest
 
 import config.market_holidays as holidays
 from service.market.futu.trading_calendar import FutuTradingCalendar
-from service.market.lifecycle.session import FUTU_US_ALL_SPEC, resolve_session
 
 SDK = SimpleNamespace(TradeDateMarket=SimpleNamespace(US="US"))
 NOVEMBER_TRADING_DAYS = [f"2026-11-{day:02d}" for day in (16, 17, 18, 19, 20, 23, 24, 25, 27, 30)]
@@ -80,21 +79,3 @@ def test_a_failed_write_is_a_failed_read_asked_again(tmp_path):
         calendar.refresh(object())
     assert not (blocker / "us_trading_calendar.json").exists()
     assert not calendar.due(), "asked again a minute later, like a refused read"
-
-
-def test_the_us_session_lifecycle_has_no_session_on_a_holiday(calendar_file):
-    _write(calendar_file)
-    new_york = FUTU_US_ALL_SPEC.zone
-    thanksgiving_noon = datetime(2026, 11, 26, 12, 0, tzinfo=new_york)
-    resolution = resolve_session(FUTU_US_ALL_SPEC, thanksgiving_noon)
-    assert resolution.active is False
-    assert resolution.restore_identity.trading_date == "2026-11-25", "the session that just closed, not the one before"
-    saturday = resolve_session(FUTU_US_ALL_SPEC, datetime(2026, 11, 21, 12, 0, tzinfo=new_york))
-    assert saturday.active is False and saturday.restore_identity.trading_date == "2026-11-20"
-    # Thursday 20:00 opens Friday's session (the half day), as Sunday 20:00 opens Monday's; its prints go to the
-    # partition of the New York date they happen on (session_identity_contract.futu_partition_date).
-    evening = resolve_session(FUTU_US_ALL_SPEC, datetime(2026, 11, 26, 20, 30, tzinfo=new_york))
-    assert evening.active is True and evening.current_identity.trading_date == "2026-11-26"
-    # Wednesday 20:00 opens nothing: Thursday has no session.
-    wednesday_evening = resolve_session(FUTU_US_ALL_SPEC, datetime(2026, 11, 25, 20, 30, tzinfo=new_york))
-    assert wednesday_evening.active is False

@@ -19,6 +19,7 @@
 
 import { escapeHtml } from "../../../core/utility.js";
 import { morphInto } from "../../../core/dom_morph.js";
+import { emptyStateRowHtml, loadStateRowHtml } from "../../../core/load_state_view.js";
 import { inFlight, runSingleFlight } from "../../../core/user_action.js";
 import { mountShell } from "../../../core/component_shell.js";
 import { renderColumnGroupHtml } from "../../../core/column_title.js";
@@ -95,13 +96,13 @@ function shell(search) {
           </div>
           <div class="ledger-head-end ledger-search-slot">${search}</div>
         </div>
-        <div class="ledger-card" data-role="ledger-orders-view">${tableHtml({ role: "ledger-orders", wrapRole: "ledger-orders-wrap", columns: PAPER_LEDGER_ORDER_COLUMNS, empty: "讀取委託中…" })}</div>
-        <div class="ledger-card" data-role="ledger-realized-view" hidden>${tableHtml({ role: "ledger-realized", wrapRole: "ledger-realized-wrap", columns: PAPER_LEDGER_REALIZED_COLUMNS, empty: "讀取已實現中…" })}</div>
+        <div class="ledger-card settings-group" data-role="ledger-orders-view">${tableHtml({ role: "ledger-orders", wrapRole: "ledger-orders-wrap", columns: PAPER_LEDGER_ORDER_COLUMNS })}</div>
+        <div class="ledger-card settings-group" data-role="ledger-realized-view" hidden>${tableHtml({ role: "ledger-realized", wrapRole: "ledger-realized-wrap", columns: PAPER_LEDGER_REALIZED_COLUMNS })}</div>
       </div>
       <div class="paper-ledger-right">
         <section class="paper-ledger-section" data-role="ledger-unrealized">
           <div class="ledger-head">未實現<span class="ledger-head-end" data-role="unrealized-total">--</span></div>
-          <div class="ledger-card">${tableHtml({ role: "ledger-positions", wrapRole: "ledger-positions-wrap", columns: PAPER_LEDGER_POSITION_COLUMNS, empty: "沒有模擬庫存" })}</div>
+          <div class="ledger-card settings-group">${tableHtml({ role: "ledger-positions", wrapRole: "ledger-positions-wrap", columns: PAPER_LEDGER_POSITION_COLUMNS })}</div>
         </section>
         <section class="paper-ledger-section" data-role="ledger-edit" hidden>
           <div class="ledger-head" data-role="ledger-edit-title"></div>
@@ -373,10 +374,10 @@ export class PaperLedgerComponent {
   #renderOrders() {
     const body = this.$("ledger-orders");
     const state = this.orders;
-    if (!state.loaded) { morphInto(body, '<tr><td colspan="5" class="muted">讀取委託中…</td></tr>'); return; }
-    if (state.error) { morphInto(body, `<tr><td colspan="5" class="danger-text">${escapeHtml(state.error)}</td></tr>`); return; }
+    if (!state.loaded) { morphInto(body, loadStateRowHtml(5, "loading")); return; }
+    if (state.error) { morphInto(body, loadStateRowHtml(5, "failed", state.error)); return; }
     const rows = orderRows(state.orders, this.fills);
-    if (!rows.length) { morphInto(body, '<tr><td colspan="5" class="muted">今天沒有委託</td></tr>'); return; }
+    if (!rows.length) { morphInto(body, emptyStateRowHtml(5, "今天沒有委託")); return; }
     morphInto(body, rows.map((row) => this.#orderRowHtml(row)).join(""));
     this.motion.play();
   }
@@ -423,8 +424,8 @@ export class PaperLedgerComponent {
 
   #renderRealized() {
     const body = this.$("ledger-realized");
-    if (this.pairs === null) { morphInto(body, '<tr><td colspan="5" class="muted">讀取已實現中…</td></tr>'); return; }
-    if (!this.pairs.length) { morphInto(body, '<tr><td colspan="5" class="muted">今天還沒有已實現</td></tr>'); return; }
+    if (this.pairs === null) { morphInto(body, loadStateRowHtml(5, "loading")); return; }
+    if (!this.pairs.length) { morphInto(body, emptyStateRowHtml(5, "今天還沒有已實現")); return; }
     morphInto(body, this.pairs.map((p) => {
       const key = `r:${p.id}`;
       return ledgerPairRowHtml(p, { key, open: this.open.has(key) || this.motion.closing(key) });
@@ -447,7 +448,7 @@ export class PaperLedgerComponent {
       <td class="ledger-name">${escapeHtml(stockName(r.code, r.name))}</td><td>${money(Math.abs(r.qty))}</td>
       <td>${r.pnl === null ? "-" : tinted(money(Math.abs(Math.round(r.pnl))), signClass(r.pnl))}</td>
     </tr>${this.#detailRow(key, 3, detail)}`;
-    }).join("") : '<tr><td colspan="3" class="muted">沒有模擬庫存</td></tr>');
+    }).join("") : emptyStateRowHtml(3, "沒有模擬庫存"));
     this.motion.play();
     const set = (node, text, cls = "") => {
       if (node.textContent !== text) node.textContent = text;

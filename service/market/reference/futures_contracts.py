@@ -5,9 +5,9 @@ the broker's own contract list -- never a hand-kept list.
 * Which stocks have 個股期貨: a category whose ``underlying_code`` is that stock (a stock may have several, e.g. a
   standard and a mini contract: listed largest ``unit`` first, the first is the one a stock's 期貨 subscribes).
 * A category's months: its rows, earliest first; the first is the near month (近月). An expired month is not written:
-  the table is written for the futures trading date being traded or next to open (maintenance.contract_day), so at
-  15:00 of an expiry day -- the night of the next trading date -- the refresh drops the expired month and the near
-  month moves on.
+  the table is written for the futures trading date being traded or next to open (contract_day), and is read as of a
+  trading date (FuturesTable.on; current_table: now's), so at 15:00 of an expiry day -- the night of the next trading
+  date -- the near month moves on at once, before the refresh rewrites the table without the expired month.
 * A month is named by its symbol (``TXF202612``, ``CDF202612``): that is the code Market Runtime, the background list
   and the WAL partitions know it by; ``code`` is the broker's own contract code (``TXFL6``), which the provider
   subscribes with and its callbacks carry.
@@ -50,11 +50,28 @@ class FuturesMonth:
     delivery_date: str    # YYYY-MM-DD
 
 
-class FuturesTable:
-    """One reading of the contract table."""
+def contract_day(now: datetime) -> str:
+    """The futures trading date being traded at `now` or next to open (MarketSessionCalendar.upcoming_trading_date).
+    It moves on at 15:00, when the night of the next trading date opens: a month whose last trading day was today has
+    expired then, so its near month and every month list move on with the night, not at the next calendar day."""
+    from service.market.lifecycle.calendar import MarketSessionCalendar
 
-    def __init__(self, months: Iterable[FuturesMonth]) -> None:
-        rows = sorted(months, key=lambda m: (m.category, m.delivery_month))
+    return MarketSessionCalendar().upcoming_trading_date(now).isoformat()
+
+
+class FuturesTable:
+    """One reading of the contract table, as of a futures trading date: only the months still trading on it (last
+    trading day not before it), so the near month is the first of them. The table on disk is rewritten for each new
+    trading date, but a reader never depends on that rewrite having run: a table read before 15:00 of an expiry day
+    still holds the expiring month, and `on()` of the night's trading date leaves it out."""
+
+    _VIEWS = 4
+
+    def __init__(self, months: Iterable[FuturesMonth], trading_date: str = "") -> None:
+        self._all = sorted(months, key=lambda m: (m.category, m.delivery_month))
+        self.trading_date = str(trading_date or "")[:10]
+        self._views: dict[str, FuturesTable] = {}
+        rows = [m for m in self._all if m.delivery_date >= self.trading_date]
         self.by_symbol = {m.symbol: m for m in rows}
         self.by_code = {m.code: m for m in rows}
         self._months: dict[str, list[FuturesMonth]] = {}
@@ -65,6 +82,18 @@ class FuturesTable:
             underlying = months[0].underlying_code
             if underlying and category not in INDEX_FUTURES:
                 self._of_stock.setdefault(underlying, []).append(category)
+
+    def on(self, trading_date: str) -> FuturesTable:
+        """The same reading as of `trading_date` (YYYY-MM-DD): the months still trading on it."""
+        day = str(trading_date or "")[:10]
+        if day == self.trading_date:
+            return self
+        view = self._views.get(day)
+        if view is None:
+            if len(self._views) >= self._VIEWS:
+                self._views.clear()
+            view = self._views[day] = FuturesTable(self._all, day)
+        return view
 
     def months(self, category: str) -> list[FuturesMonth]:
         """The category's months, near month first."""
@@ -222,7 +251,8 @@ def default_path() -> Path:
 
 
 def current_table() -> FuturesTable:
-    return load_table(default_path())
+    """The table as of the futures trading date now (contract_day)."""
+    return load_table(default_path()).on(contract_day(datetime.now()))
 
 
 def update_from_api(api: Any, path: Path | None = None, *, today: date | None = None) -> dict[str, Any]:

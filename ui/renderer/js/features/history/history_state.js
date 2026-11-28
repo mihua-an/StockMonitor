@@ -51,7 +51,6 @@ export function createHistoryState() {
     txfSession: null,
     txfDate: "",
     intradayEvents: [],
-    daytradeMarkerRows: [],
     // 交易明細: the ledger's pairs as last read, and how they are narrowed (scope "overview" | "today"; date "" = the replayed day).
     tradeDetails: Object.seal({ scope: "overview", date: "", query: "", rows: [], loading: false, loadedAt: 0, error: "" }),
     selectedEventKey: "",

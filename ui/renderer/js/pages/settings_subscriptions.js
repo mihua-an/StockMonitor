@@ -8,6 +8,7 @@
 
 import { apiGet, apiJsonPost } from "../core/api.js";
 import { escapeHtml } from "../core/utility.js";
+import { matchesStock } from "../core/stock_match.js";
 import { morphInto } from "../core/dom_morph.js";
 import { setNote, showToast, syncSegmented } from "../core/settings_ui.js";
 import { createExpandMotion } from "../core/expand_motion.js";
@@ -60,10 +61,13 @@ const motion = createExpandMotion({
 });
 
 // ---------------------------------------------------------------- drawing
+// Each kind of subscription is one colour of the shared part palette (the same parts 連線診斷 colours).
+const QUOTA_PART = Object.freeze({ trade: 1, orderbook: 3, index: 6, futures: 7, base: 5, draining: 4 });
+
 function bar(node, parts, cap) {
   const total = Math.max(cap, Object.values(parts).reduce((a, b) => a + b, 0), 1);
   morphInto(node, Object.entries(parts).filter(([, n]) => n > 0)
-    .map(([part, n]) => `<div class="settings-quota-part is-${part}" style="width:${(n / total) * 100}%"></div>`).join(""));
+    .map(([part, n]) => `<i class="dg-part-${QUOTA_PART[part]}" data-part="${part}" style="width:${(n / total) * 100}%"></i>`).join(""));
 }
 
 function renderQuota() {
@@ -168,12 +172,11 @@ function addPicker(source, item) {
 
 function renderList(source) {
   const futu = source === "futu";
-  const filter = $(futu ? "subFutuFilter" : "subStockFilter").value.trim();
-  const q = filter.toUpperCase();
-  const list = rows(draft, source).filter((row) => !q || row.code.toUpperCase().includes(q) || row.name.includes(filter));
+  const q = $(futu ? "subFutuFilter" : "subStockFilter").value.trim().toUpperCase();
+  const list = rows(draft, source).filter((row) => matchesStock(row, q));
   const listed = new Set(rows(draft, source).map((row) => row.code));
   // A removed Futu product OpenD still holds stays in the list until it is unsubscribed.
-  const leaving = futu ? [...drainingCodes()].filter((code) => !listed.has(code) && (!q || code.includes(q))).sort() : [];
+  const leaving = futu ? [...drainingCodes()].filter((code) => !listed.has(code) && matchesStock({ code }, q)).sort() : [];
   morphInto($(futu ? "subFutuRows" : "subStockRows"), (list.map(rowHtml).join("")
     + leaving.map((code) => `<div class="settings-item" data-morph-key="leaving:${escapeHtml(code)}">`
       + `<span class="settings-item-main"><span class="settings-item-code">${escapeHtml(code)}</span><span class="settings-item-value">1 分鐘後退訂</span></span></div>`).join(""))

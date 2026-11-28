@@ -93,7 +93,7 @@ class TrainingApplication:
         from config.market_holidays import tw_is_trading_day
         from service.analysis.online_training.dataset import available_dates
         from service.analysis.online_training.today import date_data, training_today
-        from service.market.shared.session_identity_contract import trading_span
+        from service.market.shared.session_identity_contract import session_minute_span
 
         now = datetime.now(training_job.TAIPEI)
         root = training_job.historical_root()
@@ -118,7 +118,7 @@ class TrainingApplication:
                               window=training_job.training_window(available, window_days, training_job.daily_summary_root()),
                               materialized=training_job.session_materialized(now.date().isoformat()),
                               is_trading=tw_is_trading_day, data_of=lambda day: date_data(root, day),
-                              session_span=trading_span("shioaji", "STK", "DAY", now.date().isoformat()))
+                              session_span=session_minute_span("shioaji", "STK", "DAY"))
 
     def run(self) -> dict[str, Any]:
         """Leave a manual request for Health; one job at a time, and a second click joins the first."""
@@ -247,7 +247,9 @@ class TrainingApplication:
         days = {day: {"use": used.get(day), "next": upcoming.get(day), "samples": samples.get(day),
                       "models": [{"key": m["key"], **m["by_date"][day]} for m in models if day in m["by_date"]]}
                 for day in sorted({*used, *upcoming})}
-        return {"ok": True, "run_id": report.get("run_id"), "is_trading_day": today.get("is_trading_day"), "days": days}
+        # The date and whether it trades are one pair, both from this clock: 資料中心 takes its 今天 from here.
+        return {"ok": True, "run_id": report.get("run_id"), "trading_date": today.get("trading_date"),
+                "is_trading_day": today.get("is_trading_day"), "days": days}
 
     @staticmethod
     def _dataset(report: dict[str, Any], minutes: int) -> dict[str, Any] | None:

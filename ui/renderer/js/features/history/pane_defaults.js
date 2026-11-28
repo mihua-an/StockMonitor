@@ -2,6 +2,7 @@
 // pane's edge, and none is closed or added -- and 商品列 stands pinned at the right of the upper half.
 import { layoutStateStore } from "../../core/layout_state_store.js";
 import { treeFromRows } from "../../core/pane_tree.js";
+import { GAP } from "../../core/tree_workspace.js";
 
 // The stored name of the user's arrangement: it never changes (AGENTS.md section 0), or every saved layout resets.
 const PANE_STORAGE_KEY = "historyReplayPaneLayout";
@@ -9,9 +10,11 @@ const PANE_STORAGE_KEY = "historyReplayPaneLayout";
 const UPPER_STORAGE_KEY = "historyReplayWorkspaceLayout";
 export const HISTORY_WORKSPACE_SELECTOR = ".history-workspace";
 export const HISTORY_STOCKS_PANE = "historyStocks";
-export const HISTORY_STOCKS_WIDTH = 176;
+// 商品列's width is the column the page frame's 資料｜事件｜回放 tabs stand in (styles/tokens.css), read once: the page's
+// stylesheet is loaded before any module runs.
+export const HISTORY_STOCKS_WIDTH = parseFloat(getComputedStyle(document.documentElement).getPropertyValue("--page-frame-tabs-column"));
+if (!(HISTORY_STOCKS_WIDTH > 0)) throw new Error("--page-frame-tabs-column is not set: styles/index.css is not loaded");
 const LOWER_HEIGHT_PX = 280;
-const GAP_PX = 8;
 
 const pane = (id, size, ...componentIds) => ({ kind: "pane", id, size, componentIds, activeComponentId: componentIds[0] });
 const split = (id, dir, size, children) => ({ kind: "split", id, dir, size, children });
@@ -19,13 +22,13 @@ const split = (id, dir, size, children) => ({ kind: "split", id, dir, size, chil
 // The chart's share of the upper half beside 商品列, from a width the user set there; the default otherwise.
 function chartShare(width) {
   const saved = String(layoutStateStore.read(UPPER_STORAGE_KEY, null)?.["--history-work-top-left"] || "").match(/^([0-9.]+)(px|%)$/);
-  const room = width - HISTORY_STOCKS_WIDTH - 2 * GAP_PX;
+  const room = width - HISTORY_STOCKS_WIDTH - 2 * GAP;
   const share = !saved ? 0 : saved[2] === "%" ? Number(saved[1]) / 100 : room > 0 ? Number(saved[1]) / room : 0;
   return share > 0.2 && share < 0.8 ? share : 0.62;
 }
 
 function pageTree({ width, height }, lower, withPrice) {
-  const lowerShare = height > LOWER_HEIGHT_PX * 2 ? LOWER_HEIGHT_PX / (height - GAP_PX) : 0.45;
+  const lowerShare = height > LOWER_HEIGHT_PX * 2 ? LOWER_HEIGHT_PX / (height - GAP) : 0.45;
   const chart = chartShare(width);
   return split("history-root", "column", 1, [
     split("history-upper", "row", 1 - lowerShare, [

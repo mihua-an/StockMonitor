@@ -3,6 +3,7 @@
 const fs = require("node:fs");
 const path = require("node:path");
 const { readClientToken } = require("../../service/platform/js/daemon_auth");
+const { LOOPBACK_HOST } = require("../../config/js/network_config.js");
 
 // The client credential every business API checks (api/client_auth.py). Health mints it and gives every API process
 // only its SHA-256; Electron main reads the token file at each use (never creating it: Health renews it on a full
@@ -47,7 +48,7 @@ function createClientAuthentication({ apiOrigins, liveUrl = () => "", viewerToke
     if (sessions.has(session)) return;
     sessions.add(session);
     // Loopback only; the port is checked per request against the current origins (they change with an apply).
-    session.webRequest.onBeforeSendHeaders({ urls: ["http://127.0.0.1/*", "ws://127.0.0.1/*"] }, (details, callback) => {
+    session.webRequest.onBeforeSendHeaders({ urls: [`http://${LOOPBACK_HOST}/*`, `ws://${LOOPBACK_HOST}/*`] }, (details, callback) => {
       const headers = { ...details.requestHeaders };
       for (const name of Object.keys(headers)) {
         if (name.toLowerCase() === "authorization") delete headers[name];

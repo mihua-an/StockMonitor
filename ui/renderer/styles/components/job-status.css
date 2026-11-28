@@ -150,7 +150,8 @@
   overflow: hidden;
 }
 
-/* A thin bar (a job's progress, 模型中心's feature weights); the fill's colour and motion are the i's own class. */
+/* The app's one progress bar (a job's progress and its log phases, 模型中心's feature weights, 分析重建, 儲存空間's
+   move); the fill's colour and motion are the i's own class (.job-bar-fill for progress). */
 .job-bar i {
   display: block;
   height: 100%;
@@ -406,19 +407,6 @@
   gap: 10px;
   align-items: center;
   margin-top: 2px;
-}
-
-.job-log-bar {
-  height: 8px;
-  overflow: hidden;
-  background: var(--slate-800);
-  border-radius: 4px;
-}
-
-.job-log-bar > i {
-  display: block;
-  height: 100%;
-  background: var(--sky-400);
 }
 
 /* pre: the figures are spaced like a command line. */

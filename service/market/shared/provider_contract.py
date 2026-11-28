@@ -127,6 +127,7 @@ def provider_lane_freshness(
     last_event_at: str | None = None,
     age_seconds: float | None = None,
     expected_active: bool = True,
+    session_known: bool = True,
     stale_after_seconds: float = ORDINARY_STALE_SECONDS,
     reported_state: str | None = None,
 ) -> dict[str, Any]:
@@ -135,6 +136,8 @@ def provider_lane_freshness(
     Evaluation order is the contract, and it is deliberately evidence-first:
 
     1. ``desired`` -- nothing is claimed about a lane nobody asked for.
+    1a. ``session_known`` -- whether the lane's session trades is not known (Futu US before Market Runtime told the
+       provider its US session): ``SESSION_UNKNOWN``, neither stale nor idle -- nothing is judged.
     2. ``expected_active`` -- a closed/quiesced session is ``IDLE``, never
        ``SUBSCRIPTION_PENDING`` and never ``STALE``.  Silence is correct then.
     3. Delivery evidence.  ``last_event_at`` is the authority from here on:
@@ -154,6 +157,8 @@ def provider_lane_freshness(
     state = str(reported_state or "").strip().upper()
     if not desired:
         state = "NOT_DESIRED"
+    elif not session_known:
+        state = "SESSION_UNKNOWN"
     elif not expected_active:
         state = "IDLE"
     elif not last_event_at:
@@ -170,7 +175,7 @@ def provider_lane_freshness(
         "state": state,
         "desired": bool(desired),
         "confirmed": bool(confirmed),
-        "expected_active": bool(expected_active),
+        "expected_active": bool(expected_active) if session_known else None,
         "last_event_at": last_event_at or None,
         "age_seconds": round(max(0.0, float(age_seconds)), 3) if age_seconds is not None else None,
         "stale": state == "STALE",

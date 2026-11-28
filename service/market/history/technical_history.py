@@ -1,12 +1,13 @@
 """技術分析's history: one product's local days, a page at a time, newest pages first.
 
 Read-only and local: a day is shown only when this machine holds it, and a query never asks a broker. The one store is
-the K-bar store (native/analysis_runtime/src/kbar_store.rs): one file per product, written at the close of each session
-and by a download job, each date at the one timeframe its age calls for, its daily bar kept forever.
+the K-bar store (native/analysis_runtime/src/kbar_store.rs): one file per product, written by Rust B at the close of
+each session and by a download job, each date already folded to every N-minute timeframe its age still keeps (cut on
+that day's own sessions, a US half day's included), its daily bar kept forever.
 
-A date goes out at the timeframe it is held: the renderer makes the other timeframes it can from those rows and the
-weekly and monthly candles from the daily bars (features/realtime/technical_series.js), because the live day they join
-lives there.
+A date goes out with those bars as Rust B wrote them (``frames``: timeframe -> rows); nothing here folds a bar or
+reads a session's hours. The weekly and monthly candles are made from the daily bars by the renderer
+(features/realtime/technical_series.js).
 """
 from __future__ import annotations
 
@@ -21,7 +22,6 @@ from typing import Any
 
 from config import kbar_retention_settings
 from service.market.shared import volume as vol
-from service.market.shared.session_identity_contract import session_segments
 from service.platform.failure_record import record_failure
 
 _failure_log = logging.getLogger(__name__)
@@ -32,6 +32,8 @@ DAY_PAGE_BARS = 260
 DAY_MAX_BARS = 1000
 
 SOURCE_STORE = "kbar_store"
+# The file format Rust B writes (kbar_store.rs SCHEMA): a file of any other is unreadable here.
+STORE_SCHEMA = "kbar-code-v2"
 
 _FUTU_MARKETS = frozenset({"US", "HK", "SH", "SZ", "CC"})
 # Paging through a product reads its one file again and again; a handful of parsed files covers the charts on screen.
@@ -93,8 +95,11 @@ class TechnicalHistoryReader:
                 self._files.move_to_end(path)
                 return held[1]
         try:
-            sessions = json.loads(path.read_bytes())["sessions"]
-        except (OSError, ValueError, KeyError, TypeError) as exc:
+            doc = json.loads(path.read_bytes())
+            if doc.get("schema") != STORE_SCHEMA:
+                raise ValueError(f"schema {doc.get('schema')!r}, expected {STORE_SCHEMA!r}")
+            sessions = doc["sessions"]
+        except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
             self._report(path, stamp, exc)
             return {}
         with self._lock:
@@ -113,8 +118,8 @@ class TechnicalHistoryReader:
         return set(held.get("daily", {})) | set(held.get("intraday", {}))
 
     def minute_days(self, market: str, session: str, code: str, before: str | None, limit: int | None) -> dict[str, Any]:
-        """Up to `limit` trading days before `before` (oldest first), each at the timeframe it is held, and where the
-        next older page starts."""
+        """Up to `limit` trading days before `before` (oldest first), each with the bars of every timeframe it holds, and
+        where the next older page starts."""
         count = max(1, min(int(limit or MINUTE_PAGE_DAYS), MINUTE_MAX_DAYS))
         intraday = self._session(market, session, code)["intraday"]
         days: list[dict[str, Any]] = []
@@ -125,10 +130,7 @@ class TechnicalHistoryReader:
             if len(days) == count:
                 next_before = days[-1]["trading_date"]
                 break
-            held = intraday[trading_date]
-            # The day's own sessions: a US half day's are shorter, and its N-minute candles are cut on them.
-            days.append({"trading_date": trading_date, "source": SOURCE_STORE, "timeframe": held["timeframe"], "bars": held["bars"],
-                         "segments": session_segments(_source_of(market), market, session, trading_date)})
+            days.append({"trading_date": trading_date, "source": SOURCE_STORE, "frames": intraday[trading_date]})
         days.reverse()
         return {"code": code, "market": market, "session": session, "resolution": "minute", "days": days, "next_before": next_before,
                 "horizons": kbar_retention_settings.horizons(_taipei_today())}

@@ -219,7 +219,7 @@ export function renderDaytradeMiniReport(item, modeLabel) {
   ];
   // Two columns of one figure per row, in the order above: the first half on the left.
   const itemHtml = ([label, value, profit]) => `<div class="settings-item"><span class="settings-item-main"><b>${escapeHtml(label)}</b></span>`
-    + `<span class="account-item-number ${profit === undefined ? "" : profitClass(profit)}">${escapeHtml(String(value ?? "-"))}</span></div>`;
+    + `<span class="settings-item-number ${profit === undefined ? "" : profitClass(profit)}">${escapeHtml(String(value ?? "-"))}</span></div>`;
   const half = Math.ceil(metrics.length / 2);
   box.innerHTML = [metrics.slice(0, half), metrics.slice(half)]
     .map((column) => `<div class="settings-group">${column.map(itemHtml).join("")}</div>`).join("");

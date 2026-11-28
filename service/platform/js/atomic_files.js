@@ -1,7 +1,7 @@
 "use strict";
 
-// The one atomic JSON write for Node: five modules each wrote a temp file and renamed it,
-// one with fsync, the others without, all with a pid-only temp name two writers in one process could share. The
+// The one atomic file replace for Node (text, and JSON on top of it): five modules each wrote a temp file and renamed
+// it, one with fsync, the others without, all with a pid-only temp name two writers in one process could share. The
 // window-state store borrowed the color-preference store's copy. Readers see the old file or the new one, never part.
 
 const fs = require("fs");
@@ -9,28 +9,35 @@ const path = require("path");
 const crypto = require("crypto");
 
 /**
- * Replace `file` with `value` as JSON. `durable` fsyncs before the rename (state that must survive a power loss);
- * `indent` is the JSON indentation (0 for compact).
+ * Replace `file` with `text`. The temp file beside it has a name no other writer uses and is created with `mode`
+ * (0o600 for a secret); `durable` fsyncs it before the rename (state that must survive a power loss).
  */
-function writeJsonAtomic(file, value, { fsImpl = fs, pathImpl = path, indent = 2, durable = false } = {}) {
+function writeTextAtomic(file, text, { fsImpl = fs, pathImpl = path, encoding = "utf8", mode = 0o666, durable = false } = {}) {
   fsImpl.mkdirSync(pathImpl.dirname(file), { recursive: true });
   const temp = `${file}.${process.pid}.${crypto.randomBytes(4).toString("hex")}.tmp`;
-  const text = indent ? JSON.stringify(value, null, indent) : JSON.stringify(value);
   try {
     if (durable) {
-      const fd = fsImpl.openSync(temp, "w");
+      const fd = fsImpl.openSync(temp, "wx", mode);
       try {
-        fsImpl.writeSync(fd, text);
+        fsImpl.writeSync(fd, text, null, encoding);
         fsImpl.fsyncSync(fd);
       } finally { fsImpl.closeSync(fd); }
     } else {
-      fsImpl.writeFileSync(temp, text, "utf8");
+      fsImpl.writeFileSync(temp, text, { encoding, mode, flag: "wx" });
     }
     fsImpl.renameSync(temp, file);
   } catch (error) {
     try { fsImpl.unlinkSync(temp); } catch (cleanup) { /* absent is not an error: already renamed or never written */ if (cleanup?.code !== "ENOENT") console.warn("[removing a temp file after a failed write] failed", cleanup); }
     throw error;
   }
+}
+
+/**
+ * Replace `file` with `value` as JSON (writeTextAtomic). `indent` is the JSON indentation (0 for compact).
+ */
+function writeJsonAtomic(file, value, { fsImpl = fs, pathImpl = path, indent = 2, durable = false } = {}) {
+  const text = indent ? JSON.stringify(value, null, indent) : JSON.stringify(value);
+  writeTextAtomic(file, text, { fsImpl, pathImpl, durable });
 }
 
 // The JSON object in `file`, or null when there is none: absent, unreadable or not an object (an array, a number,
@@ -104,4 +111,4 @@ async function rotateIfLarger(file, maxBytes, { fsImpl = fs, pathImpl = path, ke
   return { rotated: true, pruneFailures };
 }
 
-module.exports = { writeJsonAtomic, readJsonObject, rotateIfLarger, rotatedName, ROTATED_GENERATIONS };
+module.exports = { writeTextAtomic, writeJsonAtomic, readJsonObject, rotateIfLarger, rotatedName, ROTATED_GENERATIONS };

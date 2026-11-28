@@ -13,16 +13,14 @@ async function scenario(create){
     const c=query.getHistoryStocksCached('2026-09-03');await Promise.resolve();pending.at(-1).reject(new Error('offline failure'));
     await assert.rejects(c);assert.equal(query.diagnostics().pending.stocks,0);
     const retry=query.getHistoryStocksCached('2026-09-03');await Promise.resolve();pending.at(-1).resolve([]);await retry;
-    for(let i=0;i<15;i++)query.putMarkers(String(i),{price:i});
-    assert.equal(query.getMarkers('0'),null);assert.equal(query.diagnostics().markers,12);
-    query.putMarkers('zero',{count:0});assert.equal(query.getMarkers('zero').count,0);
-    now+=10001;assert.equal(query.getMarkers('zero'),null);
     return {calls,diagnostics:query.diagnostics()};
   }finally{Date.now=realNow;}
 }
 const current=await scenario(createHistoryQueries),baseline=await scenario(original);
 delete current.diagnostics.cached.stockIndexes;
 delete current.diagnostics.pending.stockIndexes;
+// The day-trade marker cache is gone: the markers are 交易明細's pairs (features/history/trade_list.js).
+delete baseline.diagnostics.markers;
 assert.deepEqual(current,baseline);
 
 const indexCalls=[];let resolveIndex;

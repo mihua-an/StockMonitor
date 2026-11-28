@@ -20,7 +20,6 @@
 
 /* ===== The play bar (components/replay-bar.css) as a card under the panes; its timeline is the track below ===== */
 .history-timeline-panel {
-  margin: 0;
   padding: 8px 14px;
   border: 1px solid var(--pane-border);
   border-radius: var(--pane-radius);
@@ -138,22 +137,18 @@
 }
 
 
-/* ===== 商品列: the room of the page's 資料｜事件｜回放, then the day's stock list ===== */
+/* ===== 商品列: a pane's card (dashboard-card, layout/workspace.css) holding the room of the page's 資料｜事件｜回放, then
+ * the day's stock list, with its load state over the list in the same grid cell ===== */
 .history-stock-sidebar {
   flex: none;
-  min-height: 0;
   box-sizing: border-box;
   display: grid;
   grid-template-rows: auto minmax(0, 1fr);
-  overflow: hidden;
-  background: var(--surface-panel);
-  border: 1px solid var(--pane-border);
-  border-radius: var(--pane-radius);
 }
 
-/* 6 px, the 34 px tabs, 6 px. */
+/* The page frame's tabs stand here (tokens.css): their height and the room above and below them. */
 .history-stock-head {
-  height: 46px;
+  height: calc(var(--page-frame-tabs-height) + 2 * var(--page-frame-tabs-inset));
 }
 
 /* The product list's own state, in the list's cell of the sidebar grid and over it: nothing once loaded, a spinner in

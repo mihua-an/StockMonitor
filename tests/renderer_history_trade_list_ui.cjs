@@ -35,7 +35,7 @@ async function scenario(base) {
   component = new TradeDetailsComponent();
   component.mount({ host, context, hydrate: false });
   draw();
-  if (!host.textContent.includes("交易明細載入中")) fail("before the first answer");
+  if (!host.querySelector('td.empty[data-state="loading"]')) fail("before the first answer: the shared loading row");
   Object.assign(historyState.tradeDetails, { loadedAt: Date.now(), rows: [
     pair(1, "2026-11-23", "2330", "台積電", "多", 1072, 1083, 6305), pair(2, "2026-11-20", "1815", "富喬", "空", 128.5, 134, 4925), pair(3, "2026-09-01", "2303", "聯電", "多", 81, 80, -1350)] });
   draw();

@@ -50,36 +50,30 @@ assert.deepEqual(foldBars([
   { open: null, high: null, low: null, close: null, volume: 1, g: 2 },
 ], (row) => row.g).map(({ key, open, high, low, close, volume }) => [key, open, high, low, close, volume]), [[1, 10, 15, 8, 14, 9]]);
 
-// History's N-minute buckets are counted from the session start as B counts its fixed K: 09:00-09:04, 09:05-09:09...
+// A history day's N-minute candles are the bars Rust B folded for it (kbar_store.rs), shown as they are: a US half
+// day's 12:30 hour ends at 12:59 and 13:00 opens after-hours because B cut them so, not because the page knows.
 {
-  const stock = [[[540, 810]]];
-  const day = { trading_date: "2026-11-05", timeframe: 1, segments: stock, bars: [
-    [541, 100, 101, 99, 100.5, 3], [544, 100.5, 102, 100, 101, 4], [545, 101, 103, 100, 102, 5], [800, 90, 90, 90, 90, 1],
-  ] };
-  assert.deepEqual(historyDayBars(day, "5").map((bar) => [bar.key, bar.open, bar.high, bar.low, bar.close, bar.volume]), [
-    ["2026-11-05|540", 100, 102, 99, 101, 7], ["2026-11-05|545", 101, 103, 100, 102, 5], ["2026-11-05|800", 90, 90, 90, 90, 1]]);
-  assert.deepEqual(historyDayBars(day, "60").map((bar) => bar.label), ["09:00", "13:00"]);
-  assert.deepEqual(historyDayBars(day, "3").map((bar) => bar.minute), [540, 543, 798], "3 minutes comes from the 1-minute rows");
+  const day = { trading_date: "2026-11-27", frames: {
+    "1": [[750, 1, 1, 1, 1, 1], [780, 3, 3, 3, 3, 1]],
+    "60": [[750, 1, 2, 1, 2, 30], [780, 3, 4, 3, 4, 60], [840, null, null, null, null, 5]],
+  } };
+  assert.deepEqual(historyDayBars(day, "60").map((bar) => [bar.key, bar.label, bar.open, bar.high, bar.low, bar.close, bar.volume]), [
+    ["2026-11-27|750", "12:30", 1, 2, 1, 2, 30], ["2026-11-27|780", "13:00", 3, 4, 3, 4, 60]], "a bar of odd lots only is no candle");
+  assert.deepEqual(historyDayBars(day, 60), historyDayBars(day, "60"), "the timeframe as a number or as the picker's key");
+  assert.deepEqual(historyDayBars(day, "1").map((bar) => bar.minute), [750, 780]);
+  assert.deepEqual(historyDayBars(day, "5"), [], "a timeframe the day does not hold has no candles");
 
-  // A day aged to a coarser timeframe shows only the timeframes that timeframe divides.
-  const aged = { trading_date: "2026-08-05", timeframe: 5, segments: stock, bars: [[540, 1, 2, 1, 2, 3], [545, 2, 3, 2, 3, 4], [555, 3, 3, 3, 3, 5]] };
+  // A day aged to 5 minutes holds 5 and coarser only: the page shows it on those timeframes alone.
+  const aged = { trading_date: "2026-08-05", frames: { "5": [[540, 1, 2, 1, 2, 3]], "15": [[540, 1, 3, 1, 3, 7]], "30": [], "60": [] } };
   assert.deepEqual(historyDayBars(aged, "1"), []);
-  assert.deepEqual(historyDayBars(aged, "3"), [], "no 3-minute candles from 5-minute rows");
-  assert.deepEqual(historyDayBars(aged, "5").map((bar) => bar.minute), [540, 545, 555]);
-  assert.deepEqual(historyDayBars(aged, "15").map((bar) => [bar.minute, bar.open, bar.close, bar.volume]), [[540, 1, 3, 7], [555, 3, 3, 5]]);
-
-  // A bar counts trading minutes: the lunch break does not shift it (Rust B's buckets, kbar_store.rs).
-  const lunch = { trading_date: "2026-11-05", timeframe: 1, segments: [[[570, 719], [780, 969]]],
-    bars: [[719, 1, 1, 1, 1, 1], [780, 2, 2, 2, 2, 1], [810, 3, 3, 3, 3, 1]] };
-  assert.deepEqual(historyDayBars(lunch, "60").map((bar) => [bar.minute, bar.volume]), [[690, 2], [810, 1]]);
+  assert.deepEqual(historyDayBars(aged, "3"), []);
+  assert.deepEqual(historyDayBars(aged, "15").map((bar) => [bar.minute, bar.open, bar.close, bar.volume]), [[540, 1, 3, 7]]);
 }
 
-// A US half day's 60-minute candles are cut on that day's own sessions (REGULAR 09:30-12:59, POST 13:00-16:59), as
-// Rust B folds the day (kbar_store.rs on calendar.rs half-day segments): the whole-day POST would start at 16:00.
+// The page folds no N-minute bar of its own: technical_series.js has no session hours and no bucket rule.
 {
-  const half = { trading_date: "2026-11-27", timeframe: 1, segments: [[[570, 779]], [[780, 1019]]],
-    bars: [[750, 1, 1, 1, 1, 1], [779, 2, 2, 2, 2, 1], [780, 3, 3, 3, 3, 1], [839, 4, 4, 4, 4, 1], [840, 5, 5, 5, 5, 1]] };
-  assert.deepEqual(historyDayBars(half, "60").map((bar) => [bar.minute, bar.volume]), [[750, 2], [780, 2], [840, 1]]);
+  const source = (await import("node:fs")).readFileSync(new URL("../ui/renderer/js/features/realtime/technical_series.js", import.meta.url), "utf8");
+  assert.ok(!/bucketStart|segments/.test(source), "no session segments or bucket rule in the renderer");
 }
 
 // Weekly and monthly from daily bars, today folded into the week and month it belongs to.
@@ -99,8 +93,8 @@ assert.deepEqual(foldBars([
 {
   const asked = [];
   const answers = [
-    { days: [{ trading_date: "2026-11-05", timeframe: 1, segments: [[[540, 810]]], bars: [[540, 1, 1, 1, 1, 1]] }], next_before: "2026-11-05" },
-    { days: [{ trading_date: "2026-11-04", timeframe: 1, segments: [[[540, 810]]], bars: [[540, 2, 2, 2, 2, 2]] }], next_before: null },
+    { days: [{ trading_date: "2026-11-05", frames: { "1": [[540, 1, 1, 1, 1, 1]], "5": [[540, 1, 1, 1, 1, 1]] } }], next_before: "2026-11-05" },
+    { days: [{ trading_date: "2026-11-04", frames: { "1": [[540, 2, 2, 2, 2, 2]], "5": [[540, 2, 2, 2, 2, 2]] } }], next_before: null },
   ];
   const history = new TechnicalHistory(async (query) => { asked.push(query); return answers.shift(); });
   history.reset("2330", "2026-11-06");

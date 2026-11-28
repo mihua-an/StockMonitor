@@ -48,9 +48,9 @@ app.whenReady().then(async () => {
       if (at[id][1] !== at.white) return fail(`${id}: the limit cell's text is ${at[id][1]}, not white`);
     }
     // The market colours are base.css's alone, on any table's cell: 帳務's profit / loss, 交易明細's flat, a cell
-    // without one keeps its table's default; 五檔 and the product header's limit price are white on its box.
+    // without one keeps its table's default, a placeholder row is grey (base.css .empty); 五檔 and the product header's limit price are white on its box.
     for (const [id, color] of [["profit", at.upColor], ["loss", at.downColor], ["flat", at.flatColor],
-      ["plainCell", at.slate50], ["emptyCell", at.slate50], ["record", at.blue50x], ["metric", at.upColor], ["metricPlain", at.slate100], ["book", at.white], ["quote", at.white]]) {
+      ["plainCell", at.slate50], ["emptyCell", "rgb(156, 163, 175)"], ["record", at.blue50x], ["metric", at.upColor], ["metricPlain", at.slate100], ["book", at.white], ["quote", at.white]]) {
       if (at[id][1] !== color) return fail(`${id}: text ${at[id][1]}, not ${color}`);
     }
     if (at.book[0] !== at.limitUp || at.quote[0] !== at.limitDown) return fail(`limit boxes: ${at.book[0]} / ${at.quote[0]}`);

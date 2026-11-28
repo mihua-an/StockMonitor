@@ -24,7 +24,9 @@ OPEND_11_01 = {"total_used": 29, "remain": 71, "own_used": 29}
 
 def _service(tmp_path, monkeypatch, sink=None) -> FutuMarketService:
     monkeypatch.setenv("FUTU_SECURITY_MASTER_FILE", str(tmp_path / "security.csv"))
-    return FutuMarketService(tmp_path / "futu.db", event_sink=sink or MagicMock())
+    sink = sink or MagicMock()
+    sink.us_session.return_value = ({"phase": "regular"}, None)   # A's US session, as the real sink answers it
+    return FutuMarketService(tmp_path / "futu.db", event_sink=sink)
 
 
 class _OpenD:

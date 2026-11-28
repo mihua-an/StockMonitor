@@ -10,19 +10,13 @@ const contract = require("../../config/js/remediation_contract.js");
 
 class RemediationIngress {
   /**
-   * admit(event) -> { line } | { duplicate } | { refused } | { dropped }; refuse(reason, event);
-   * durableLines() -> lines on disk. `stats` gains listening / clients_connected / last_error.
+   * openSender() -> the ledger's settled count for one connection (ledger.js SettledPrefix).
+   * `stats` gains listening / clients_connected / last_error.
    */
-  constructor({ pipePath, fs, logger, stats, admit, refuse, durableLines }) {
-    Object.assign(this, { pipePath, fs, logger, stats, admit, refuse, durableLines });
+  constructor({ pipePath, fs, logger, stats, openSender }) {
+    Object.assign(this, { pipePath, fs, logger, stats, openSender });
     this.server = null;
     this.sockets = new Set();
-    this.listeners = new Set();     // one per connection: acknowledges what became durable
-  }
-
-  /** Called by the writer after each fsync. */
-  durable() {
-    for (const advance of [...this.listeners]) advance();
   }
 
   listen() {
@@ -52,35 +46,32 @@ class RemediationIngress {
   serve(socket) {
     this.sockets.add(socket);
     this.stats.clients_connected += 1;
-    let frames = 0n, acked = 0n, overflow = false;
-    const pending = [];   // [{ frame, line }]: accepted frames whose line is not yet written and fsync'd
+    const sender = this.openSender();
+    let acked = 0;
     const decoder = contract.createFrameDecoder((event, error) => {
-      frames += 1n;
-      if (error) { this.refuse(error, null); return; }
-      const admitted = this.admit(event);
-      if (admitted.line) pending.push({ frame: frames, line: admitted.line });
-      if (admitted.dropped) overflow = true;
+      if (error) sender.refuse(error);
+      else sender.admit(event);
     });
-    // The cumulative count of frames this connection has handed over and that are settled: refused, duplicate, or
-    // written and fsync'd. The client keeps everything beyond it and sends it again after a reconnect.
+    // Acknowledges the cumulative count of this connection's frames that are settled; the client keeps everything
+    // beyond it and sends it again after a reconnect.
     const advance = () => {
-      while (pending.length && pending[0].line <= this.durableLines()) pending.shift();
-      const settled = pending.length ? pending[0].frame - 1n : frames;
+      const settled = sender.settled();
       if (settled <= acked || socket.destroyed) return;
       acked = settled;
       const ack = Buffer.alloc(8);
-      ack.writeBigUInt64LE(settled, 0);
+      ack.writeBigUInt64LE(BigInt(settled), 0);
       socket.write(ack);
     };
-    this.listeners.add(advance);
+    const unwatch = sender.watch(advance);
     socket.on("data", (chunk) => {
       const ok = decoder.push(chunk);
       advance();
-      // A full write queue: the frame was not taken, so the connection ends and the client resends after reconnecting.
-      if (!ok || overflow) socket.destroy();
+      // A frame the full write queue could not take stops the connection's settled count before it: the connection
+      // ends, and the client resends that frame and every later one after reconnecting.
+      if (!ok || sender.stopped) socket.destroy();
     });
     const gone = () => {
-      this.listeners.delete(advance);
+      unwatch();
       this.sockets.delete(socket);
       this.stats.clients_connected = Math.max(0, this.stats.clients_connected - 1);
     };

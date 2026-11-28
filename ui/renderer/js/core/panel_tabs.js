@@ -176,7 +176,7 @@ export function renderPanelTabs(host, {
   const tabMarkup = (Array.isArray(tabs) ? tabs : []).map((tab) => panelTabMarkup(tab,
     { normalizedActiveKey, keyOf, labelOf, titleOf, countOf, closableOf, draggableOf })).join("");
   const addMarkup = typeof onAdd === "function"
-    ? '<button type="button" class="panel-tab-add" data-panel-tab-add aria-label="新增功能頁">+</button>'
+    ? '<button type="button" class="settings-icon-btn panel-tab-add" data-panel-tab-add aria-label="新增功能頁">+</button>'
     : "";
   host.innerHTML = tabMarkup + addMarkup;
 

@@ -6,6 +6,7 @@ const { makeTempDir } = require("./support/temp_dirs.cjs");
 // surviving a writer restart, daily summaries equal to their raw events, and Health's Supervisor emission.
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
+const net = require("node:net");
 const os = require("node:os");
 const path = require("node:path");
 const contract = require("../config/js/remediation_contract.js");
@@ -145,6 +146,34 @@ function newLedger(root, extra = {}) {
     assert.equal(flakyEvents.filter((e) => e.mechanism_id === "market.wal_tail_repair").length, 2);
     await flaky.close("test");
 
+    // ---- a pipe frame the full write queue cannot take is not acknowledged: the client still holds it and resends.
+    // Every pipe client sends one frame at a time, so nothing of that connection is pending when its frame is dropped.
+    let diskDown = true;
+    const downFs = { ...fs, promises: { ...fs.promises, open: async (...args) => {
+      if (diskDown) throw new Error("disk unavailable");
+      return fs.promises.open(...args);
+    } } };
+    const full = newLedger(path.join(root, "full"), { fsImpl: downFs, maxQueueLines: 1, pipePath: uniquePipe(root, "full") });
+    await full.start();
+    assert.equal(full.accept(contract.createEvent({ process: proc("service_controller"), component: "t",
+      mechanismId: "market.wal_tail_repair", triggerReason: "unfinished_append", identity: {}, outcome: "succeeded" })), true);
+    const refusedFrame = contract.createEvent({ process: proc("market_daemon"), component: "t",
+      mechanismId: "market.wal_tail_repair", triggerReason: "unfinished_append", identity: {}, outcome: "succeeded" });
+    const fullAcks = await new Promise((resolve, reject) => {
+      const received = [];
+      const socket = net.connect(full.pipePath, () => socket.write(contract.encodeFrame(refusedFrame)));
+      socket.on("data", (chunk) => received.push(chunk));
+      socket.on("error", reject);
+      socket.on("close", () => resolve(Buffer.concat(received)));
+    });
+    assert.equal(fullAcks.length, 0, "the dropped frame is not acknowledged before the connection ends");
+    assert.equal(full.stats.dropped, 1);
+    diskDown = false;
+    assert.equal(await full.flush(), true);
+    assert.equal(events(full.sessionDir).some((e) => e.event_id === refusedFrame.event_id), false,
+      "the dropped frame was not written: only the client's resend can record it");
+    await full.close("test");
+
     // ---- rotation past the size limit, and the terminal marker
     const small = newLedger(path.join(root, "rotate"), { rotateBytes: 600 });
     await small.start();
@@ -275,7 +304,6 @@ function newLedger(root, extra = {}) {
     } } };
     const gated = newLedger(path.join(root, "gated"), { pipePath: uniquePipe(root, "gated"), fsImpl: gatedFs });
     await gated.start();
-    const net = require("node:net");
     const socket = net.connect(gated.pipePath);
     const acks = [];
     socket.on("data", (chunk) => { for (let i = 0; i + 8 <= chunk.length; i += 8) acks.push(chunk.readBigUInt64LE(i)); });

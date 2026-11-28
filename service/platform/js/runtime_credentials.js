@@ -17,6 +17,8 @@ const ROLES = ["viewer", "provider:shioaji", "provider:futu", "analysis_runtime"
 // The environment variable a Python child is granted a role's token in (service/platform/runtime_credentials.py
 // grant_env, the same rule): "provider:shioaji" -> STOCK_MONITOR_RUNTIME_TOKEN_PROVIDER_SHIOAJI.
 const GRANT_ENV_PREFIX = "STOCK_MONITOR_RUNTIME_TOKEN_";
+// The directory override for these tokens; like the role token-file overrides, only their minter (Health) gets it.
+const CREDENTIAL_DIR_ENV = "STOCK_MONITOR_RUNTIME_CREDENTIAL_DIR";
 
 function grantEnv(role) {
   if (!ROLES.includes(role)) throw new Error(`unknown market_runtime role ${role}`);
@@ -24,7 +26,7 @@ function grantEnv(role) {
 }
 
 function root(env = process.env) {
-  const explicit = String(env.STOCK_MONITOR_RUNTIME_CREDENTIAL_DIR || "").trim();
+  const explicit = String(env[CREDENTIAL_DIR_ENV] || "").trim();
   return explicit || path.join(resolveVarPaths({ env }).authRoot, "market_runtime");
 }
 
@@ -60,5 +62,5 @@ function writeCredentialsFile(file, env = process.env, roles = ROLES, { fsImpl =
   return file;
 }
 
-module.exports = { CREDENTIALS_SCHEMA, ROLES, GRANT_ENV_PREFIX, grantEnv, tokenPath, readToken, loadOrCreateToken, renewTokens,
+module.exports = { CREDENTIALS_SCHEMA, ROLES, GRANT_ENV_PREFIX, CREDENTIAL_DIR_ENV, grantEnv, tokenPath, readToken, loadOrCreateToken, renewTokens,
   credentialsDocument, writeCredentialsFile };

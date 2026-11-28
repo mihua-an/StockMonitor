@@ -490,8 +490,8 @@ def test_a_push_that_fails_to_decode_is_counted_and_goes_no_further() -> None:
 def futu(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Any:
     monkeypatch.setenv("FUTU_MARKET_DB", str(tmp_path / "futu.db"))
     monkeypatch.setenv("FUTU_SECURITY_MASTER_FILE", str(tmp_path / "master.csv"))
-    monkeypatch.setattr(futu_service, "resolve_session", lambda _spec: SimpleNamespace(active=True))
     service = futu_service.FutuMarketService()
+    service.event_sink.us_session = lambda: ({"phase": "regular"}, None)   # A: the US regular session
     service._opend.connected = True
     service._thread = SimpleNamespace(is_alive=lambda: True)
     manager = service.subscription_manager

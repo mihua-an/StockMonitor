@@ -86,7 +86,7 @@ export class TechnicalCandles {
     this.timeframe = button.dataset.pick;
     for (const item of this.switches.querySelectorAll("[data-pick]")) {
       const active = item === button;
-      item.classList.toggle("is-active", active);
+      item.classList.toggle("active", active);
       item.setAttribute("aria-pressed", String(active));
     }
     try { localStorage.setItem(TIMEFRAME_KEY, this.timeframe); } catch (error) { console.warn("[technical analysis: saving the timeframe] failed", error); }

@@ -347,28 +347,20 @@
   font-size: 15px;
 }
 
-/* One row per period: its name, then 大單 and 小單. */
+/* 大單流向's two pick lists (買賣比's periods, 分時占比's hours): one column-title look and one 28 px row look; each list
+   sets only its columns. */
 .flow-ratio-head,
-.flow-ratio-row {
+.flow-hour-head {
   display: grid;
-  grid-template-columns: 58px minmax(0, 1fr) minmax(0, 1fr);
   align-items: center;
-  gap: 6px;
-}
-
-.flow-ratio-head {
   height: 26px;
   padding: 0 10px;
   color: var(--slate-400);
   font-size: 12px;
 }
 
-.flow-ratio-list {
-  display: grid;
-  padding: 0 4px 4px;
-}
-
-.flow-ratio-row {
+.flow-ratio-row,
+.flow-hour-share-row {
   height: 28px;
   padding: 0 6px;
   border: 0;
@@ -382,12 +374,28 @@
   cursor: pointer;
 }
 
-.flow-ratio-row:hover {
+.flow-ratio-row:hover,
+.flow-hour-share-row:hover {
   background: var(--row-hover-bg);
 }
 
-.flow-ratio-row.active {
+.flow-ratio-row.active,
+.flow-hour-share-row.active {
   background: var(--slate-800);
+}
+
+/* One row per period: its name, then 大單 and 小單. */
+.flow-ratio-head,
+.flow-ratio-row {
+  display: grid;
+  grid-template-columns: 58px minmax(0, 1fr) minmax(0, 1fr);
+  align-items: center;
+  gap: 6px;
+}
+
+.flow-ratio-list {
+  display: grid;
+  padding: 0 4px 4px;
 }
 
 .flow-ratio-detail {
@@ -437,14 +445,8 @@
 }
 
 .flow-hour-head {
-  display: grid;
   grid-template-columns: 92px auto auto;
-  align-items: center;
   gap: 8px;
-  height: 26px;
-  padding: 0 11px;
-  color: var(--slate-400);
-  font-size: 12px;
 }
 
 .flow-hour-head > :last-child {
@@ -466,25 +468,6 @@
   grid-template-columns: 92px minmax(60px, 1fr);
   align-items: center;
   gap: 8px;
-  min-height: 32px;
-  padding: 0 6px;
-  border: 1px solid transparent;
-  border-radius: 8px;
-  background: transparent;
-  color: var(--slate-300);
-  font: inherit;
-  font-size: 13.5px;
-  line-height: 1.2;
-  text-align: left;
-  cursor: pointer;
-}
-
-.flow-hour-share-row:hover {
-  background: var(--row-hover-bg);
-}
-
-.flow-hour-share-row.active {
-  background: var(--slate-800);
 }
 
 .flow-hour-label {

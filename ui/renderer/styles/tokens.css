@@ -72,6 +72,18 @@
   --tick-mark-height: 20px;
   --pane-border: rgba(148, 163, 184, 0.12);
   --pane-radius: 12px;
+  /* A full page's frame (components/page-frame.css): the room around a view over the whole content area, and the
+   * 資料｜事件｜回放 tabs fixed at its top right. In 回放 they stand centred in the head of 歷史回放's 商品列 (pages/history.css),
+   * a card with a 1 px frame in that column at the stage's top right; features/history/pane_defaults.js reads the
+   * column's width. Every place of the tabs is worked out from these. */
+  --page-frame-stage-pad-block: 8px;
+  --page-frame-stage-pad-inline: 12px;
+  --page-frame-tabs-column: 176px;
+  --page-frame-tabs-width: 154px;
+  --page-frame-tabs-height: 34px;
+  --page-frame-tabs-inset: 6px;
+  --page-frame-tabs-top: calc(var(--page-frame-stage-pad-block) + 1px + var(--page-frame-tabs-inset));
+  --page-frame-tabs-right: calc(var(--page-frame-stage-pad-inline) + 1px + (var(--page-frame-tabs-column) - 2px - var(--page-frame-tabs-width)) / 2);
   /* Red is darker than green: 50% red and 34% green look as bright on the card. */
   --orderbook-bid-bar: color-mix(in srgb, var(--price-up-color) 50%, transparent);
   --orderbook-ask-bar: color-mix(in srgb, var(--price-down-color) 34%, transparent);
@@ -109,19 +121,16 @@
   --blue-400x-2: #3b9cff;
   --blue-400x-a16: rgba(59, 156, 255, 0.16);
   --blue-500: #3b82f6;
-  --blue-500-a13: rgba(59, 130, 246, 0.13);
   --blue-500-a72: rgba(59, 130, 246, 0.72);
   --blue-500x: #2b7de9;
   --blue-500x-3: #5f7389;
   --blue-50x: #e5edf6;
   --blue-50x-3: #eaf3ff;
   --blue-600: #2563eb;
-  --blue-600-a06: rgba(37, 99, 235, 0.055);
   --blue-600-a10: rgba(37, 99, 235, 0.1);
   --blue-600-a18: rgba(37, 99, 235, 0.18);
   --blue-600-a20: rgba(37, 99, 235, 0.2);
   --blue-600-a22: rgba(37, 99, 235, 0.22);
-  --blue-600-a30: rgba(37, 99, 235, 0.3);
   --blue-600x: #2f6fb3;
   --blue-600x-3: #5b7088;
   --blue-600x-a72: rgba(71, 92, 118, 0.72);
@@ -136,7 +145,6 @@
   --blue-700x-8: #31475d;
   --blue-700x-9: #334b66;
   --blue-700x-a58: rgba(48, 72, 96, 0.58);
-  --blue-800x-10: #1c2c3c;
   --blue-800x-14: #203047;
   --blue-800x-15: #223244;
   --blue-800x-16: #25364b;
@@ -204,7 +212,6 @@
   --sky-400-a20: rgba(56, 189, 248, 0.2);
   --sky-400-a22: rgba(56, 189, 248, 0.22);
   --sky-400-a85: rgba(56, 189, 248, 0.85);
-  --sky-400-a90: rgba(56, 189, 248, 0.9);
   --sky-400x: #6f9db2;
   --sky-500: #0ea5e9;
   --sky-500x: #159bd3;
@@ -234,7 +241,6 @@
   --slate-200-a75: rgba(226, 232, 240, 0.75);
   --slate-300: #cbd5e1;
   --slate-400: #94a3b8;
-  --slate-400-a03: rgba(148, 163, 184, 0.03);
   --slate-400-a10: rgba(148, 163, 184, 0.1);
   --slate-400-a14: rgba(148, 163, 184, 0.14);
   --slate-400-a18: rgba(148, 163, 184, 0.18);
@@ -252,7 +258,6 @@
   --slate-600-a68: rgba(71, 85, 105, 0.68);
   --slate-600x: #56677a;
   --slate-700: #334155;
-  --slate-700-a42: rgba(51, 65, 85, 0.42);
   --slate-700-a50: rgba(51, 65, 85, 0.5);
   --slate-700-a55: rgba(51, 65, 85, 0.55);
   --slate-700-a62: rgba(51, 65, 85, 0.62);

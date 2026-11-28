@@ -22,7 +22,7 @@ export class PaperOrderPopover {
     this.root.setAttribute("aria-label", "模擬下單");
     this.root.innerHTML = `<div class="paper-order-popover-head"><span class="paper-order-popover-tag">模擬</span>`
       + `<span class="paper-order-popover-title" data-role="popover-title"></span>`
-      + `<button class="paper-order-popover-close" type="button" data-popover-action="close" aria-label="關閉">×</button></div>`
+      + `<button class="settings-icon-btn is-close" type="button" data-popover-action="close" aria-label="關閉">×</button></div>`
       + `<div data-role="popover-ticket">${orderTicketHtml({ quota: true })}</div>`
       + `<div class="paper-order-popover-message" data-role="popover-message" aria-live="polite"></div>`;
     doc.body.appendChild(this.root);

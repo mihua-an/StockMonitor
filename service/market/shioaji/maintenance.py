@@ -7,20 +7,11 @@ from datetime import date, datetime, timedelta
 from threading import Lock, RLock, Thread
 from typing import Any
 
+from service.market.reference.futures_contracts import contract_day
 from service.market.reference.security_master_service import SecurityMasterService
 from service.market.storage.market_storage_layout import process_market_layout
 
 logger = logging.getLogger(__name__)
-
-
-def contract_day(now: datetime) -> str:
-    """The day the contract tables are written for: the futures trading date being traded or next to open
-    (MarketSessionCalendar.upcoming_trading_date). It moves on at 15:00, when the night of the next trading date
-    opens, so a month whose last trading day was today leaves the futures contract table then -- its near month and
-    every month list move on with the night, not at the next calendar day."""
-    from service.market.lifecycle.calendar import MarketSessionCalendar
-
-    return MarketSessionCalendar().upcoming_trading_date(now).isoformat()
 
 
 class MarketMaintenanceCoordinator:

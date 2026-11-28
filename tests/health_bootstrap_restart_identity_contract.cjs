@@ -29,7 +29,7 @@ server.listen(Number(plan.port), "127.0.0.1", () => {
   fs.mkdirSync(path.join(root, "var", "config", "bootstrap"), { recursive: true });
   fs.writeFileSync(path.join(root, "var", "config", "bootstrap", "health_endpoint.json"),
     JSON.stringify({ schema: "stock-monitor-health-endpoint-v1", pid: process.pid, host: "127.0.0.1", port: server.address().port }));
-  log({ listening: server.address().port });
+  log({ listening: server.address().port, granted: Object.keys(process.env).filter((name) => /TOKEN_FILE|CREDENTIAL_DIR/i.test(name)).sort() });
   if (plan.exitAfterMs) setTimeout(() => process.exit(plan.exitCode), plan.exitAfterMs);
 });
 `;
@@ -49,7 +49,10 @@ server.listen(Number(plan.port), "127.0.0.1", () => {
   fs.writeFileSync(tokenFile, "c".repeat(40));
   const previous = process.env.STOCK_MONITOR_CONTROLLER_TOKEN_FILE;
   process.env.STOCK_MONITOR_CONTROLLER_TOKEN_FILE = tokenFile;
-  const env = { ...process.env, STOCK_MONITOR_VAR_ROOT: path.join(root, "var") };
+  // Health, the role tokens' minter, inherits exactly their overrides (daemon_auth ROLE_TOKEN_FILES) and the
+  // market_runtime token directory (runtime_credentials CREDENTIAL_DIR_ENV); a look-alike name is not one of them.
+  const env = { ...process.env, STOCK_MONITOR_VAR_ROOT: path.join(root, "var"),
+    STOCK_MONITOR_RUNTIME_CREDENTIAL_DIR: path.join(root, "market_runtime"), STOCK_MONITOR_LOOKALIKE_TOKEN_FILE: path.join(root, "x") };
   const restarted = [];
   const bootstrap = createHealthBootstrap({ isPackaged: false, resourcesPath: "", uiMainDir: path.join(root, "ui", "main"),
     healthBaseUrl: `http://127.0.0.1:${portBase}`, env, execPath: process.execPath, logger: { log() {}, warn() {}, error() {} } });
@@ -64,6 +67,7 @@ server.listen(Number(plan.port), "127.0.0.1", () => {
     const seen = events();
     const third = seen.find((e) => e.run === 3 && e.listening);
     assert.ok(third, `the third Health started: ${JSON.stringify(seen)}`);
+    assert.deepEqual(third.granted, ["STOCK_MONITOR_CONTROLLER_TOKEN_FILE", "STOCK_MONITOR_RUNTIME_CREDENTIAL_DIR"]);
     assert.ok(!seen.some((e) => e.run === 3 && e.shutdown), "the Health that stays is never sent the unready one's shutdown");
     assert.deepEqual(restarted, ["planned_restart"], "announced once, for the restart whose own Health became ready");
   } finally {

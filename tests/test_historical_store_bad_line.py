@@ -36,9 +36,11 @@ def test_a_damaged_events_file_is_a_gap_whatever_its_manifest_says(tmp_path):
     result = store.completeness("2330", "2026-09-23", market="STK")
     assert result["completeness"] == "gap_detected"
     assert any("undecodable" in item for item in result["loss_evidence"]), result
+    # A file whose lines decode but differ from what the manifest committed is CORRUPT (A's check_committed,
+    # which B's verify.rs applies), named with what differs.
     (path / "events.jsonl").write_bytes(encode(good[:2]))
     result = store.completeness("2330", "2026-09-23", market="STK")
-    assert result["completeness"] == "gap_detected" and any("manifest says 3" in item for item in result["loss_evidence"]), result
+    assert result["completeness"] == "gap_detected" and any("CORRUPT: 2 lines, manifest event_count Some(3)" in item for item in result["loss_evidence"]), result
 
 
 @needs_verifier
@@ -55,7 +57,7 @@ def test_a_valid_event_changed_into_another_is_a_gap(tmp_path):
     assert before["completeness"] == "complete", before
     (path / "events.jsonl").write_bytes(encode([good[0], event(2, exchange_ts_ns=99), good[2]]))
     after = store.completeness("2330", "2026-09-23", market="STK")
-    assert after["completeness"] == "gap_detected" and any("hashes to" in item for item in after["loss_evidence"]), after
+    assert after["completeness"] == "gap_detected" and any("CORRUPT: content hash" in item for item in after["loss_evidence"]), after
     # No manifest changed, yet the fingerprint did, so a replay cache built before the damage is stale.
     assert after["fingerprint"] != before["fingerprint"]
     write_partition(path, [good[0], {"durable_sequence": 2}, good[2]], completeness="complete", loss_evidence=[])

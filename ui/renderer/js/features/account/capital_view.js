@@ -36,7 +36,7 @@ export function capitalMarkup(capital, { market, formatMoney, profitClass, isPap
   const title = `<div class="settings-group-title"><span>資金</span></div>`;
   if (!hasPrincipal) {
     const row = (label, value, note, valueClass = "") => `<div class="settings-item"><span class="settings-item-main"><b>${label}</b></span>`
-      + `<span class="account-item-number ${valueClass}">${escapeHtml(value)}</span><span class="account-capital-note">${note}</span></div>`;
+      + `<span class="settings-item-number ${valueClass}">${escapeHtml(value)}</span><span class="account-capital-note">${note}</span></div>`;
     return title + `<div class="settings-group" aria-label="資金">`
       + row(pendingLabel, money(view.pending_total), pendingLines, profitClass(view.pending_total))
       + row(usedLabel, limitValue, escapeHtml(limitNote))

@@ -177,14 +177,13 @@ pub fn session_windows(source: &str, market: &str, trading_date: &str, session: 
 /// `expected` (codes the session should hold) without a partition is listed with no completeness and the whole
 /// session as its window; a session with no partition at all is one whose every expected code is missing.
 pub fn report(root: &Path, source: &str, market: &str, trading_date: &str, session: &str, expected: &[String]) -> Value {
-    let probe = PartitionKey::new(source, market, trading_date, session, "_");
-    let session_dir = probe.dir(root).parent().map(Path::to_path_buf).unwrap_or_default();
-    let cal = Calendar::default();
+    let session_dir = PartitionKey::new(source, market, trading_date, session, "").session_dir(root);
+    let cal = Calendar::bundled();
     let mut codes = Vec::new();
     let mut problems = Vec::new();
-    let mut entries: Vec<_> = match std::fs::read_dir(&session_dir) {
-        Ok(entries) => entries.flatten().map(|e| e.path()).filter(|p| p.is_dir() && !market_runtime::historical_store::is_hidden(p)).collect(),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(), // not an error: nothing of this session was materialized
+    // No folder: nothing of this session was materialized (every expected code is missing).
+    let entries: Vec<_> = match market_runtime::fsutil::list_dir(&session_dir) {
+        Ok(entries) => entries.into_iter().filter(|p| p.is_dir() && !market_runtime::historical_store::is_hidden(p)).collect(),
         Err(e) => return json!({"ok": false, "error": format!("{}: {e}", session_dir.display())}),
     };
     let held: std::collections::BTreeSet<String> = entries.iter()
@@ -199,27 +198,25 @@ pub fn report(root: &Path, source: &str, market: &str, trading_date: &str, sessi
             None => problems.push(format!("{code}: no trading session for {market} {trading_date} {session}")),
         }
     }
-    entries.sort();
     for dir in entries {
         let code = dir.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-        let manifest: Value = std::fs::read(dir.join("manifest.json")).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or(Value::Null);
-        let bytes = match std::fs::read(dir.join("events.jsonl")) {
-            Ok(bytes) => bytes,
+        // A partition its manifest does not vouch for (truncated, changed, not committed, an unreadable line) is a
+        // problem of the report, never a source of windows: its gaps would be measured on damaged data.
+        let mut events = match crate::verify::committed_events(&dir) {
+            Ok(events) => events,
             Err(e) => {
                 problems.push(format!("{code}: {e}"));
                 continue;
             }
         };
-        let mut events = Vec::new();
-        for line in bytes.split(|b| *b == b'\n').filter(|l| !l.iter().all(u8::is_ascii_whitespace)) {
-            match MarketEvent::decode_slice(line) {
-                Ok(e) => events.push(e),
-                Err(e) => {
-                    problems.push(format!("{code}: {}", e.reason()));
-                    break;
-                }
+        let manifest: Value = match std::fs::read(dir.join("manifest.json")).map_err(|e| e.to_string())
+            .and_then(|b| serde_json::from_slice(&b).map_err(|e| e.to_string())) {
+            Ok(manifest) => manifest,
+            Err(e) => {
+                problems.push(format!("{code}: manifest.json: {e}"));
+                continue;
             }
-        }
+        };
         events.sort_by_key(|e| e.durable_sequence);
         let windows = windows(&events, &cal);
         codes.push(json!({"code": code, "completeness": manifest["completeness"], "volume_gaps": manifest["volume_gaps"],

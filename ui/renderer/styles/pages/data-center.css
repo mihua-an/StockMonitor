@@ -23,14 +23,6 @@
   white-space: nowrap;
 }
 
-/* A figure at a row's end. */
-.dc-item-number {
-  color: var(--slate-300);
-  font-size: 14px;
-  font-variant-numeric: tabular-nums;
-  white-space: nowrap;
-}
-
 .dc-day-models {
   margin-top: 14px;
 }

@@ -7,6 +7,7 @@
 
 const { createHash, randomBytes } = require("crypto");
 const { resolveVarPaths } = require("../../../config/js/var_paths");
+const { writeTextAtomic } = require("./atomic_files");
 
 // AUTH_ROOT (%LOCALAPPDATA%/StockMonitorTwse/auth, or STOCK_MONITOR_AUTH_ROOT): the single directory for IPC tokens, the
 // same for source checkout and packaged app and independent of VAR_ROOT. Tokens are the ONLY thing stored there.
@@ -59,16 +60,10 @@ function tokenDigest(token) {
   return createHash("sha256").update(String(token), "utf8").digest("hex");
 }
 
-// A new token in place of the one in `tokenFile`: written beside it and renamed over it, so a reader sees either the
-// old token or the new one, never an empty or half-written file.
+// A new token in place of the one in `tokenFile`, replaced atomically, so a reader sees either the old token or the
+// new one, never an empty or half-written file.
 function renewLocalToken({ fs, path, tokenFile }) {
-  fs.mkdirSync(path.dirname(tokenFile), { recursive: true });
-  const temp = `${tokenFile}.${process.pid}.${randomBytes(6).toString("hex")}.tmp`;
-  fs.writeFileSync(temp, randomBytes(32).toString("hex"), { encoding: "ascii", flag: "wx", mode: 0o600 });
-  try { fs.renameSync(temp, tokenFile); } catch (error) {
-    try { fs.rmSync(temp, { force: true }); } catch (cleanup) { console.warn("[removing a token temp file] failed", cleanup); }
-    throw error;
-  }
+  writeTextAtomic(tokenFile, randomBytes(32).toString("hex"), { fsImpl: fs, pathImpl: path, encoding: "ascii", mode: 0o600 });
 }
 
 // The role token files of these helpers, in one place: Health renews exactly these (and the market_runtime role

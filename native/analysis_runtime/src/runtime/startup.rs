@@ -230,7 +230,7 @@ pub fn run_daemon(options: cli::DaemonOptions) {
     // Restore the checkpoint (bumping the projection epoch: results published after it by the previous
     // incarnation must be superseded, never mistaken for older ones).
     let (rules_set, rule_problems) = rules::load(config_root.as_deref(), None);
-    let current_label = persist::label(&rules_set, &calendar::Calendar::default(), &voided);
+    let current_label = persist::label(&rules_set, calendar::Calendar::bundled(), &voided);
     let (loaded, source, problems) = persist::load(&data_dir, &current_label);
     if !problems.is_empty() {
         // The newest checkpoint could not be used; B restores the previous one, or none and replays from the

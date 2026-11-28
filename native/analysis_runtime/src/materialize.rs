@@ -116,7 +116,7 @@ fn state_of(inst: &Instrument, events: &[MarketEvent]) -> Value {
     let seen: f64 = inst.minutes.values().filter_map(|m| m.volume).sum();
     let amount: f64 = minutes.iter().filter_map(|m| m.amount).sum();
     // Open / high / low are the K-bar file's daily bar (minutes that traded, a US day's regular session).
-    let daily = kbar_store::daily_bar(inst, &Calendar::default());
+    let daily = kbar_store::daily_bar(inst, Calendar::bundled());
     let open = daily.map_or(0, |d| d.open);
     let high = daily.map_or(0, |d| d.high);
     let low = daily.map_or(0, |d| d.low);
@@ -360,34 +360,27 @@ struct SessionInput {
 /// fill's events take durable sequences after the partition's own, in their order (as a live fill arrives after the
 /// prints around it).
 fn read_store(job: &Job) -> Result<SessionInput, String> {
-    let session_dir = job.key("_").dir(job.store.root()).parent().map(Path::to_path_buf).ok_or("no session directory")?;
+    let session_dir = job.key("").session_dir(job.store.root());
     let mut by_symbol: BTreeMap<String, Vec<MarketEvent>> = BTreeMap::new();
-    let mut dirs: Vec<PathBuf> = match fs::read_dir(&session_dir) {
-        Ok(entries) => entries.flatten().map(|e| e.path()).filter(|p| p.is_dir() && !is_hidden(p)).collect(),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(), // not an error: the session has no partition yet; its fills are its codes
-        Err(e) => return Err(format!("{}: {e}", session_dir.display())),
-    };
-    dirs.sort();
-    let read_events = |path: &Path| -> Result<Vec<MarketEvent>, String> {
-        let bytes = fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
-        bytes.split(|b| *b == b'\n').filter(|l| !l.iter().all(u8::is_ascii_whitespace)).enumerate()
-            .map(|(n, line)| MarketEvent::decode_slice(line).map_err(|e| format!("{} line {}: {}", path.display(), n + 1, e.reason())))
-            .collect()
-    };
+    // No folder: the session has no partition yet; its fills are its codes.
+    let dirs: Vec<PathBuf> = market_runtime::fsutil::list_dir(&session_dir).map_err(|e| format!("{}: {e}", session_dir.display()))?
+        .into_iter().filter(|p| p.is_dir() && !is_hidden(p)).collect();
     let mut excluded = 0usize;
     for dir in dirs {
         let code = dir.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
         if !job.wildcard() && !code.eq_ignore_ascii_case(job.logical_code.as_deref().unwrap_or(&job.code)) {
             continue;
         }
-        let mut events = read_events(&dir.join("events.jsonl"))?;
+        // A partition its manifest does not vouch for refuses the job: refolded, its damage would be committed as
+        // the new partition's content.
+        let mut events = crate::verify::committed_events(&dir)?;
         let before = events.len();
         events.retain(|e| !job.voided.covers(e));
         excluded += before - events.len();
         let Some(symbol) = events.first().map(|e| e.symbol.clone()) else { continue };
         if let Some(fill) = job.fills_dir.as_ref().map(|d| d.join(format!("{}.jsonl", code.to_uppercase()))).filter(|p| p.is_file()) {
             let mut next = events.iter().map(|e| e.durable_sequence).max().unwrap_or(0);
-            for mut e in read_events(&fill)? {
+            for mut e in read_fill(&fill)? {
                 if e.symbol != symbol {
                     return Err(format!("{}: an event of {} in the fill of {symbol}", fill.display(), e.symbol));
                 }
@@ -405,19 +398,15 @@ fn read_store(job: &Job) -> Result<SessionInput, String> {
     if let (true, Some(fills)) = (job.wildcard(), job.fills_dir.as_ref()) {
         let mut timeline: Option<Vec<(i64, u64)>> = None;
         let held: BTreeSet<String> = by_symbol.keys().map(|s| s.to_uppercase()).collect();
-        let mut fill_paths: Vec<PathBuf> = match fs::read_dir(fills) {
-            Ok(entries) => entries.flatten().map(|e| e.path())
-                .filter(|p| p.is_file() && p.extension().is_some_and(|x| x == "jsonl")).collect(),
-            Err(e) => return Err(format!("{}: {e}", fills.display())),
-        };
-        fill_paths.sort();
+        let fill_paths: Vec<PathBuf> = market_runtime::fsutil::list_dir(fills).map_err(|e| format!("{}: {e}", fills.display()))?
+            .into_iter().filter(|p| p.is_file() && p.extension().is_some_and(|x| x == "jsonl")).collect();
         let prefix = job.symbol_prefix().to_uppercase();
         for path in fill_paths {
             let code = path.file_stem().map(|n| n.to_string_lossy().to_uppercase()).unwrap_or_default();
             if held.contains(&format!("{prefix}{code}")) {
                 continue;
             }
-            let mut events = read_events(&path)?;
+            let mut events = read_fill(&path)?;
             if events.is_empty() {
                 continue;
             }
@@ -441,6 +430,18 @@ fn read_store(job: &Job) -> Result<SessionInput, String> {
         wal_integrity: json!({"status": "FROM_STORE", "voided_events": excluded, "voided": job.voided.fingerprint()}) })
 }
 
+/// The events of a fill file (the provider's answer to a gap: no partition, so no manifest), in file order; Err on a
+/// line that is no current market event. Lines are numbered as a partition's are (replay::read_lines).
+fn read_fill(path: &Path) -> Result<Vec<MarketEvent>, String> {
+    let file = fs::File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let mut events = Vec::new();
+    market_runtime::replay::read_lines(std::io::BufReader::new(file), |e| format!("{}: {e}", path.display()), |number, line| {
+        events.push(MarketEvent::decode_slice(line).map_err(|e| format!("{} line {number}: {}", path.display(), e.reason()))?);
+        Ok(())
+    })?;
+    Ok(events)
+}
+
 /// The session's events in exchange time, as (exchange ns, the largest durable sequence up to then): the other codes of
 /// this session already read, or -- none, a market whose every code is a fill -- the partitions of the source's other
 /// markets on the same date and session (an index day: its stocks). Only events that streamed in: a backfill event's
@@ -462,25 +463,24 @@ fn session_timeline(job: &Job, held: &BTreeMap<String, Vec<MarketEvent>>) -> Res
     let mut stamps: Vec<(i64, u64)> = held.values().flatten().filter(|e| !e.flags.backfill)
         .map(|e| (e.exchange_ts_ns, e.durable_sequence)).collect();
     if stamps.is_empty() {
-        let source_dir = job.key("_").dir(job.store.root()).ancestors().nth(4).map(Path::to_path_buf).ok_or("no source directory")?;
+        let source_dir = job.key("").source_dir(job.store.root());
         let own = format!("market={}", job.market.to_uppercase());
-        let markets = match fs::read_dir(&source_dir) {
-            Ok(entries) => entries.flatten().map(|e| e.path()).filter(|p| p.is_dir() && p.file_name().is_some_and(|n| n != own.as_str())).collect(),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(), // not an error: nothing else is stored
-            Err(e) => return Err(format!("{}: {e}", source_dir.display())),
-        };
-        for market in markets {
-            let session_dir = market.join(format!("trading_date={}", job.trading_date)).join(format!("session={}", job.session.to_uppercase()));
-            let Ok(codes) = fs::read_dir(&session_dir) else { continue }; // not an error: that market has no such session
-            for code in codes.flatten().map(|e| e.path()).filter(|p| p.is_dir() && !is_hidden(p)) {
-                let path = code.join("events.jsonl");
-                let bytes = fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;
-                for line in bytes.split(|b| *b == b'\n').filter(|l| !l.iter().all(u8::is_ascii_whitespace)) {
-                    let stamp: Stamp = serde_json::from_slice(line).map_err(|e| format!("{}: {e}", path.display()))?;
+        // No folder: nothing else is stored.
+        let markets = market_runtime::fsutil::list_dir(&source_dir).map_err(|e| format!("{}: {e}", source_dir.display()))?;
+        for market in markets.into_iter().filter(|p| p.is_dir() && p.file_name().is_some_and(|n| n != own.as_str())) {
+            let Some(market_code) = market.file_name().and_then(|n| n.to_str()).and_then(|n| n.strip_prefix("market=")) else { continue };
+            let session_dir = PartitionKey::new(&job.source, market_code, &job.trading_date, &job.session, "").session_dir(job.store.root());
+            // No folder: that market has no such session.
+            let codes = market_runtime::fsutil::list_dir(&session_dir).map_err(|e| format!("{}: {e}", session_dir.display()))?;
+            for code in codes.into_iter().filter(|p| p.is_dir() && !is_hidden(p)) {
+                crate::verify::read_partition(&code, |number, line| {
+                    let stamp: Stamp = serde_json::from_slice(line)
+                        .map_err(|e| format!("{} line {number}: {e}", code.join("events.jsonl").display()))?;
                     if !stamp.flags.backfill {
                         stamps.push((stamp.exchange_ts_ns, stamp.durable_sequence));
                     }
-                }
+                    Ok(())
+                })?;
             }
         }
     }
@@ -632,7 +632,7 @@ fn materialize_one(job: &Job, staging: &Staging, events: Vec<MarketEvent>, logic
     let proven = job.from_store && if job.market.eq_ignore_ascii_case("STK") {
         inst.is_some_and(|i| i.quality.volume_gaps == 0)
     } else {
-        crate::history_gaps::windows(&events, &Calendar::default()).is_empty()
+        crate::history_gaps::windows(&events, Calendar::bundled()).is_empty()
     };
     let (mut loss, detected) = if job.from_store && (proven || (filled && inst.is_some_and(|i| i.quality.volume_gaps == 0))) {
         // The prints are whole; events the producer said it dropped are then of the lanes the history cannot give
@@ -713,7 +713,7 @@ fn materialize_one(job: &Job, staging: &Staging, events: Vec<MarketEvent>, logic
     let control_count = events.iter().filter(|e| e.time_quality == COVERAGE_CONTROL || e.time_quality == LOSS_CONTROL).count();
     let backfill_count = events.iter().filter(|e| e.flags.backfill && e.time_quality != COVERAGE_CONTROL && e.time_quality != LOSS_CONTROL).count();
     // The session's K bars, like the summary, are kept whatever the raw history's retention.
-    let kbar_day = job.kbars.as_ref().and(inst).map(|i| kbar_store::session_day(i, &Calendar::default()));
+    let kbar_day = job.kbars.as_ref().and(inst).map(|i| kbar_store::session_day(i, Calendar::bundled()));
     Ok(Outcome { code: logical_code.to_uppercase(), summary, kbar_day, baseline, event_count: events.len(), control_count, backfill_count,
                  completeness, loss, store_dir })
 }

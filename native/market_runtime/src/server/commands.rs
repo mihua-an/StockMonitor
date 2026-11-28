@@ -598,6 +598,10 @@ pub(crate) fn cmd_adapter_register(stream: &mut FrameWriter, hub: &Arc<Hub>, ses
         session.adapter.store(true, Ordering::Release);
     }
     write_json(stream, &json!({"type": "adapter.registered", "payload": {"source": source, "max_subscriptions": limit}}))?;
+    // The session as A judges it, as a viewer gets it on connecting (and again whenever the US session moves,
+    // retention::push_us_session): a provider judges whether its data should be arriving by A's session, never by a
+    // clock of its own (Futu's US half days, service/market/futu/service.py).
+    write_json(stream, &json!({"type": "session.current", "payload": session_current(hub)}))?;
     replan(hub);
     flush_view_history(hub, &source);
     Ok(())

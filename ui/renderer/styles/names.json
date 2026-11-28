@@ -11,7 +11,7 @@
     "win", "zero"
   ],
   "owners": {
-    "base.css": ["mono", "num", "btn", "search", "is", "has", "mode", "price-up", "price-down", "price-flat", "limit-up-price", "limit-down-price", "prediction-up", "prediction-down", "small-btn", "status-dot", "danger-text", "volume-change", "button-row", "lined-rows", "row-wash", "loading-spinner", "pill-switch"],
+    "base.css": ["mono", "num", "btn", "search", "is", "has", "mode", "price-up", "price-down", "price-flat", "limit-up-price", "limit-down-price", "prediction-up", "prediction-down", "small-btn", "status-dot", "volume-change", "button-row", "lined-rows", "row-wash", "loading-spinner", "pill-switch"],
     "layout/app-shell.css": ["panel", "app", "main", "dock", "bottom-dock", "bottom-nav", "page-container", "full-page-panel", "panel-header", "service", "api-status"],
     "layout/workspace.css": ["workspace", "dashboard", "pane", "detached"],
     "components/data-grid.css": ["standard-data-grid", "canonical", "row-snap", "shared-row-snap-scroll", "shared-discrete-row-rail", "page-scrollbar", "page-scroll", "page-rail", "page-selector", "paged", "table-wrap", "data-table", "record-table", "record-expand", "record-panel","expand-cell-motion", "shared-x-rail"],

@@ -32,7 +32,7 @@
 }
 
 .paper-ledger-message.error {
-  color: var(--price-up-color);
+  color: var(--status-error);
 }
 
 .paper-ledger-grid {
@@ -172,9 +172,11 @@
 }
 
 /* 下單: the 買賣報價 (its 價格 / 漲跌 row), then the order ticket (order-ticket.css) and the detail opened over 買進 / 賣出,
- * each the card's full width (user 10-27: no side padding). */
+ * each the card's full width (user 10-27: no side padding). A pane-coloured card, not a settings group's. */
 .paper-ledger-order-card {
+  border-radius: var(--pane-radius);
   background: var(--surface-panel);
+  overflow: hidden;
 }
 
 /* Its own stacking context: what the 買賣報價 raises inside it stays under the detail. */

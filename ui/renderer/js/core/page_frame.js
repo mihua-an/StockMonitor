@@ -50,11 +50,13 @@ export function hydratePageFrames(container) {
   container.querySelectorAll("[data-page-frame]:not(.page-frame)").forEach(buildPageFrame);
 }
 
-/** Shows one of a frame's nav items as the chosen one(s). */
+/** Shows one of a frame's nav items as the chosen one(s), to the eye and as the current page (aria-current). */
 export function markPageFrameItems(root, isActive) {
   root.querySelectorAll(".settings-nav-item").forEach((item) => {
     const active = Boolean(isActive(item));
     if (item.classList.contains("is-active") !== active) item.classList.toggle("is-active", active);
+    const current = active ? "page" : "false";
+    if (item.getAttribute("aria-current") !== current) item.setAttribute("aria-current", current);
   });
 }
 

@@ -3,12 +3,10 @@ from __future__ import annotations
 import threading
 from dataclasses import asdict, dataclass, field
 from datetime import date, datetime, time, timedelta
-from functools import partial
 from typing import Any, Callable
 from zoneinfo import ZoneInfo
 
-from config.market_holidays import futu_trading_day
-from service.market.shared.session_identity_contract import futu_partition_date, market_zone, session_minute_span
+from service.market.shared.session_identity_contract import market_zone, session_minute_span
 
 
 PHASE_RESTORING = "RESTORING"
@@ -86,16 +84,6 @@ class SessionSpec:
     close_time: time | None
     weekday_only: bool = True
     session_order: int = 0
-    # Some markets label an overnight session by the business day on which it
-    # ends. US extended-hours is 20:00 previous calendar day -> 20:00 trading
-    # day, including Sunday night as Monday's session.
-    window_date_is_close_day: bool = False
-    # The venue's own trading days when the caller names none (config/market_holidays.py); None: ``weekday_only``.
-    calendar: Callable[[date], bool] | None = None
-    # The partition a moment belongs to when the venue's rule is not the session window's own dating (Futu:
-    # session_identity_contract.futu_partition_date, the rule Market Runtime and the reference reader keep). The
-    # window still decides whether the session is active; the identities name this partition.
-    partition_date: Callable[[datetime], date] | None = None
 
     @property
     def zone(self) -> ZoneInfo:
@@ -110,8 +98,6 @@ class SessionSpec:
     def is_trading_day(self, day: date, predicate: Callable[[date], bool] | None = None) -> bool:
         if predicate is not None:
             return bool(predicate(day))
-        if self.calendar is not None:
-            return bool(self.calendar(day))
         return not self.weekday_only or day.weekday() < 5
 
     def previous_trading_day(self, day: date, predicate: Callable[[date], bool] | None = None) -> date:
@@ -131,10 +117,6 @@ class SessionSpec:
             f"{TRADING_DAY_SEARCH_DAYS} days of {day.isoformat()} (predicate={getattr(predicate, '__name__', predicate)!r})")
 
     def window_for(self, trading_date: date) -> tuple[datetime, datetime]:
-        if self.window_date_is_close_day and self.close_time is not None:
-            start = datetime.combine(trading_date - timedelta(days=1), self.open_time, tzinfo=self.zone)
-            end = datetime.combine(trading_date, self.close_time, tzinfo=self.zone)
-            return start, end
         start = datetime.combine(trading_date, self.open_time, tzinfo=self.zone)
         if self.close_time is None:
             end = datetime.combine(trading_date + timedelta(days=1), time(0, 0), tzinfo=self.zone)
@@ -154,21 +136,11 @@ class SessionSpec:
         this rule in the shared session spec prevents late-night/pre-market
         events from rotating the lifecycle into the next calendar date.
         """
-        local = self.localize(stamp)
-        if self.partition_date is not None:
-            return self.partition_date(local)
-        return self.window_day_for(local)
+        return self.window_day_for(stamp)
 
     def window_day_for(self, stamp: datetime | None = None) -> date:
         """The trading date whose window (``window_for``) holds or follows ``stamp``."""
         local = self.localize(stamp)
-        if self.window_date_is_close_day:
-            candidate = local.date() + (timedelta(days=1) if local.time() >= self.open_time else timedelta())
-            if self.is_trading_day(candidate):
-                return candidate
-            if local.time() >= self.open_time:
-                return self.next_trading_day(local.date())
-            return self.previous_trading_day(local.date() + timedelta(days=1))
         if self.close_time is not None and self.close_time <= self.open_time and local.time() < self.open_time:
             return self.previous_trading_day(local.date())
         return local.date()
@@ -225,22 +197,6 @@ def resolve_session(
 
     local = spec.localize(stamp)
     today = local.date()
-    if spec.window_date_is_close_day:
-        trading_date = spec.window_day_for(local)
-        start, end = spec.window_for(trading_date)
-        owner = spec.identity(spec.partition_date(local)) if spec.partition_date is not None else None
-        if spec.is_trading_day(trading_date, trading_day_predicate) and start <= local < end:
-            identity = owner or spec.identity(trading_date)
-            return SessionResolution(spec, local.isoformat(), PHASE_ACTIVE, identity, identity, True, start.isoformat(), end.isoformat())
-        if spec.is_trading_day(trading_date, trading_day_predicate) and local >= end:
-            # A closed day's daytime (a weekend, a holiday) belongs to the session that just closed.
-            identity = owner or spec.identity(trading_date)
-            return SessionResolution(spec, local.isoformat(), PHASE_SEALED, identity, identity, False, start.isoformat(), end.isoformat())
-        previous = spec.previous_trading_day(trading_date, trading_day_predicate)
-        return SessionResolution(
-            spec, local.isoformat(), PHASE_NOT_STARTED, owner or spec.identity(trading_date), owner or spec.identity(previous),
-            False, start.isoformat(), end.isoformat(),
-        )
     trading_today = spec.is_trading_day(today, trading_day_predicate)
     start, end = spec.window_for(today)
 
@@ -434,27 +390,6 @@ def _stk_day_spec() -> SessionSpec:
 
 
 TW_EQUITY_SPEC = _stk_day_spec()
-FUTU_CRYPTO_SPEC = SessionSpec(
-    # Around the clock: the session is always active, whatever the zone; the zone is the market's
-    # (config/market_timezones.json).
-    source="futu", market="CC", timezone=str(market_zone("CC")), session="DAY",
-    open_time=time(0, 0), close_time=None, weekday_only=False, session_order=0,
-)
-FUTU_US_ALL_SPEC = SessionSpec(
-    source="futu", market="US", timezone=str(market_zone("US")), session="ALL",
-    # One Futu US trading-day projection spans overnight 20:00 through the
-    # following after-hours close at 20:00.  The renderer slices this full
-    # window into overnight/pre/regular/after/full views.
-    open_time=time(20, 0), close_time=time(20, 0), weekday_only=True, session_order=0,
-    window_date_is_close_day=True,
-    # OpenD's US calendar where it covers the day (a holiday has no session), weekdays otherwise.
-    calendar=partial(futu_trading_day, "US"),
-    partition_date=partial(futu_partition_date, "US"),
-)
-
-
-def futu_session_spec(code: str) -> SessionSpec:
-    normalized = str(code or "").strip().upper()
-    if normalized.startswith("CC."):
-        return FUTU_CRYPTO_SPEC
-    return FUTU_US_ALL_SPEC
+# No Futu spec here: whether a Futu US session trades (half days and holidays included) is Market Runtime's
+# `session.current` `us`, told to the provider on its adapter-control connection (service/market/futu/service.py);
+# crypto trades around the clock.

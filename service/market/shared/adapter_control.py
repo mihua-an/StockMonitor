@@ -60,6 +60,31 @@ class AdapterControlConnection:
         self._register_due = threading.Event()
         self._plans_applied = 0
         self._last_plan: dict[str, Any] | None = None
+        # A's `session.current` `us` (native/market_runtime/src/us_session.rs) as last told on the open connection:
+        # sent on registration and again whenever it moves. None while no connection is registered -- A's session is
+        # then unknown here, never guessed from a clock.
+        self._us_session: dict[str, Any] | None = None
+        self._us_session_reason = "A_NOT_CONNECTED"
+
+    def us_session(self) -> tuple[dict[str, Any] | None, str | None]:
+        """(A's US session, None) while A has told it on the open connection, else (None, why it is unknown):
+        A_NOT_CONNECTED (no registered control connection) or A_SENT_NO_US_SESSION."""
+        with self._lock:
+            if self._us_session is not None:
+                return dict(self._us_session), None
+            return None, self._us_session_reason
+
+    def _observe_session_current(self, payload: Mapping[str, Any]) -> None:
+        us = payload.get("us")
+        with self._lock:
+            if isinstance(us, Mapping) and str(us.get("phase") or ""):
+                self._us_session, self._us_session_reason = dict(us), "A_NOT_CONNECTED"
+            else:
+                self._us_session, self._us_session_reason = None, "A_SENT_NO_US_SESSION"
+
+    def _forget_session(self) -> None:
+        with self._lock:
+            self._us_session, self._us_session_reason = None, "A_NOT_CONNECTED"
 
     @staticmethod
     def _valid_stream_budget(budget: Mapping[str, Any] | None) -> dict[str, Any] | None:
@@ -269,7 +294,11 @@ class AdapterControlConnection:
                                 recovery.finish("succeeded", identity={"source": self.source})
                         elif kind == "adapter.history.view" and self.on_history_view is not None:
                             self.on_history_view(payload)
+                        elif kind == "session.current":
+                            self._observe_session_current(payload)
+                self._forget_session()
             except Exception as exc:
+                self._forget_session()
                 # Every way the connection or the registration fails takes the same path: counted, recorded with
                 # what failed, and retried after a growing wait.
                 if not opened:

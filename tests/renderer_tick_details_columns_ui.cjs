@@ -1,7 +1,7 @@
 const { makeTempDir } = require("./support/temp_dirs.cjs");
 // 成交明細's ⚙ (user 11-11) in a real Chromium (run with Electron): the small round button in the list's title bar opens
 // the product list's column settings panel on this list's own columns. Checked:
-//   * the button is small and round, in the title bar's actions;
+//   * the button is the shared small icon button (24 px, settings.css .settings-icon-btn), in the title bar's actions;
 //   * the panel lists 時間、成交、漲跌、漲跌幅、單量、總量; the order and the ticks saved there are the header's and every
 //     row's cells (the DataGrid body keeps one col per shown column), and a list mounted again reads them back;
 //   * the last ticked column cannot be unticked;
@@ -65,11 +65,11 @@ async function scenario(base) {
   const toggle = (key) => overlay().querySelector(`[data-column-toggle="${key}"]`);
   const all = ["時間", "成交", "漲跌", "漲跌幅", "單量", "總量"];
 
-  // The button: in the title bar, small and round.
+  // The button: in the title bar, the shared small icon button.
   const button = shioaji.host.querySelector('[data-role="tick-column-settings"]');
   if (!button || !button.closest(".tab-strip-title")) fail("⚙ sits in the list's title bar");
   const box = button.getBoundingClientRect(), style = getComputedStyle(button);
-  if (box.width > 24 || box.height > 24 || parseFloat(style.borderRadius) < box.height / 2 - 1) fail(`⚙ is small and round: ${box.width}x${box.height} r=${style.borderRadius}`);
+  if (!button.classList.contains("settings-icon-btn") || box.width !== 24 || box.height !== 24 || style.borderRadius !== "7px") fail(`⚙ is the shared icon button: ${box.width}x${box.height} r=${style.borderRadius}`);
 
   // 商品列表's ⚙ and ✎ are the same button as 成交明細's ⚙ (one markup, one style).
   const { productListShellMarkup } = await import(`${base}js/features/realtime/product_list.js`);

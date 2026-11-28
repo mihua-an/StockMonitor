@@ -171,6 +171,7 @@ async function setup(base, settingsHtml) {
   window.matchMedia = (query) => (query.includes("reduced-motion") ? { matches: window.__reduce, media: query } : realMatch(query));
   localStorage.clear();
   document.getElementById("pageContainer").innerHTML = settingsHtml;
+  (await import(`${base}js/core/page_frame.js`)).hydratePageFrames(document);
   const page = await import(`${base}js/pages/settings.js`);
   page.initSettingsPage();
   await page.refreshSettingsPage();
@@ -192,7 +193,9 @@ async function checks() {
     show(section);
     const panel = document.querySelector(`[data-settings-panel="${section}"]`);
     if (panel.hidden) fail(`${section} opens`);
-    if (!panel.querySelector(".settings-page-title") || !panel.querySelector(".settings-group")) fail(`${section} uses the page title and group cards`);
+    const navLabel = document.querySelector(`[data-settings-section="${section}"]`);
+    if (document.getElementById("settingsTitle").textContent !== navLabel.textContent || navLabel.getAttribute("aria-current") !== "page") fail(`${section}: the fixed title row names it and its nav item is the current page`);
+    if (!panel.classList.contains("page-frame-view") || !panel.querySelector(".settings-group")) fail(`${section} is a view of the shared frame with group cards`);
     if (panel.querySelector("table, .settings-card, .finance-status-pill")) fail(`${section} keeps old markup`);
   }
   if (document.querySelector(".settings-nav-item:disabled")) fail("every category is a page");
@@ -389,7 +392,7 @@ async function checks() {
   // 富途: OpenD's quota by type (background share of 100), 退訂中 in the bar and on the rows OpenD still holds.
   if ($("subFutuUsed").textContent !== "3" || $("subFutuLimit").textContent !== "80") fail("the Futu quota of OpenD's");
   if ($("subFutuNote").textContent !== "退訂中 2") fail(`Futu note: only 退訂中, no OpenD total: ${$("subFutuNote").textContent}`);
-  if (!$("subFutuBar").querySelector(".is-draining")) fail("退訂中 is a part of the Futu bar");
+  if (!$("subFutuBar").querySelector("[data-part='draining']")) fail("退訂中 is a part of the Futu bar");
   const futuRows = [...$("subFutuRows").querySelectorAll(":scope > .settings-item")];
   if (futuRows.map((r) => r.querySelector(".settings-item-code").textContent).join(",") !== "US.AAPL,US.TSLA") fail("a removed product OpenD still holds stays listed");
   if (!futuRows.every((r) => r.textContent.includes("1 分鐘後退訂"))) fail("each row OpenD still holds a type of says 1 分鐘後退訂");
@@ -560,10 +563,10 @@ app.whenReady().then(async () => {
         if (section === "subscription") {
           // The rest of the page: a stock's futures months open, 產業指數, 富途 and the buttons.
           await win.webContents.executeJavaScript(`window.__reduce = true; document.querySelector('#subStockRows [data-futures="on"]').click();
-            document.querySelector(".settings-page-scroll").scrollTop = 520; window.__reduce = false`);
+            document.querySelector(".page-frame-scroll").scrollTop = 520; window.__reduce = false`);
           await new Promise((resolve) => setTimeout(resolve, 500));
           await capture(win, shots, "app-subscription-lower");
-          await win.webContents.executeJavaScript(`document.querySelector(".settings-page-scroll").scrollTop = 0`);
+          await win.webContents.executeJavaScript(`document.querySelector(".page-frame-scroll").scrollTop = 0`);
         }
       }
       await win.webContents.executeJavaScript(`window.__reduce = true; document.getElementById("systemPortsEditToggle").click()`);

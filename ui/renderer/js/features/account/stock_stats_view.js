@@ -5,6 +5,7 @@ import { emptyStateRowHtml, loadStateHtml, loadStateRowHtml } from "../../core/l
 import { renderColumnHeaderHtml } from "../../core/column_title.js";
 import { applyStandardDataGrids, expandCellHtml, expandDetailRowHtml, recordExpandBody } from "../../core/data_grid.js";
 import { createExpandMotion } from "../../core/expand_motion.js";
+import { syncSegmented } from "../../core/settings_ui.js";
 import { $, escapeHtml } from "../../core/utility.js";
 import { currentAnalytics, dailyActionIcon, formatMetricMoney, formatMoney, formatPercent, formatQty, formatRatio, formatTradePrice, profitClass, updateActualAccountPageTitle } from "./account_format.js";
 import { account, actualAccountExpandedStockStats, actualAccountOpenStockTradeDetails, actualAccountReplayState, actualAccountScrollController, actualAccountStockTradeModes } from "./account_state.js";
@@ -211,9 +212,9 @@ export function stockInlineTradeDetailContent(item) {
     <section class="account-stock-inline-trades">
       <div class="account-stock-inline-trades-header">
         <div class="account-stock-inline-trades-title">${escapeHtml(item.code)}${item.name ? ` ${escapeHtml(item.name)}` : ""} 交易明細</div>
-        <div class="account-stock-inline-mode-switch" role="group" aria-label="交易明細類型">
-          <button type="button" class="account-stock-inline-mode-btn ${mode === "normal" ? "active" : ""}" data-stock-trade-mode="normal" data-stock-trade-code="${escapeHtml(item.code)}">零股</button>
-          <button type="button" class="account-stock-inline-mode-btn ${mode === "daytrade" ? "active" : ""}" data-stock-trade-mode="daytrade" data-stock-trade-code="${escapeHtml(item.code)}">當沖</button>
+        <div class="settings-seg" role="group" aria-label="交易明細類型">
+          <button type="button" class="settings-seg-btn${mode === "normal" ? " is-active" : ""}" data-stock-trade-mode="normal" data-stock-trade-code="${escapeHtml(item.code)}">零股</button>
+          <button type="button" class="settings-seg-btn${mode === "daytrade" ? " is-active" : ""}" data-stock-trade-mode="daytrade" data-stock-trade-code="${escapeHtml(item.code)}">當沖</button>
         </div>
       </div>
       <div class="table-wrap finance-table-wrap account-stock-inline-table-wrap">
@@ -354,6 +355,7 @@ export function renderStockStats(analytics) {
   body.innerHTML = items.map((item) => stockStatRowHtml(item)).join("");
   // A stock's trade tables are grids of their own; split now, so the motion measures the block at its final height.
   applyStandardDataGrids(body);
+  body.querySelectorAll(".settings-seg").forEach(syncSegmented);
   stockMotion.play();
   actualAccountScrollController.syncStickyMetrics();
   bindStockStatRows(body, analytics);

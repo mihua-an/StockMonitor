@@ -26,7 +26,7 @@ use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::fs::File;
 use std::io::{BufReader, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex};
 
 /// The partition a tape belongs to, in the WAL's own names.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -556,11 +556,6 @@ pub fn wal_rows(dir: &Path, wanted: &[At], ctx: &RowContext) -> (HashMap<u64, Va
     (rows, files.into_keys().collect(), problems)
 }
 
-fn calendar() -> &'static Calendar {
-    static CALENDAR: OnceLock<Calendar> = OnceLock::new();
-    CALENDAR.get_or_init(Calendar::default)
-}
-
 /// When a partition can receive nothing more (epoch ns, exchange time): a session-partitioned market's partition at
 /// its session's last trading minute (shioaji FUT DAY 13:45; a NIGHT dated by its open, 05:00 the next day), every
 /// other market's at the end of its calendar date in the market's zone. None for a date that is not one.
@@ -569,7 +564,7 @@ pub fn partition_end_ns(source: &str, market: &str, trading_date: &str, session:
     let (source, market, session) = (source.to_lowercase(), market.to_uppercase(), session.to_uppercase());
     let end_minute = if is_session_partitioned(&source, &market) {
         let key = CalKey { source: &source, market: &market, session: Some(&session), date: Some(trading_date) };
-        calendar().segments(key).iter().filter(|s| s.known_market).map(|s| s.end).max()?
+        Calendar::bundled().segments(key).iter().filter(|s| s.known_market).map(|s| s.end).max()?
     } else {
         1440
     };

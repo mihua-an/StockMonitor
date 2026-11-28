@@ -251,6 +251,16 @@ impl Row {
     pub fn open(&self) -> bool {
         !self.sealed && self.quarantined.is_none()
     }
+    /// The fill of `code` that a gap of `cause` asks for: a late join's, an outage's (by its connection and end) or a
+    /// restart's (by its end). The one lookup of a gap answered and of a fill reported.
+    fn fill_mut(&mut self, cause: &str, code: &str, restart_to_ns: i64, connection: &str, outage_to_ns: i64) -> Option<&mut Fill> {
+        match cause {
+            CAUSE_LATE_JOIN => self.late_joins.get_mut(code).map(|join| &mut join.fill),
+            CAUSE_OUTAGE => self.outage_fills.iter_mut().find(|f| f.connection == connection && f.to_ns == outage_to_ns)
+                .and_then(|f| f.backfill.get_mut(code)),
+            _ => self.restarts.iter_mut().find(|r| r.to_ns == restart_to_ns).and_then(|r| r.backfill.get_mut(code)),
+        }
+    }
     /// Restarts during trading whose gap is not (yet) filled and verified.
     pub fn interruptions(&self) -> u64 {
         self.restarts.iter().filter(|r| r.during_trading && !r.filled()).count() as u64
@@ -606,14 +616,9 @@ impl Ledger {
             .and_then(Value::as_str).unwrap_or("").to_owned(), session: text("session") };
         let code = text("code");
         let Some(row) = self.rows.get_mut(&id).filter(|row| row.open()) else { return false };
-        let fill = match gap.get("cause").and_then(Value::as_str).unwrap_or(CAUSE_RESTART) {
-            CAUSE_LATE_JOIN => row.late_joins.get_mut(&code).map(|join| &mut join.fill),
-            CAUSE_OUTAGE => {
-                let connection = gap.get("connection").and_then(Value::as_str).unwrap_or("");
-                row.outage_fills.iter_mut().find(|f| f.connection == connection && f.to_ns == ns("outage_to_ns")).and_then(|f| f.backfill.get_mut(&code))
-            }
-            _ => row.restarts.iter_mut().find(|r| r.to_ns == ns("restart_to_ns")).and_then(|r| r.backfill.get_mut(&code)),
-        };
+        let cause = gap.get("cause").and_then(Value::as_str).unwrap_or(CAUSE_RESTART);
+        let connection = gap.get("connection").and_then(Value::as_str).unwrap_or("");
+        let fill = row.fill_mut(cause, &code, ns("restart_to_ns"), connection, ns("outage_to_ns"));
         let Some(fill) = fill.filter(|fill| fill.state == FILL_REQUESTED) else { return false };
         let mut kept = gap.clone();
         // A restart's gap ends at its provider's first live print, which is noted when stored (end_restart_gap).
@@ -786,14 +791,7 @@ impl Ledger {
             session: report.session.to_uppercase() };
         let Some(row) = self.rows.get_mut(&id).filter(|row| row.open()) else { return false };
         let code = report.code.to_uppercase();
-        let fill = if report.cause == CAUSE_LATE_JOIN {
-            row.late_joins.get_mut(&code).map(|join| &mut join.fill)
-        } else if report.cause == CAUSE_OUTAGE {
-            row.outage_fills.iter_mut().find(|f| f.connection == report.connection && f.to_ns == report.outage_to_ns)
-                .and_then(|f| f.backfill.get_mut(&code))
-        } else {
-            row.restarts.iter_mut().find(|r| r.to_ns == report.restart_to_ns).and_then(|restart| restart.backfill.get_mut(&code))
-        };
+        let fill = row.fill_mut(&report.cause, &code, report.restart_to_ns, &report.connection, report.outage_to_ns);
         let Some(fill) = fill else { return false };
         let checkable = report.market.to_uppercase() != "IDX" && report.end != "session_close";
         let met = match (report.total_before, report.next_total_before) {

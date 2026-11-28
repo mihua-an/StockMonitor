@@ -1,6 +1,7 @@
 // 技術分析's candles, as data. Today's come from Market Runtime as they are (the minute trend, Rust B's fixed K, the
-// session's OHLCV in `day`); the earlier local days come from history_api at the timeframe each is held (older days are
-// coarser) or as daily bars, and this is the one place that folds those rows into the candle the chosen timeframe shows.
+// session's OHLCV in `day`); the earlier local days come from history_api with the N-minute bars Rust B folded for each
+// (native/analysis_runtime/src/kbar_store.rs: cut on that day's own sessions, a US half day's included), or as daily
+// bars. No N-minute bar is made here: only the weekly and monthly candles are folded from the daily bars.
 import { numberOrNull as finite } from "../../core/numbers.js";
 
 export const TECHNICAL_TIMEFRAMES = Object.freeze([["1", "1分"], ["3", "3分"], ["5", "5分"], ["15", "15分"], ["30", "30分"], ["60", "60分"],
@@ -54,9 +55,9 @@ export function technicalBars(state = {}, timeframe = "5", date = "") {
 }
 
 /**
- * Rows folded into one candle per group, in the order the groups first appear: first open, highest high, lowest low,
- * last close of the rows that traded, and every row's volume (a minute of odd lots only has volume and no price, as
- * in Rust B's fixed K). A group where nothing traded is not a candle.
+ * Daily rows folded into one candle per group (a week, a month), in the order the groups first appear: first open,
+ * highest high, lowest low, last close of the rows that traded, and every row's volume. A group where nothing traded
+ * is not a candle.
  */
 export function foldBars(rows, groupOf) {
   const groups = new Map();
@@ -76,34 +77,15 @@ export function foldBars(rows, groupOf) {
   return out;
 }
 
-/** The first minute of the n-minute bar holding `minute`: bars count trading minutes from their segment's first, as Rust
- * B's fixed K do. `segments` is each business session's trading intervals. */
-function bucketStart(minute, n, segments) {
-  for (const intervals of segments) {
-    let position = 0;
-    for (const [from, to] of intervals) {
-      if (minute >= from && minute <= to) {
-        let offset = Math.floor((position + minute - from) / n) * n;
-        for (const [a, b] of intervals) {
-          if (offset <= b - a) return a + offset;
-          offset -= b - a + 1;
-        }
-      }
-      position += to - from + 1;
-    }
-  }
-  return minute;
-}
-
-/** One history day's rows ([minute, open, high, low, close, volume], at `day.timeframe`) as N-minute candles, cut on
- * that day's own sessions (`day.segments`: a US half day's are shorter). A bar can only be made from finer ones that
- * divide it: a day held at 5 minutes has no 1- or 3-minute candles. */
+/** One history day's bars of an N-minute timeframe (`day.frames[minutes]`: [start minute, open, high, low, close,
+ * volume], as Rust B folded them) as candles. A day aged past a timeframe no longer holds it (a day kept at 5 minutes
+ * has no 1- or 3-minute bars); a bar of odd lots only (no price) is not a candle, as in today's. */
 export function historyDayBars(day, minutes) {
-  const n = Number(minutes);
-  if (n % day.timeframe !== 0) return [];
-  const rows = day.bars.map(([minute, open, high, low, close, volume]) => ({ minute, open, high, low, close, volume }));
-  return foldBars(rows, (row) => bucketStart(row.minute, n, day.segments)).map((bar) =>
-    intradayBar(day.trading_date, bar.key, { open: bar.open, high: bar.high, low: bar.low, close: bar.close }, bar.volume));
+  const rows = day.frames?.[String(minutes)];
+  return (Array.isArray(rows) ? rows : []).flatMap(([minute, open, high, low, close, volume]) => {
+    const ohlc = ohlcOf({ open, high, low, close });
+    return ohlc ? [intradayBar(day.trading_date, minute, ohlc, finite(volume) ?? 0)] : [];
+  });
 }
 
 function mondayOf(date) {

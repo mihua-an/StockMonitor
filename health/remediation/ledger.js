@@ -48,6 +48,52 @@ const { SummaryIndex } = require("./ledger_summary.js");
 
 const RECENT_LIMIT = 100;
 
+// How many of one sender's events, in the order handed in, are settled: refused, a duplicate, or written and fsync'd.
+// The one count both senders acknowledge with -- a pipe connection (cumulative frame count) and admitBatch() (leading
+// events of the batch). An event the full write queue could not take stops the sender there: it and everything after
+// it are not settled (nor admitted), and the sender resends them.
+class SettledPrefix {
+  constructor(ledger) {
+    this.ledger = ledger;
+    this.lines = [];        // per event not yet counted as settled: its line number, 0 when nothing was written
+    this.settledCount = 0;
+    this.stopped = false;
+  }
+
+  // Admits the next event; false once the sender stopped (this event or an earlier one was dropped).
+  admit(event) {
+    if (this.stopped) return false;
+    const admitted = this.ledger.admit(event);
+    if (admitted.dropped) { this.stopped = true; return false; }
+    this.lines.push(admitted.line || 0);
+    return true;
+  }
+
+  // A frame that never decoded into an event: refused and recorded, so settled.
+  refuse(reason) {
+    if (this.stopped) return false;
+    this.ledger.refuse(reason, null);
+    this.lines.push(0);
+    return true;
+  }
+
+  get handedIn() { return this.settledCount + this.lines.length; }
+
+  settled() {
+    const durableLines = this.ledger.writerPart.durableLines;
+    let leading = 0;
+    while (leading < this.lines.length && this.lines[leading] <= durableLines) leading += 1;
+    if (leading) { this.lines.splice(0, leading); this.settledCount += leading; }
+    return this.settledCount;
+  }
+
+  // `wake` runs after each fsync until the returned function is called.
+  watch(wake) {
+    this.ledger.durableWaiters.add(wake);
+    return () => this.ledger.durableWaiters.delete(wake);
+  }
+}
+
 class RemediationLedger {
   constructor({ logsRoot, sessionDir, summaryDir, writer, pipePath = null, fsImpl = fs, now = () => new Date(),
     logger = console, rotateBytes = ROTATE_BYTES, maxQueueLines = MAX_QUEUE_LINES, checkpointPath = null,
@@ -80,11 +126,10 @@ class RemediationLedger {
     this.recent = [];
     const shared = { fs: fsImpl, now, logger, stats: this.stats };
     this.ingress = new RemediationIngress({ pipePath, fs: fsImpl, logger, stats: this.stats,
-      admit: (event) => this.admit(event), refuse: (reason, event) => this.refuse(reason, event),
-      durableLines: () => this.writerPart.durableLines });
+      openSender: () => this.openSender() });
     this.writerPart = new LedgerWriter({ ...shared, sessionDir, writer, eventSchema: this.registry.event_schema, rotateBytes,
       maxQueueLines, onDurable: () => this.durable(), onLossReported: (loss) => this.reportWriterLoss(loss) });
-    this.durableWaiters = new Set();  // admitBatch() calls waiting for their lines to be fsync'd
+    this.durableWaiters = new Set();  // senders (pipe connections, admitBatch() calls) waiting for their lines' fsync
     this.recovery = new LedgerRecovery({ ...shared, logsRoot, checkpointPath: this.checkpointPath, eventSchema: this.registry.event_schema });
     this.summary = new SummaryIndex({ ...shared, summaryDir, registry: this.registry, flush: () => this.flush(),
       isClosed: () => this.closed });
@@ -150,35 +195,27 @@ class RemediationLedger {
     return { line };
   }
 
-  // After each fsync: the pipe's connections and admitBatch() learn how far the file is durable.
+  // One client sender's settled count (see SettledPrefix).
+  openSender() { return new SettledPrefix(this); }
+
+  // After each fsync: every waiting sender learns how far the file is durable.
   durable() {
-    this.ingress.durable();
     for (const wake of [...this.durableWaiters]) wake();
   }
 
   // Events handed in over Health's control API (Electron main: Node cannot open the pipe at identification level or
   // check who serves it). Admitted in order like pipe frames; resolves the count of leading events that are settled
-  // -- refused, a duplicate, or written and fsync'd -- once all are, or at `timeoutMs` with what is settled by then.
-  // An event the write queue could not take ends the batch there: it and the rest are not settled, and are resent.
+  // once all admitted ones are, or at `timeoutMs` with what is settled by then.
   admitBatch(events, timeoutMs) {
-    const lines = [];
-    for (const event of events) {
-      const admitted = this.admit(event);
-      if (admitted.dropped) break;
-      lines.push(admitted.line || 0);
-    }
-    const settledCount = () => {
-      const durableLines = this.writerPart.durableLines;
-      const firstPending = lines.findIndex((line) => line > durableLines);
-      return firstPending < 0 ? lines.length : firstPending;
-    };
-    if (settledCount() === lines.length) return Promise.resolve(lines.length);
+    const sender = this.openSender();
+    for (const event of events) if (!sender.admit(event)) break;
+    const admitted = sender.handedIn;
+    if (sender.settled() === admitted) return Promise.resolve(admitted);
     return new Promise((resolve) => {
-      const done = () => { clearTimeout(timer); this.durableWaiters.delete(wake); resolve(settledCount()); };
-      const wake = () => { if (settledCount() === lines.length) done(); };
+      const done = () => { clearTimeout(timer); unwatch(); resolve(sender.settled()); };
+      const unwatch = sender.watch(() => { if (sender.settled() === admitted) done(); });
       const timer = setTimeout(done, timeoutMs);
       timer.unref?.();
-      this.durableWaiters.add(wake);
       this.kick();
     });
   }

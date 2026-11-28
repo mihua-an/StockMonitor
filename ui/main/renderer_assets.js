@@ -3,6 +3,7 @@ const fs = require("node:fs");
 const path = require("node:path");
 const { createHash } = require("node:crypto");
 const { pathKey } = require("../../config/js/path_policy.js");
+const { LOOPBACK_HOST } = require("../../config/js/network_config.js");
 
 // Written last into a release directory: the release is complete (every file is in place). Not part of the tree.
 const COMPLETE_MARKER = ".release-complete";
@@ -35,7 +36,7 @@ function digest(files) {
 // nothing but itself -- it fails closed.
 const CSP_PLACEHOLDER = "__STOCKMONITOR_CONNECT_SOURCES__";
 // The loopback every formal service listens on (config/js/network_config.js LOOPBACK_HOST).
-const LOOPBACK_SOURCE = /^(http|ws):\/\/127\.0\.0\.1:\d{1,5}$/;
+const LOOPBACK_SOURCE = new RegExp(`^(http|ws)://${LOOPBACK_HOST.replace(/\./g, "\\.")}:\\d{1,5}$`);
 
 function substituteConnectSources(files, connectSources) {
   const sources = [...new Set(connectSources || [])];

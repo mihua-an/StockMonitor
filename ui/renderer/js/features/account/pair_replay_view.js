@@ -74,14 +74,14 @@ function playBarHtml() {
 /** The panel under the pair's row: the six cards' frames (their contents are each frame's) and the play bar. */
 export function replayPanelHtml(pair) {
   const minutes = actualAccountReplayState.kbarMinutes;
-  const switches = REPLAY_KBAR_MINUTES.map((size) => `<button type="button" class="${size === minutes ? "is-active" : ""}" data-replay-kbar="${size}" aria-pressed="${size === minutes}">${size}分</button>`).join("");
+  const switches = REPLAY_KBAR_MINUTES.map((size) => `<button type="button" class="pill-switch-btn${size === minutes ? " active" : ""}" data-replay-kbar="${size}" aria-pressed="${size === minutes}">${size}分</button>`).join("");
   const plot = (slot, extra = "") => `<div class="pair-replay-plot${extra}" data-replay-${slot}></div>${AXIS_HTML}`;
   const cards = [
     cardHtml("走勢資訊", `<span class="pair-replay-legend" data-replay-legend></span>`, plot("overlay")),
     cardHtml("買賣報價", `<span class="pair-replay-quote" data-replay-quote></span>`,
       `<div class="pair-replay-book-host" data-replay-book></div><div class="pair-replay-position" data-replay-position></div>`),
     cardHtml("成交明細", `<span class="pair-replay-volume">總量 <b data-replay-volume>--</b> 張</span>`, `<div class="pair-replay-tape" data-replay-tape></div>`),
-    cardHtml("技術分析", `<span class="expand-picker" role="group">${switches}</span>`,
+    cardHtml("技術分析", `<span class="pill-switch expand-picker" role="group">${switches}</span>`,
       `<div class="pair-replay-ohlc" data-replay-ohlc></div><div class="pair-replay-plot is-probe" data-replay-kplot><div class="pair-replay-kline" data-replay-kline></div><span class="pair-replay-hover" data-replay-khover hidden></span></div>${AXIS_HTML}`),
     cardHtml("價量", "", `<div class="pair-replay-fill" data-replay-price-flow></div>`),
     cardHtml("大單流向", "", `<div class="pair-replay-fill"><div class="trade-flow"><div class="big-order-content" data-replay-flow></div></div></div>`),
@@ -386,7 +386,7 @@ export function bindPairReplayControls() {
       state.kbarMinutes = minutes;
       state.kbarHover = null;
       panel.querySelectorAll("[data-replay-kbar]").forEach((item) => {
-        item.classList.toggle("is-active", item === button);
+        item.classList.toggle("active", item === button);
         item.setAttribute("aria-pressed", String(item === button));
       });
       renderPairReplayFrame();

@@ -21,6 +21,8 @@ async function scenario(base, html) {
   const wait = async (until, what) => { for (let i = 0; i < 150; i += 1) { if (until()) return; await new Promise((r) => setTimeout(r, 20)); } fail(`never: ${what}`); };
   const day = (back) => new Date(Date.now() + 8 * 3600e3 - back * 86400e3).toISOString().slice(0, 10);
   const days = Array.from({ length: 30 }, (_, i) => day(i + 1));
+  // 今天 and whether it trades, as /api/training/days answers them (one clock decides both).
+  let todayAnswer = { trading_date: day(0), is_trading_day: true };
   window.desktopAPI = { sourceSettings: { enabled_sources: [], sources: {} }, networkManifest: { routes: [["/api/", "app_api"]], services: { app_api: { url: "http://app.invalid" } } },
     liveEngineConnection: { url: "ws://app.invalid", expected: { service_id: "market_runtime", protocol: 2 } } };
   window.WebSocket = class extends EventTarget { static OPEN = 1; static CONNECTING = 0; readyState = 0; send() {} close() {} };
@@ -38,7 +40,7 @@ async function scenario(base, html) {
       case "/api/monitor/event-counts": return json({ ok: true, dates: { [days[0]]: { events: 2, up: 1, down: 1, codes: 1 } } });
       case "/api/monitor/events": return json({ ok: true, events: Array.from({ length: 1000 }, (_, i) => ({ event_id: `e${i}`, event_origin: "analysis_runtime", trigger_minute: 601, code: "2330", name: "台積電", label: "1分急拉", direction: "up",
         trading_date: url.searchParams.get("date"), model_predictions: { "3m_up": { probability: 0.71 } } })) });
-      case "/api/training/days": return json({ ok: true, days: { [days[0]]: { use: null, next: "train", samples: null, models: [] },
+      case "/api/training/days": return json({ ok: true, ...todayAnswer, days: { [days[0]]: { use: null, next: "train", samples: null, models: [] },
         [days[1]]: { use: "train", next: "train", samples: 93412, models: [{ key: "3m_up", samples: 900, positives: 45, called: 10, hits: 6 }] } } });
       case "/api/history/dates": return json({ ok: true, dates: days });
       default: return json({ ok: true, items: [], stocks: [], events: [], dates: [], points: [], slots: [] });
@@ -127,6 +129,16 @@ async function scenario(base, html) {
   if (!text($("#dataCenterSubtitle")).includes("今天")) fail("today says it is not materialized yet");
   $('[data-day-tab="day-data"]').click();
   same([...document.querySelectorAll("#dataCenterDayTiles .settings-tile-value")].map(text), ["--", "--", "--", "--"], "nothing stored is --, not 0");
+
+  // 今天 is the API's date, never this page's clock beside the API's answer of whether it trades: a pair read before
+  // this clock passed midnight keeps its own date (a Saturday was listed as 今天's trading day).
+  const listedNow = () => [...document.querySelectorAll("[data-day]")].map((item) => [item.dataset.day, item.querySelector(".settings-badge")?.textContent || ""]);
+  todayAnswer = { trading_date: days[0], is_trading_day: true };
+  await page.refreshDataCenter({ reloadDates: true });
+  same([listedNow().length, listedNow()[0]], [30, [days[0], "今天"]], "the API's 今天, already stored");
+  todayAnswer = { trading_date: day(0), is_trading_day: false };
+  await page.refreshDataCenter({ reloadDates: true });
+  same([listedNow().length, listedNow()[0]], [30, [days[0], "完整"]], "a day without trading is not listed");
   page.disposeDataCenterPage();
   return { ok: true };
 }

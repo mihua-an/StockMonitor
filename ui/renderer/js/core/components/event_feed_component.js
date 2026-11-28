@@ -10,6 +10,7 @@ import { destroyStandardDataGrid, enableCompleteRowDataGridScroll } from "../dat
 import { componentUpdated } from "../market_render_trace.js";
 import { patchRow, rowFromHtml } from "../table_patch.js";
 import { morphInto } from "../dom_morph.js";
+import { emptyStateRowHtml } from "../load_state_view.js";
 import { mountShell } from "../component_shell.js";
 import { titleBarMarkup } from "./title_bar.js";
 import { bindDateMenu, dateOptionsHtml } from "./date_menu.js";
@@ -58,7 +59,7 @@ function shell(mode = "live") {
       <table data-role="event-table" class="record-table event-feed-table">
         ${renderColumnGroupHtml(EVENT_FEED_COLUMNS)}
         ${renderColumnHeaderHtml(EVENT_FEED_COLUMNS)}
-        <tbody data-role="event-body"><tr><td colspan="${EVENT_FEED_COLUMNS.length}" class="empty">尚無事件資料</td></tr></tbody>
+        <tbody data-role="event-body">${emptyStateRowHtml(EVENT_FEED_COLUMNS.length, "尚無事件資料")}</tbody>
       </table>
     </div>
   </div>`;
@@ -249,7 +250,7 @@ export class EventFeedComponent {
       const msg = this.context?.mode === "replay"
         ? (this.activeFilterKey === "ALL" ? "此日期尚無歷史盤中資訊" : `${String(vm?.selectedSymbol || "個股")} 當日尚無歷史盤中資訊`)
         : "目前沒有符合此商品頁的即時資訊";
-      const html = `<tr><td colspan="${EVENT_FEED_COLUMNS.length}" class="empty">${escapeHtml(vm?.emptyText || msg)}</td></tr>`;
+      const html = emptyStateRowHtml(EVENT_FEED_COLUMNS.length, vm?.emptyText || msg);
       if (body._emptyMarkup !== html) { body.innerHTML = html; body._emptyMarkup = html; body._eventRows = null; }
       this.listed = []; this.listedKeys = new Set();
       this.rowSnap?.setVirtualWindow?.({ firstRow: 0, logicalRows: 0 });

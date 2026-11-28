@@ -44,6 +44,15 @@ const target = path.join(root, "window-state.json");
 writeJsonAtomic(target, { width: 10 });
 assert.deepStrictEqual(fs.readdirSync(root).filter((name) => name.endsWith(".tmp")), [], "no temp file is left behind");
 assert.deepStrictEqual(JSON.parse(fs.readFileSync(target, "utf8")), { width: 10 });
+// The text form (role tokens): fsync'd when durable, the temp created exclusively with the given mode, nothing left.
+const textTarget = path.join(root, "secret_token");
+fs.writeFileSync(textTarget, "old");
+const opened = [];
+const trackedFs = { ...fs, openSync: (...args) => { opened.push(args.slice(1)); return fs.openSync(...args); } };
+atomicFiles.writeTextAtomic(textTarget, "new-token", { fsImpl: trackedFs, encoding: "ascii", mode: 0o600, durable: true });
+assert.strictEqual(fs.readFileSync(textTarget, "ascii"), "new-token");
+assert.deepStrictEqual(opened, [["wx", 0o600]]);
+assert.deepStrictEqual(fs.readdirSync(root).filter((name) => name.endsWith(".tmp")), [], "no temp file is left behind");
 const userData = path.join(root, "user-data");
 fs.mkdirSync(userData);
 const desktopWindows = createDesktopWindows({ app: { getPath: () => userData }, BrowserWindow: class {}, screen: {},

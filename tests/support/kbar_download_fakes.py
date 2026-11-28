@@ -41,13 +41,13 @@ class FakeRepository:
 
 
 def store_import(root, payload):
-    """Rust B's --import-kbars, standing in where a test is about the job: each date at 1 minute in the store's file.
+    """Rust B's --import-kbars, standing in where a test is about the job: each date's 1-minute bars in the store's file.
     The daily bar is Rust B's to fold from the minutes (kbar_store.rs `daily_of`), so the stand-in writes none."""
     path = root / "source=shioaji" / "market=STK" / f"{payload['code']}.json"
     path.parent.mkdir(parents=True, exist_ok=True)
     held = json.loads(path.read_bytes())["sessions"]["DAY"] if path.exists() else {"daily": {}, "intraday": {}}
     for day in payload["days"]:
         assert set(day) == {"date", "minutes"}, day
-        held["intraday"][day["date"]] = {"timeframe": 1, "bars": day["minutes"]}
-    path.write_text(json.dumps({"schema": "kbar-code-v1", "sessions": {"DAY": held}}), encoding="utf-8")
+        held["intraday"][day["date"]] = {"1": day["minutes"]}
+    path.write_text(json.dumps({"schema": "kbar-code-v2", "sessions": {"DAY": held}}), encoding="utf-8")
     return {"ok": True, "imported": len(payload["days"]), "held": 0}

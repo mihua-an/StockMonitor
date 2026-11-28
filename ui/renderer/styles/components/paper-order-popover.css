@@ -41,15 +41,6 @@
   font-weight: 700;
 }
 
-.paper-order-popover-close {
-  padding: 0 4px;
-  border: 0;
-  background: transparent;
-  color: var(--gray-400);
-  font-size: 16px;
-  cursor: pointer;
-}
-
 .paper-order-popover-message {
   padding: 0 0 6px;
   font-size: 12px;

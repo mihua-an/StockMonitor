@@ -14,12 +14,12 @@ pub const RECENT_TRADES: usize = 100;
 pub const BOOK_LEVELS: usize = 10;
 const DEFAULT_HOT_CAPACITY: usize = 4000;
 /// TW stock day session's opening match minute (09:00), from the calendar (config/trading_sessions.json).
-fn stock_open_minute() -> i32 {
+pub(crate) fn stock_open_minute() -> i32 {
     crate::calendar::Calendar::bundled().session_open("shioaji", "STK", "DAY").expect("the bundled calendar names shioaji|STK DAY")
 }
 
 /// TW stock day session's closing match minute (13:30), from the calendar.
-fn stock_close_minute() -> i32 {
+pub(crate) fn stock_close_minute() -> i32 {
     crate::calendar::Calendar::bundled().session_close("shioaji", "STK", "DAY").expect("the bundled calendar names shioaji|STK DAY")
 }
 

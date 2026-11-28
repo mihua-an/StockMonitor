@@ -174,10 +174,10 @@ const problem = (code, serviceId, message, extra = {}) => ({ code, service_id: s
 const isInt = (value) => Number.isInteger(value) && typeof value === "number";
 const isObject = (value) => value !== null && typeof value === "object" && !Array.isArray(value);
 
-function hostProblem(spec, host, loopback) {
+function hostProblem(spec, host) {
   if (typeof host !== "string" || !host.trim()) return "host must be a non-empty string";
   if (spec.kind === "external" && spec.host_configurable) return null;
-  if (host !== loopback) return `formal services listen on loopback ${loopback} only`;
+  if (host !== LOOPBACK_HOST) return `formal services listen on loopback ${LOOPBACK_HOST} only`;
   return null;
 }
 
@@ -187,12 +187,11 @@ function validateValues(manifest, values) {
   const low = Number(policy.min_port ?? 1024);
   const high = Number(policy.max_port ?? 65535);
   const reserved = new Set(policy.reserved_ports || []);
-  const loopback = String(manifest.loopback_host || "127.0.0.1");
   const problems = [];
   const candidate = {};
   for (const [sid, spec] of Object.entries(table)) {
     if ((spec.listener || spec.kind === "external") && isInt(spec.default_port)) {
-      candidate[sid] = [loopback, spec.default_port];
+      candidate[sid] = [LOOPBACK_HOST, spec.default_port];
     }
   }
   for (const [sid, entry] of Object.entries(values || {})) {
@@ -205,7 +204,7 @@ function validateValues(manifest, values) {
       problems.push(problem("NO_LISTENER", sid, "this service has no listener; a port cannot be assigned"));
       continue;
     }
-    let [host, port] = candidate[sid] || [loopback, spec.default_port];
+    let [host, port] = candidate[sid] || [LOOPBACK_HOST, spec.default_port];
     if ("port" in entry) {
       port = entry.port;
       if (!isInt(port)) { problems.push(problem("PORT_NOT_INTEGER", sid, "port must be an integer")); continue; }
@@ -214,7 +213,7 @@ function validateValues(manifest, values) {
     }
     if ("host" in entry) {
       host = entry.host;
-      const reason = hostProblem(spec, host, loopback);
+      const reason = hostProblem(spec, host);
       if (reason) { problems.push(problem("HOST_NOT_ALLOWED", sid, reason, { host })); continue; }
     }
     candidate[sid] = [String(host), Number(port)];
@@ -251,13 +250,12 @@ function parseEnvOverrides(raw) {
 
 function resolve(manifest, { saved = null, env = process.env } = {}) {
   const table = services(manifest);
-  const loopback = String(manifest.loopback_host || "127.0.0.1");
   const effective = {};
   for (const [sid, spec] of Object.entries(table)) {
     effective[sid] = {
       service_id: sid, kind: spec.kind, display_name: spec.display_name, protocol: spec.protocol,
       listener: Boolean(spec.listener), managed: Boolean(spec.managed), renderer_client: spec.renderer_client === true,
-      default_port: spec.default_port ?? null, host: loopback, port: spec.default_port ?? null, source: "default",
+      default_port: spec.default_port ?? null, host: LOOPBACK_HOST, port: spec.default_port ?? null, source: "default",
     };
   }
   const problems = [];

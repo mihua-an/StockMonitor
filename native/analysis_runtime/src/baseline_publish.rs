@@ -101,8 +101,8 @@ fn remove(path: &Path, problems: &mut Vec<String>) {
 /// Keep the newest KEEP_SESSIONS published dates: every dated file before the oldest kept one goes, its manifest
 /// first, so a reader never finds a manifest naming a missing file.
 fn prune(dir: &Path, problems: &mut Vec<String>) {
-    let names: Vec<String> = match fs::read_dir(dir) {
-        Ok(entries) => entries.filter_map(|e| e.ok()?.file_name().into_string().ok()).collect(),
+    let names: Vec<String> = match market_runtime::fsutil::list_dir(dir) {
+        Ok(paths) => paths.iter().filter_map(|p| p.file_name().map(|n| n.to_string_lossy().into_owned())).collect(),
         Err(e) => {
             problems.push(format!("list {}: {e}", dir.display()));
             return;

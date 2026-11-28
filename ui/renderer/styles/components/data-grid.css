@@ -743,6 +743,14 @@ th.canonical-title-cell {
   background: var(--slate-900);
 }
 
+.standard-data-grid[data-grid-variant="card"] .standard-data-grid-header-table > thead > tr > th,
+[data-grid-variant="card"] > table > thead > tr > th {
+  background: var(--data-grid-head-bg);
+  color: var(--slate-400);
+  font-size: 12px;
+  font-weight: 600;
+}
+
 /* A record row is 40 px; an expanded row's detail cell is as tall as its block (a cell's height is its minimum, so
    40 px held a closing block's row open until it was hidden). */
 .standard-data-grid[data-grid-variant="page"] .standard-data-grid-body-table > tbody > tr:where(:not(.record-expand-detail)) > td,

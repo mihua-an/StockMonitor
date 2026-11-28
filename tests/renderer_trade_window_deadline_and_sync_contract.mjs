@@ -229,6 +229,36 @@ const { submitTrade, applyPayload } = await import("../ui/renderer/trade_window.
   assert.equal(secondSubmitFired, false, "declining the confirmation must not fire a second submission");
 }
 
+// --- Scenario 3b: the Google Form settings are checked once, by main (ui/main/trade_form.js): the window reads no
+// settings before sending, and shows main's NOT_CONFIGURED text as it is. Settings the window would have judged
+// incomplete do not stop a trade main sends. ---
+{
+  window.desktopAPI.confirm = async () => true;
+  const read = [];
+  const sendAdd = async () => {
+    applyPayload({ mode: "add", market: "台股" });
+    el("tradeWindowDate").value = "2026-09-07";
+    el("tradeWindowMarket").value = "台股";
+    el("tradeWindowAction").value = "買進";
+    el("tradeWindowCode").value = "2330";
+    fillRows = [makeFillRow(1000, 100)];
+    await submitTrade();
+  };
+  globalThis.fetch = async (url) => { read.push(String(url)); return jsonResponse(String(url).includes("/api/actual-account/config") ? { ok: true, sync_deadline_s: 30 } : { ok: true }); };
+  let sent = 0;
+  window.desktopAPI.submitGoogleFormTrade = async () => { sent += 1; return { ok: false, uncertain: false, reason: "NOT_CONFIGURED", error: "Google Form 尚未設定完成。請先到主 App 的設定頁完成預填連結與對應參數。" }; };
+  await sendAdd();
+  assert.equal(sent, 1, "main is asked; it decides whether the settings are complete");
+  assert.match(el("tradeWindowMessage").textContent, /尚未設定完成/);
+  assert.deepEqual(read.filter((url) => url.includes("/api/actual-account/config")), [], "no settings read before sending");
+
+  window.desktopAPI.submitGoogleFormTrade = async () => { sent += 1; return { ok: true }; };
+  await sendAdd();
+  await flushMicrotasks(8);
+  assert.equal(sent, 2);
+  assert.equal(el("tradeWindowMessage").textContent, "交易已送出，帳務同步完成", "the sync after it reads the settings for its bound only");
+}
+
 // --- Scenario 4: a new trade starts in the market the opener sent (Rust A's US session, trade_entry.js); an edit
 // payload shows its own trade's market. ---
 {

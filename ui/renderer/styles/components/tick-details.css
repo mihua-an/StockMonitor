@@ -97,24 +97,9 @@
   background: var(--slate-700);
 }
 
+/* The popout button is a .settings-icon-btn; here only its place in the bar. */
 .tick-details-popout {
-  flex: 0 0 auto;
   order: 3;
-  height: 22px;
-  min-width: 22px;
-  padding: 0 5px;
-  border: 0;
-  border-radius: 11px;
-  background: transparent;
-  color: var(--slate-400);
-  font: inherit;
-  font-size: 11px;
-  cursor: pointer;
-}
-
-.tick-details-popout:hover {
-  background: var(--slate-800);
-  color: var(--slate-100);
 }
 
 .tick-details-popout-icon {

@@ -177,7 +177,7 @@ export function pairRowsHtml(date) {
       + `<span class="account-detail-num is-wide">${escapeHtml(directionalPriceText)}</span>`
       + `<span class="account-detail-num is-wide"><b class="${profitClass(pair.profit)}">${profitText}</b></span>`
       + `<span class="account-detail-cost">手續費 ${formatMoney(pair.fee, pair.market)}・稅 ${formatMoney(pair.tax, pair.market)}</span>`
-      + `<button class="settings-row-btn${activeReplay ? " is-open" : ""}" type="button" data-pair-action="replay" aria-label="在帳務頁展開歷史回放"${canReplay ? "" : " disabled"}>${dailyActionIcon("chart")}走勢</button></div>`
+      + `<button class="account-row-icon-btn${activeReplay ? " active" : ""}" type="button" data-pair-action="replay" aria-label="在帳務頁展開歷史回放"${canReplay ? "" : " disabled"}>${dailyActionIcon("chart")}</button></div>`
       + (activeReplay ? replayPanelHtml(pair) : "");
   }).join("")}</div></div>`;
 }

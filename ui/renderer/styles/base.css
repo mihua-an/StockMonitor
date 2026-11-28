@@ -112,11 +112,6 @@ h3 {
   color: var(--white);
 }
 
-/* Text that reports a failure where it is shown (a table's error row). */
-.danger-text {
-  color: var(--status-error);
-}
-
 .small-btn {
   padding: 6px 10px;
   font-size: 12px;
@@ -142,14 +137,16 @@ th {
   color: var(--slate-300);
 }
 
+/* A placeholder row or block (load_state_view.js: 載入中…, nothing to show): grey text, over a table's own cell colour;
+   a failed read is red. */
 .empty {
   text-align: center;
   padding: 24px;
+  color: var(--gray-400);
 }
 
-/* At zero weight: a table's own cell colour (data-grid.css :where(.data-table) td ...) keeps its empty row's text. */
-:where(.empty) {
-  color: var(--gray-400);
+.empty[data-state="failed"] {
+  color: var(--status-error);
 }
 
 .status-dot {

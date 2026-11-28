@@ -1,7 +1,6 @@
 /** Original bounded read caches and single-flight, owned by one history feature. */
 import { taipeiDateKey, taipeiParts } from "../../market_data/taipei_time.js";
 
-const MARKER_CACHE_TTL_MS = 10000;
 // Today's stored data still changes: kept 5 s while the session (08:30 pre-open to 13:35 after the close auction) runs,
 // 30 s outside it. A past day never changes and is kept until evicted.
 export const HISTORY_TODAY_SESSION_TTL_MS = 5000;
@@ -25,23 +24,6 @@ const historyPendingRequests = {
   marketSessions: new Map(),
   txfSessions: new Map(),
 };
-
-// Keep only a few recently visited products' markers so 2330 → 2337 → 2330 feels instant.
-const MARKER_CACHE_LIMIT = 12;
-const historyDaytradeMarkerCache = new Map();
-function markerCacheGet(map, key) {
-  const item = map.get(key);
-  if (!item) return null;
-  if (Date.now() - Number(item.at || 0) > MARKER_CACHE_TTL_MS) { map.delete(key); return null; }
-  return item.value;
-}
-
-function markerCachePut(map, key, value) {
-  map.delete(key);
-  map.set(key, { at: Date.now(), value });
-  while (map.size > MARKER_CACHE_LIMIT) map.delete(map.keys().next().value);
-  return value;
-}
 
 // A past trading day never changes; today's data does, faster during the session. "Today" and the session hours are
 // Taipei's, whatever the computer's time zone.
@@ -130,10 +112,7 @@ async function getHistoryTxfSessionCached(date) {
 
 
 return { getHistoryStockIndexCached, getHistoryStocksCached, getHistoryMarketSessionCached, getHistoryTxfSessionCached,
-  getMarkers: key => markerCacheGet(historyDaytradeMarkerCache, key),
-  putMarkers: (key, value) => markerCachePut(historyDaytradeMarkerCache, key, value),
   diagnostics: () => ({ cached: Object.fromEntries(Object.entries(historyResponseCache).map(([key,map])=>[key,map.size])),
-    pending: Object.fromEntries(Object.entries(historyPendingRequests).map(([key,map])=>[key,map.size])),
-    markers: historyDaytradeMarkerCache.size }),
+    pending: Object.fromEntries(Object.entries(historyPendingRequests).map(([key,map])=>[key,map.size])) }),
 };
 }

@@ -55,10 +55,10 @@
   display: none;
 }
 
-/* Room for the tabs fixed over the title row's right end. */
+/* Room for the tabs fixed over the title row's right end: 13 px clear of their left, 9 px under them. */
 .page-frame-head.has-tabs {
-  padding-right: 190px;
-  min-height: 58px;
+  padding-right: calc(var(--page-frame-tabs-right) + var(--page-frame-tabs-width) + 13px);
+  min-height: calc(var(--page-frame-tabs-top) + var(--page-frame-tabs-height) + 9px);
 }
 
 .page-frame-subtitle {
@@ -117,7 +117,7 @@
   grid-row: 1 / -1;
   min-width: 0;
   min-height: 0;
-  padding: 8px 12px;
+  padding: var(--page-frame-stage-pad-block) var(--page-frame-stage-pad-inline);
   box-sizing: border-box;
 }
 
@@ -125,14 +125,14 @@
   display: none;
 }
 
-/* The tabs of what the page shows (資料｜事件｜回放): one element, the same place and size whichever is shown. */
+/* The tabs of what the page shows (資料｜事件｜回放): one element, the same place and size whichever is shown (tokens.css). */
 .page-frame-tabs {
   position: absolute;
   z-index: 40;
-  top: 15px;
-  right: 23px;
-  width: 154px;
-  height: 34px;
+  top: var(--page-frame-tabs-top);
+  right: var(--page-frame-tabs-right);
+  width: var(--page-frame-tabs-width);
+  height: var(--page-frame-tabs-height);
   box-sizing: border-box;
 }
 

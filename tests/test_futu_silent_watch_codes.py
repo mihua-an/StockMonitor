@@ -18,8 +18,8 @@ import service.market.futu.service as futu_service
 def futu(tmp_path, monkeypatch):
     monkeypatch.setenv("FUTU_MARKET_DB", str(tmp_path / "futu.db"))
     monkeypatch.setenv("FUTU_SECURITY_MASTER_FILE", str(tmp_path / "master.csv"))
-    monkeypatch.setattr(futu_service, "resolve_session", lambda _spec: SimpleNamespace(active=True))
     service = futu_service.FutuMarketService()
+    service.event_sink.us_session = lambda: ({"phase": "regular"}, None)   # A: the US regular session
     service._opend.connected = True                                   # OpenD up and its worker running: the link is online
     service._thread = SimpleNamespace(is_alive=lambda: True)
     manager = service.subscription_manager
@@ -60,8 +60,8 @@ def test_readiness_is_the_confirmed_subscriptions_never_silence(futu):
     assert futu.read_status()["readiness"]["state"] == "STARTING", "an unconfirmed subscription is not ready"
 
 
-def test_a_code_outside_its_session_is_not_judged(futu, monkeypatch):
-    monkeypatch.setattr(futu_service, "resolve_session", lambda _spec: SimpleNamespace(active=False))
+def test_a_code_outside_its_session_is_not_judged(futu):
+    futu.event_sink.us_session = lambda: ({"phase": "closed"}, None)
     assert futu.read_status()["stale_watch_codes"] == []
 
 

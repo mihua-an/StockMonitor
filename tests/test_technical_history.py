@@ -12,7 +12,6 @@ import pytest
 
 from api.routes.history_routes import HistoryRouteDependencies, create_history_router
 from config import kbar_retention_settings as krs
-from config import market_holidays
 from config.config_revisions import ConfigRevisionStore
 from service.market.history.history_replay_service import HistoryReplayService
 from service.market.history.technical_history import TechnicalHistoryReader
@@ -21,20 +20,19 @@ from service.market.shioaji.history_download import KBarDownloadManager, technic
 from service.platform.http.errors import ValidationError
 from tests.support.kbar_download_fakes import FakeAPI, FakeRepository
 
-STOCK_SEGMENTS = [[[540, 810]]]
 ROW = [540, 99.5, 101.0, 99.0, 100.0, 10.0]
 
 
 def write_kbars(root: Path, code: str, sessions: dict, source="shioaji", market="STK") -> Path:
     path = root / f"source={source}" / f"market={market}" / f"{code}.json"
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps({"schema": "kbar-code-v1", "source": source, "market": market, "code": code, "sessions": sessions}), encoding="utf-8")
+    path.write_text(json.dumps({"schema": "kbar-code-v2", "source": source, "market": market, "code": code, "sessions": sessions}), encoding="utf-8")
     return path
 
 
-def day_session(dates, close=100.0, timeframe=1):
+def day_session(dates, close=100.0):
     return {"DAY": {"daily": {date: [close - 1, close + 2, close - 2, close, 50.0] for date in dates},
-                    "intraday": {date: {"timeframe": timeframe, "bars": [ROW]} for date in dates}}}
+                    "intraday": {date: {"1": [ROW], "5": [ROW]} for date in dates}}}
 
 
 @pytest.fixture
@@ -50,13 +48,15 @@ def daily_bars(reader, before=None, limit=5, code="2330", market="STK", session=
     return reader.daily_bars(market, session, code, before, limit)
 
 
-def test_a_day_goes_out_at_the_timeframe_it_is_held_with_the_session_minutes(reader, tmp_path):
+def test_a_day_goes_out_with_the_bars_rust_b_folded_and_nothing_else(reader, tmp_path):
+    """Every timeframe a date holds goes out as Rust B wrote it: no session hours, nothing folded here."""
+    hour = [540, 99.0, 102.0, 98.0, 101.0, 60.0]
     write_kbars(tmp_path / "kbars", "2330", {"DAY": {"daily": {}, "intraday": {
-        "2026-11-05": {"timeframe": 1, "bars": [ROW]}, "2026-08-03": {"timeframe": 5, "bars": [ROW]}}}})
+        "2026-11-05": {"1": [ROW], "60": [hour]}, "2026-08-03": {"5": [ROW], "60": [hour]}}}})
     page = minute_days(reader, "2026-11-06")
     assert page["next_before"] is None
-    assert page["days"] == [{"trading_date": "2026-08-03", "source": "kbar_store", "timeframe": 5, "bars": [ROW], "segments": STOCK_SEGMENTS},
-                            {"trading_date": "2026-11-05", "source": "kbar_store", "timeframe": 1, "bars": [ROW], "segments": STOCK_SEGMENTS}]
+    assert page["days"] == [{"trading_date": "2026-08-03", "source": "kbar_store", "frames": {"5": [ROW], "60": [hour]}},
+                            {"trading_date": "2026-11-05", "source": "kbar_store", "frames": {"1": [ROW], "60": [hour]}}]
 
 
 def test_a_page_stops_before_the_date_and_names_the_next_page(reader, tmp_path):
@@ -77,24 +77,24 @@ def test_a_date_past_every_intraday_tier_still_has_its_daily_bar(reader, tmp_pat
 
 def test_each_session_of_a_future_is_its_own_chart_with_its_own_minutes(reader, tmp_path):
     write_kbars(tmp_path / "kbars", "TXFR1", {"DAY": {"daily": {"2026-11-05": [1.0, 1.0, 1.0, 1.0, 1.0]}, "intraday": {}},
-                                              "NIGHT": {"daily": {"2026-11-05": [2.0, 2.0, 2.0, 2.0, 2.0]}, "intraday": {"2026-11-05": {"timeframe": 1, "bars": [[900, 2.0, 2.0, 2.0, 2.0, 1.0]]}}}}, market="FUT")
+                                              "NIGHT": {"daily": {"2026-11-05": [2.0, 2.0, 2.0, 2.0, 2.0]}, "intraday": {"2026-11-05": {"1": [[900, 2.0, 2.0, 2.0, 2.0, 1.0]]}}}}, market="FUT")
     assert daily_bars(reader, code="TXFR1", market="FUT", session="NIGHT")["bars"][0]["open"] == 2.0
     night = minute_days(reader, code="TXFR1", market="FUT", session="NIGHT")
-    assert night["days"][0]["segments"] == [[[900, 1740]]] and night["days"][0]["bars"][0][0] == 900
+    assert night["days"][0]["frames"]["1"][0][0] == 900
     assert minute_days(reader, code="TXFR1", market="FUT", session="DAY")["days"] == []
 
 
-def test_a_us_half_day_goes_out_with_its_own_shorter_sessions(reader, tmp_path, monkeypatch):
-    """2026-11-27 closes at 13:00 New York (config/market_holidays.json NYSE half): its sessions are the half-day
-    intervals of config/trading_sessions.json, as Rust B folds that day; the day before is a whole day."""
-    monkeypatch.setattr(market_holidays, "us_calendar_path", lambda: tmp_path / "no_opend_calendar.json")
-    bars = {"timeframe": 1, "bars": [[600, 1.0, 1.0, 1.0, 1.0, 1.0]]}
-    write_kbars(tmp_path / "kbars", "US.TSM", {"FULL": {"daily": {}, "intraday": {"2026-11-25": bars, "2026-11-27": bars}}},
-                source="futu", market="US")
-    days = {day["trading_date"]: day["segments"] for day in minute_days(reader, code="US.TSM", market="US", session="FULL")["days"]}
-    regular, post = days["2026-11-27"][2], days["2026-11-27"][3]
-    assert (regular, post) == ([[570, 779]], [[780, 1019]])
-    assert (days["2026-11-25"][2], days["2026-11-25"][3]) == ([[570, 959]], [[960, 1199]])
+def test_a_file_of_another_format_is_recorded_once_and_holds_nothing(reader, tmp_path, caplog):
+    """A file Rust B wrote in an earlier format (one timeframe per date) is not this one: it answers nothing rather
+    than bars of a shape the chart does not read."""
+    path = tmp_path / "kbars" / "source=shioaji" / "market=STK" / "2330.json"
+    path.parent.mkdir(parents=True)
+    path.write_text(json.dumps({"schema": "kbar-code-v1", "sessions": {"DAY": {"daily": {"2026-11-05": [1.0] * 5},
+                                "intraday": {"2026-11-05": {"timeframe": 1, "bars": [ROW]}}}}}), encoding="utf-8")
+    with caplog.at_level("WARNING"):
+        assert minute_days(reader, "2026-11-06")["days"] == [] and daily_bars(reader)["bars"] == []
+        assert reader.held_dates("STK", "DAY", "2330") == set()
+    assert sum("kbar-code-v1" in record.getMessage() for record in caplog.records) == 1, caplog.text
 
 
 def test_a_futu_product_reads_its_own_source(reader, tmp_path):
@@ -105,7 +105,7 @@ def test_a_futu_product_reads_its_own_source(reader, tmp_path):
 def test_a_rewritten_file_is_read_again(reader, tmp_path):
     path = write_kbars(tmp_path / "kbars", "2330", day_session(["2026-11-05"], close=100.0))
     assert daily_bars(reader)["bars"][0]["close"] == 100.0
-    path.write_text(json.dumps({"sessions": day_session(["2026-11-05"], close=123.456)}), encoding="utf-8")
+    path.write_text(json.dumps({"schema": "kbar-code-v2", "sessions": day_session(["2026-11-05"], close=123.456)}), encoding="utf-8")
     assert daily_bars(reader)["bars"][0]["close"] == 123.456
 
 
@@ -180,12 +180,12 @@ def manager_on(tmp_path, repository, runner, usage_sample=True):
 
 
 def store_writing_runner(calls):
-    """Rust B's import, standing in where the test is about the job: each date at 1 minute, in the store's file. The
+    """Rust B's import, standing in where the test is about the job: each date's 1-minute bars, in the store's file. The
     daily bar is Rust B's to fold from the minutes (kbar_store.rs `daily_of`): the stand-in writes none."""
     def run(root, payload):
         calls.append(payload)
         sessions = {"DAY": {"daily": {},
-                            "intraday": {day["date"]: {"timeframe": 1, "bars": day["minutes"]} for day in payload["days"]}}}
+                            "intraday": {day["date"]: {"1": day["minutes"]} for day in payload["days"]}}}
         write_kbars(root, payload["code"], sessions)
         return {"ok": True, "imported": len(payload["days"]), "held": 0}
     return run

@@ -17,15 +17,9 @@ use crate::calendar::{CalKey, Calendar, Segment};
 use crate::event::market_local_minute;
 use crate::rollover::{date_of, day_number, TradingCalendar};
 use serde_json::{json, Value};
-use std::sync::OnceLock;
 
 const US: CalKey<'static> = CalKey { source: "futu", market: "US", session: None, date: None };
 const MINUTES_PER_DAY: i32 = 24 * 60;
-
-fn sessions() -> &'static Calendar {
-    static SESSIONS: OnceLock<Calendar> = OnceLock::new();
-    SESSIONS.get_or_init(Calendar::default)
-}
 
 /// A segment that opens on the evening before the trading day it serves: the one a later date's
 /// `continues_previous_day` segment joins (the overnight session from 20:00).
@@ -54,7 +48,7 @@ fn part(day: i64, from: i32, to: i32) -> Value {
 pub fn us_session(us: &TradingCalendar, now_ns: i64) -> Option<Value> {
     let (date, minute) = market_local_minute("US", now_ns)?;
     let today = day_number(&date)?;
-    let segments = sessions().segments(US);
+    let segments = Calendar::bundled().segments(US);
     let evening_open = segments.iter().find(|s| serves_next_day(segments, s))?.start;
     let tail_end = segments.iter().find(|s| s.continues_previous_day)?.end + 1;
     let day_open = segments.iter().filter(|s| !s.continues_previous_day && !serves_next_day(segments, s)).map(|s| s.start).min()?;
@@ -66,7 +60,7 @@ pub fn us_session(us: &TradingCalendar, now_ns: i64) -> Option<Value> {
             continue;
         }
         // The same session on the day it serves: a half day's is shorter (the two lists hold the same sessions in order).
-        let on_day = &sessions().segments_on(US, us.is_half_day(&date_of(serves)))[index];
+        let on_day = &Calendar::bundled().segments_on(US, us.is_half_day(&date_of(serves)))[index];
         if on_day.is_trading(minute) {
             phase = phase_name(&on_day.name);
             break;
@@ -86,7 +80,7 @@ pub fn us_session(us: &TradingCalendar, now_ns: i64) -> Option<Value> {
         evening -= 1;
     }
     let close = us.trading_day_on_or_before(if minute >= evening_open { today + 1 } else { today });
-    let day_regular_close = sessions().segments_on(US, us.is_half_day(&date_of(day))).iter().find(|s| s.name == "REGULAR")?.end + 1;
+    let day_regular_close = Calendar::bundled().segments_on(US, us.is_half_day(&date_of(day))).iter().find(|s| s.name == "REGULAR")?.end + 1;
     Some(json!({
         "trading_date": date_of(close),
         "phase": phase,

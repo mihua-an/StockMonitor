@@ -20,7 +20,7 @@ export class TechnicalHistory {
     this.generation = (this.generation || 0) + 1;
     this.version = (this.version || 0) + 1;
     this.lanes = { minute: emptyLane(), day: emptyLane() };
-    this.days = [];         // minute pages, oldest day first, each at the timeframe it is held
+    this.days = [];         // minute pages, oldest day first, each with the timeframes it holds (`frames`)
     this.daily = [];        // daily bars, oldest first
     this.horizons = {};     // minute timeframe -> the oldest date its retention keeps
     this.built = new Map(); // timeframe -> candles of the pages held
@@ -73,10 +73,10 @@ export class TechnicalHistory {
     return Boolean(horizon) && date <= horizon;
   }
 
-  // The held days a minute timeframe can show: inside its retention, at a timeframe that divides it.
+  // The held days a minute timeframe can show: inside its retention, holding that timeframe's bars.
   #showable(timeframe) {
     const horizon = this.horizons[timeframe] || "";
-    return this.days.filter((day) => day.trading_date >= horizon && Number(timeframe) % day.timeframe === 0);
+    return this.days.filter((day) => day.trading_date >= horizon && Array.isArray(day.frames?.[String(timeframe)]));
   }
 
   /** Reads back both lanes through `endDate` (a download just wrote them), joined to what is held by date. */

@@ -97,7 +97,7 @@ function storageMoveHtml(move) {
     move.targetFree === null ? null : `${move.drive} 剩 ${Math.round(move.targetFree / GB)} GB`,
   ].filter(Boolean).map((text) => `<span>${escapeHtml(text)}</span>`).join("");
   return `<div class="dg-storage-move"><div class="dg-storage-move-title">搬移到 ${escapeHtml(move.to)} · ${escapeHtml(move.state)}${percent}</div>`
-    + `<div class="dg-storage-move-bar"><i style="width:${(move.percent ?? 0).toFixed(2)}%"></i></div>`
+    + `<div class="job-bar dg-storage-move-bar"><i class="job-bar-fill" style="width:${(move.percent ?? 0).toFixed(2)}%"></i></div>`
     + `<div class="dg-storage-move-facts">${facts}</div></div>`;
 }
 

@@ -104,12 +104,14 @@
   font-weight: 400;
 }
 
+/* The app's one stacked share bar (連線診斷's latency rows, 設定 → 訂閱管理's quota): segments are <i class="dg-part-N">
+   sized by width, on a grey track. */
 .dg-kpi-bar {
   display: flex;
   height: 8px;
   border-radius: 4px;
   overflow: hidden;
-  background: var(--blue-800x-9);
+  background: var(--slate-800);
 }
 
 .dg-kpi-bar i {
@@ -842,18 +844,9 @@
   text-overflow: ellipsis;
 }
 
+/* The move's progress is the shared .job-bar; here only its place. */
 .dg-storage-move-bar {
-  height: 4px;
   margin: 4px 0;
-  border-radius: 2px;
-  background: var(--slate-800);
-  overflow: hidden;
-}
-
-.dg-storage-move-bar i {
-  display: block;
-  height: 100%;
-  background: var(--market-red);
 }
 
 .dg-storage-move-facts {

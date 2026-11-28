@@ -153,22 +153,12 @@
   color: var(--blue-100);
 }
 
-.trend-lookup-row > b {
+/* A value at regular weight; the price, change and % values carry .price-up/-down/-flat (base.css), whose colour
+   wins over this zero-weight default. */
+:where(.trend-lookup-row) > b {
   text-align: right;
   color: var(--slate-50);
-  font-weight: 900;
-}
-
-.trend-lookup-row > b.trend-lookup-up {
-  color: var(--price-up-color);
-}
-
-.trend-lookup-row > b.trend-lookup-down {
-  color: var(--price-down-color);
-}
-
-.trend-lookup-row > b.trend-lookup-flat {
-  color: var(--price-flat-color);
+  font-weight: 400;
 }
 
 /* ===== Trend crosshair axis labels ===== */

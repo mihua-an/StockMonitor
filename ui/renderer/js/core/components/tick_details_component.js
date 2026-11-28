@@ -2,6 +2,7 @@ import { CleanupBag } from "../cleanup_bag.js";
 import { componentUpdated } from "../market_render_trace.js";
 import { tradesReadView } from "../market_read_model.js";
 import { escapeHtml, byRole as role, syncText, volumeUnitLabel } from "../utility.js";
+import { emptyStateRowHtml } from "../load_state_view.js";
 import { applyColumnSchema, destroyColumnTitle, renderColumnHeaderHtml } from "../column_title.js";
 import { TICK_DETAILS_COLUMNS_CHANGED, tickDetailsColumnProfile, tickDetailsVisibleColumns } from "../tick_details_columns.js";
 import { columnSettingsButtonHtml, openColumnSettings, retainColumnSettingsEditor } from "./column_settings_editor.js";
@@ -21,7 +22,7 @@ function shell(mode = "live", columns = []) {
     ${titleBarMarkup({ title: "成交明細", actions: `<span class="tick-details-actions" data-role="tick-actions">${minVolumeFilterMarkup()}${columnSettingsButtonMarkup()}</span>` })}
     <div class="paged-list-layout">
       <div class="table-wrap-plain tick-table-wrap" data-role="tick-scroll">
-        <table data-role="tick-table" class="tick-table lined-rows">${renderColumnHeaderHtml(columns)}<tbody data-role="tick-body"><tr><td colspan="${columns.length}" class="empty">尚無成交資料</td></tr></tbody></table>
+        <table data-role="tick-table" class="tick-table lined-rows">${renderColumnHeaderHtml(columns)}<tbody data-role="tick-body">${emptyStateRowHtml(columns.length, "尚無成交資料")}</tbody></table>
         <aside class="page-rail-compact" data-page-rail-overlay="1" data-role="tick-page-rail" aria-label="成交明細捲動與分頁"></aside>
       </div>
     </div>

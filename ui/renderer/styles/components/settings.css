@@ -57,24 +57,12 @@
   cursor: default;
 }
 
-/* The scrollbar matches the App's local scrollviews. */
-.settings-page-scroll {
-  height: 100%;
-  min-height: 0;
-  overflow: auto;
-  box-sizing: border-box;
-  padding: 0 max(10px, env(safe-area-inset-right)) 16px 22px;
-  scrollbar-gutter: stable;
-}
-
-/* Every category shares one left edge: the frame is centred on the widest page (系統) and an ordinary page keeps its
-   content narrower and to the left, so the title does not move when the category changes. Children with side margins
-   (group titles, section titles) take theirs off the width so their right edge meets the cards'. */
+/* A category of 設定 is a view of the shared page frame (page-frame.css: its width and padding). Every category shares
+   the frame's left edge: an ordinary page keeps its content narrower and to the left (系統 is wide), so the content
+   does not move when the category changes. Children with side margins (group titles, section titles) take theirs off
+   the width so their right edge meets the cards'. */
 .settings-pagewrap {
   --settings-content-max: 712px;
-  max-width: 900px;
-  margin: 0 auto;
-  padding: 14px 24px 16px;
 }
 
 .settings-pagewrap.is-wide {
@@ -115,7 +103,7 @@
   align-items: center;
   gap: 12px;
   width: 100%;
-  max-width: 1180px;
+  max-width: var(--page-frame-max);
   margin: 0 auto;
   padding: 14px 24px 10px;
   box-sizing: border-box;
@@ -221,6 +209,14 @@
   white-space: nowrap;
 }
 
+/* A figure at a row's end (資料中心's days, 帳務's 資金, 績效亮點, 當沖數據). */
+.settings-item-number {
+  color: var(--slate-300);
+  font-size: 14px;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
 /* A row nested under the one above it (保存 under its source). */
 .settings-item-main.is-nested {
   padding-left: 16px;
@@ -298,16 +294,26 @@
 }
 
 /* Small icon buttons in a row (drag, remove). */
+/* The app's one small icon button (settings rows, 商品列表 ⚙ ✎, 成交明細 ⧉, the tab strip's +) and its one close
+   button (is-close: the × glyph drawn larger). Pages only place it. */
 .settings-icon-btn {
-  width: 26px;
-  height: 26px;
+  width: 24px;
+  height: 24px;
+  display: inline-grid;
+  place-items: center;
+  padding: 0;
   border: none;
   border-radius: 7px;
   background: transparent;
   color: var(--slate-400);
   font-size: 14px;
+  line-height: 1;
   cursor: pointer;
   flex: none;
+}
+
+.settings-icon-btn.is-close {
+  font-size: 18px;
 }
 
 .settings-icon-btn:hover:not(:disabled) {
@@ -368,41 +374,9 @@
   color: var(--slate-400);
 }
 
+/* The quota bar is the shared stacked bar (.dg-kpi-bar); here only its place in the card. */
 .settings-quota-bar {
-  display: flex;
-  height: 8px;
   margin: 10px 0 8px;
-  border-radius: 4px;
-  overflow: hidden;
-  background: var(--slate-800);
-}
-
-.settings-quota-part {
-  height: 100%;
-}
-
-.settings-quota-part.is-trade {
-  background: var(--diagnostics-part-1);
-}
-
-.settings-quota-part.is-orderbook {
-  background: var(--diagnostics-part-3);
-}
-
-.settings-quota-part.is-index {
-  background: var(--diagnostics-part-6);
-}
-
-.settings-quota-part.is-futures {
-  background: var(--diagnostics-part-7);
-}
-
-.settings-quota-part.is-base {
-  background: var(--diagnostics-part-5);
-}
-
-.settings-quota-part.is-draining {
-  background: var(--diagnostics-part-4);
 }
 
 .settings-quota-conns {

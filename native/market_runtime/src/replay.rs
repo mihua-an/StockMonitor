@@ -379,7 +379,7 @@ pub fn load(path: &Path) -> Result<Loaded, String> {
 /// ends at 13:30 (the user 11-01). A market the calendar does not name keeps every event.
 pub fn within_session(read: Vec<(MarketEvent, u64)>) -> Vec<(MarketEvent, u64)> {
     let Some(first) = read.first().map(|(e, _)| e.clone()) else { return read };
-    let calendar = crate::calendar::Calendar::default();
+    let calendar = crate::calendar::Calendar::bundled();
     let key = crate::calendar::CalKey { source: &first.provider, market: &first.market,
         session: crate::event::is_session_partitioned(&first.provider, &first.market).then_some(first.session.as_str()),
         date: Some(&first.trading_date) };

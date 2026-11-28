@@ -33,15 +33,12 @@
   min-width: 72px;
 }
 
-/* A card: the settings group's rounded card, holding one list or a panel. */
+/* A card (a settings-group, settings.css, gives its look) holding one list or a panel, filling the section's height. */
 .ledger-card {
   display: flex;
   flex: 1;
   flex-direction: column;
   min-height: 0;
-  border-radius: 12px;
-  background: var(--slate-900);
-  overflow: hidden;
 }
 
 .ledger-card[hidden] {
@@ -62,13 +59,6 @@
   --data-table-cell-padding-inline: 4px;
   --data-table-head-height: var(--product-quote-header-height);
   --data-table-head-padding-block: 0;
-}
-
-.ledger-table > thead > tr > th {
-  background: var(--slate-900);
-  color: var(--slate-400);
-  font-size: 12px;
-  font-weight: 600;
 }
 
 .ledger-table > tbody > tr > td {

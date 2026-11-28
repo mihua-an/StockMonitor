@@ -115,6 +115,20 @@ fn a_provider_registering_again_on_its_connection_changes_its_capacity_and_gets_
 }
 
 #[test]
+fn a_registered_adapter_is_told_a_s_session_including_the_us_session() {
+    // The Futu provider judges whether US data should be arriving by A's `us` session (half days included,
+    // service/market/futu/service.py), never by a clock of its own: it gets session.current on registering.
+    let d = Daemon::start("adapter_session", &[]);
+    let mut p = d.client(FUTU);
+    p.send(json!({"type": "adapter.register", "payload": {"source": "futu", "max_subscriptions": 50, "kinds": ["quote", "trade", "orderbook"]}}));
+    p.await_type("adapter.registered");
+    let current = p.await_type("session.current")["payload"].clone();
+    let phase = current["us"]["phase"].as_str().unwrap_or_else(|| panic!("no US phase: {current}"));
+    assert!(["pre", "regular", "after", "overnight", "closed"].contains(&phase), "{current}");
+    assert!(current["us"]["market_day"].is_string(), "{current}");
+}
+
+#[test]
 fn a_plan_goes_only_to_the_adapter_connection_never_to_the_providers_ingest_connection() {
     // The provider's ingest connection reads acks and watermark pushes only (service/market/shared/rust_live.py); a
     // plan arriving there is a protocol error that drops it.

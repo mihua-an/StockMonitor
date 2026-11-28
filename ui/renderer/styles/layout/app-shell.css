@@ -266,23 +266,6 @@ body[data-startup-active] .app {
   letter-spacing: .02em;
 }
 
-.service-diagnostics-close {
-  border: 0;
-  background: transparent;
-  color: var(--slate-400);
-  cursor: pointer;
-  font-size: 20px;
-  width: 26px;
-  height: 26px;
-  border-radius: 6px;
-  line-height: 1;
-}
-
-.service-diagnostics-close:hover {
-  color: var(--slate-100);
-  background: var(--blue-800x-10);
-}
-
 .service-diagnostics-grid {
   display: grid;
   /* The three cards across the top; under them the topology and, beside it, the detail of what is picked. */

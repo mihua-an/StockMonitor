@@ -1,5 +1,6 @@
 import { HISTORY_STOCKS_PANE, HISTORY_STOCKS_WIDTH, HISTORY_WORKSPACE_SELECTOR, decorateHistoryPane, historyInitialTree, saveHistoryTree } from "../features/history/pane_defaults.js";
 import { apiGet, apiGetOk } from "../core/api.js";
+import { matchesStock } from "../core/stock_match.js";
 import { runUiTask } from "../core/ui_task.js";
 import { onApiOnline } from "../core/status.js";
 import { replayHistoryContext } from "../core/dashboard_context.js";
@@ -15,7 +16,7 @@ import { RowSnapController } from "../core/row_snap.js";
 import { bindBenchmarkOverlayControls } from "../core/benchmark_overlay_controls.js";
 
 import { installHistoryPageHooks, historyPage, historyQueries, historyState, historyTraceObj } from "../features/history/history_state.js";
-import { loadHistoryDaytradeMarkerRows, loadHistoryTrades } from "../features/history/trade_list.js";
+import { loadHistoryTrades } from "../features/history/trade_list.js";
 import { getHistoryStockName, historyDateStillSelected, isStockReplayProduct, normalizeHistoryClockText, setActiveHistoryTradeReview } from "../features/history/history_values.js";
 import { buildReplayEventFeedViewModel, buildReplayOrderbookViewModel, buildReplayPriceFlowViewModel, buildReplayTickDetailsViewModel, buildReplayTradeDetailsViewModel, buildReplayTradeFlowViewModel, buildReplayTrendViewModel } from "../features/history/replay_view_models.js";
 import { endHistoryEngineReplay, openHistoryEngine, pauseHistoryEngineReplay, seekHistoryEngine, startHistoryEngineReplay } from "../features/history/engine_controller.js";
@@ -93,7 +94,7 @@ export async function loadHistoryIntradayEvents() {
 
   let events = [];
   try {
-    const result = await apiGetOk(`/api/monitor/events?date=${encodeURIComponent(date)}&limit=5000`);
+    const result = await apiGetOk(`/api/monitor/events?date=${encodeURIComponent(date)}`);
     events = normalizeHistoryEvents(result?.events);
   } catch (error) {
     console.warn("[HISTORY INFO] event load failed", error);
@@ -132,7 +133,6 @@ async function selectHistoryStock(code, options = {}) {
   stopHistoryPlayback();
   endHistoryEngineReplay();
   setHistorySelectedCode(nextCode);
-  const markerPromise = loadHistoryDaytradeMarkerRows().catch((error) => console.warn("[history: loading day-trade markers] failed", error));
   renderHistoryStockList();
   scrollSelectedHistoryStockIntoView();
   let applied;
@@ -146,8 +146,6 @@ async function selectHistoryStock(code, options = {}) {
     throw error;
   }
   if (requestGeneration !== historyPage.productRequestGeneration || applied === false) return;
-  await markerPromise;
-  if (requestGeneration !== historyPage.productRequestGeneration) return;
   invalidateReplayComponents();
   setHistoryStockLoading("");
 }
@@ -189,10 +187,9 @@ function setHistoryTradeJumpLoading(active) {
 
 const historyProductQuoteSearch = {
   async suggest(text) {
-    const query = String(text || "").trim().toUpperCase();
     return (Array.isArray(historyState.stocks) ? historyState.stocks : [])
       .map((item) => ({ code: String(item?.code || "").toUpperCase(), name: String(item?.name || getHistoryStockName(item?.code) || "") }))
-      .filter((item) => item.code && (item.code.startsWith(query) || item.name.toUpperCase().includes(query)))
+      .filter((item) => item.code && matchesStock(item, text))
       .slice(0, 12);
   },
   async submit(item) {
@@ -612,14 +609,9 @@ function hydrateHistoryStockSummaries(date, requestGeneration) {
   });
 }
 
-// The trade list and the 當沖 markers of the date / product shown.
-function reloadHistoryTradeLanes({ dateChanged, codeChanged }) {
-  return [
-    loadHistoryTrades(),
-    (dateChanged || codeChanged || !historyState.daytradeMarkerRows.length)
-      ? loadHistoryDaytradeMarkerRows().catch((error) => console.warn("[HISTORY] daytrade markers load failed", error))
-      : Promise.resolve(),
-  ];
+// The trade list, whose pairs are also the 當沖 markers of the date / product shown.
+function reloadHistoryTradeLanes() {
+  return [loadHistoryTrades()];
 }
 
 // The product index of one date; null when a newer request superseded it.
@@ -645,7 +637,6 @@ async function loadHistoryStocks(options = {}) {
   const requestedName = String(options.targetName || "");
   const initialTime = String(options.initialTime || "").trim();
   const previousDate = String(historyState.selectedDate || "").slice(0, 10);
-  const previousCode = String(historyState.selectedCode || "");
 
   if (!date) {
     setHistoryEmpty();
@@ -672,7 +663,7 @@ async function loadHistoryStocks(options = {}) {
     setHistorySelectedCode(String(historyState.stocks[0]?.code || ""));
   }
   const defaultCode = String(historyState.selectedCode || "");
-  background.push(...reloadHistoryTradeLanes({ dateChanged: previousDate !== date, codeChanged: previousCode !== defaultCode }));
+  background.push(...reloadHistoryTradeLanes());
   historyTraceObj.trace("PRODUCT_LIST_RENDER_START", { count: historyState.stocks.length });
   renderHistoryStockList();
   historyTraceObj.trace("PRODUCT_LIST_RENDER_END", { count: historyState.stocks.length });
@@ -758,18 +749,6 @@ async function handleReplayEventRowSelect(item) {
   rerenderHistoryCurrentChart();
 }
 
-async function handleReplayEventDateSelect(dateText) {
-  const date = String(dateText || "").slice(0, 10);
-  if (!date || date === historyState.pickedDate) return;
-  stopHistoryPlayback();
-  setActiveHistoryTradeReview(null);
-  historyState.replayAnchorTime = ""; historyState.replayAnchorDate = ""; historyState.replayAnchorCode = ""; historyState.selectedEventKey = "";
-  setHistoryDateValue(date);
-  await loadHistoryStocks();
-  invalidateReplayComponents("eventFeed");
-  invalidateReplayComponents("tradeDetails");
-}
-
 // 交易明細's narrowing changed: drawn from the pairs already read; they are read again when old.
 function narrowHistoryTrades(change) {
   Object.assign(historyState.tradeDetails, change);
@@ -809,7 +788,8 @@ function configureReplayDashboardContext() {
   replayHistoryContext.services.dashboard = { onComponentActivate: handleComponentActivate };
   replayHistoryContext.services.eventFeed = {
     onRowSelect: (item) => handleReplayEventRowSelect(item).catch((error) => console.error("[HISTORY EVENT FEED] row select failed:", error)),
-    onDateSelect: (date) => handleReplayEventDateSelect(date).catch((error) => console.error("[HISTORY EVENT FEED] date select failed:", error)),
+    // Another day in the event list is the same date switch as the page's day list.
+    onDateSelect: (date) => selectHistoryDate(date),
   };
   replayHistoryContext.services.tradeDetails = {
     onRowSelect: (item) => handleReplayTradeDetailSelect(item).catch((error) => console.error("[HISTORY TRADE DETAILS] row select failed:", error)),

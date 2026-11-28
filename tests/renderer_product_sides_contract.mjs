@@ -87,7 +87,7 @@ assert.deepEqual([sides.instrumentOf("00878"), sides.instrumentOf("TXF")], ["008
 // picking the month last looked at.
 const { expandPickerHtml } = await import("../ui/renderer/js/core/components/expand_picker.js");
 const spotPicker = expandPickerHtml({ options: [["spot", "現"], ["m0", "11月"], ["m1", "12月"]], current: "spot", hint: ["m1", "期"] });
-assert.match(spotPicker, /<button type="button" class="is-active" data-pick="spot"[^>]*>現<\/button>.*12月<\/button><button type="button" class="is-hint" data-pick="m1" aria-pressed="false">期<\/button><\/span>$/);
+assert.match(spotPicker, /<button type="button" class="pill-switch-btn active" data-pick="spot"[^>]*>現<\/button>.*12月<\/button><button type="button" class="pill-switch-btn is-hint" data-pick="m1" aria-pressed="false">期<\/button><\/span>$/);
 assert.doesNotMatch(expandPickerHtml({ options: [["spot", "現"], ["m0", "11月"]], current: "m0" }), /is-hint/, "no hint: none drawn");
 const { readFileSync } = await import("node:fs");
 const pickerCss = readFileSync(new URL("../ui/renderer/styles/components/expand-picker.css", import.meta.url), "utf8");

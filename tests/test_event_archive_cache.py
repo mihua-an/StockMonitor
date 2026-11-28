@@ -71,7 +71,7 @@ def test_every_archived_days_counts_are_its_newest_revisions(tmp_path):
     # Only a day whose file changed is read again; a revoked event is none.
     parsed = []
     count_day = archive._count_day
-    archive._count_day = lambda path: parsed.append(path.stem) or count_day(path)
+    archive._count_day = lambda path, stat: parsed.append(path.stem) or count_day(path, stat)
     revoked = json.dumps({"event_id": "c", "direction": "up", "code": "2303", "revision": 2, "state": "REVOKED"}) + "\n"
     (tmp_path / "2026-11-24.jsonl").write_text(record("c", "up", "2303") + record("d", "up", "2317") + revoked, encoding="utf-8")
     assert archive.counts(days)["2026-11-24"] == {"events": 1, "up": 1, "down": 0, "codes": 1}
@@ -84,3 +84,51 @@ def test_a_list_takes_only_what_it_shows_of_an_event():
     assert AnalysisEventArchive.list_record(record) == {
         "event_id": "a", "revision": 2, "code": "2330", "label": "1分急拉", "direction": "up", "trigger_minute": 601,
         "detail": {"volume_ratio": 2.4}, "model_predictions": {"3m_up": {"probability": 0.7}}}
+
+
+def test_a_day_is_read_whole_unless_a_view_asks_for_its_newest(tmp_path):
+    """資料中心's 事件 and 歷史回放 read the same day and name no limit: a bound either chose kept only the newest and
+    dropped the day's early events (5000 of 11-23's 6,501 in 回放)."""
+    day = tmp_path / "2026-11-23.jsonl"
+    day.write_text("".join(json.dumps({"event_id": f"e{i}", "revision": 1}) + "\n" for i in range(6501)), encoding="utf-8")
+    archive = AnalysisEventArchive(tmp_path)
+    whole = archive.read("2026-11-23")["events"]
+    assert len(whole) == 6501 and whole[-1]["event_id"] == "e0", "the day's first event is read"
+    assert [e["event_id"] for e in archive.read("2026-11-23", limit=2)["events"]] == ["e6500", "e6499"]
+
+
+def test_the_route_reads_the_whole_day_when_no_limit_is_named(tmp_path):
+    from fastapi import FastAPI
+    import api.routes.market_routes as module
+    from tests.asgi_client import AsgiClient
+
+    (tmp_path / "2026-11-23.jsonl").write_text("".join(json.dumps({"event_id": f"e{i}", "revision": 1}) + "\n" for i in range(700)),
+                                               encoding="utf-8")
+    app = FastAPI()
+    app.include_router(module.create_market_router(module.MarketRouteDependencies(None, None, None, AnalysisEventArchive(tmp_path))))
+    with AsgiClient(app) as client:
+        assert client.get("/api/monitor/events?date=2026-11-23&view=list").json()["count"] == 700
+        assert client.get("/api/monitor/events?date=2026-11-23&limit=600").json()["count"] == 600
+
+
+def test_counting_a_day_records_its_damage_once_with_the_list(tmp_path, monkeypatch):
+    """The counts read the day the same way the list does: a damaged line is recorded (R4) even when only the counts
+    are read, and once per version of the file, not again by the list; a revoked event is no event in either."""
+    import service.market.projection.analysis_event_archive as module
+
+    recorded = []
+    monkeypatch.setattr(module, "record_failure", lambda log, what, exc=None, **kw: recorded.append(what))
+    day = tmp_path / "2026-11-23.jsonl"
+    day.write_text(json.dumps({"event_id": "a", "direction": "up", "code": "2330", "revision": 1}) + "\n" + "{torn\n"
+                   + json.dumps({"event_id": "b", "direction": "down", "code": "2303", "revision": 1}) + "\n"
+                   + json.dumps({"event_id": "b", "revision": 2, "state": "REVOKED"}) + "\n", encoding="utf-8")
+    archive = AnalysisEventArchive(tmp_path)
+    assert archive.counts(["2026-11-23"])["2026-11-23"] == {"events": 1, "up": 1, "down": 0, "codes": 1}
+    assert recorded == ["decoding an analysis event archive line"], "the counts alone record the damaged line"
+    payload = archive.read("2026-11-23")
+    assert payload["damaged_lines"] == 1 and [e["event_id"] for e in payload["events"]] == ["b", "a"]
+    assert len(recorded) == 1, "the list reading the same version records it no second time"
+    with day.open("a", encoding="utf-8") as handle:
+        handle.write("not json\n")
+    archive.read("2026-11-23")
+    assert len(recorded) == 3, "a changed file's damage is recorded again"

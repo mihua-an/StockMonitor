@@ -40,13 +40,24 @@ async function scenario(base) {
     }
     return [date, minutes];
   }));
+  // What Rust B stores of a day (kbar_store.rs): its minutes folded to every shown timeframe, counted from 09:00.
+  const frames = (minutes) => Object.fromEntries([1, 3, 5, 15, 30, 60].map((k) => {
+    const bars = new Map();
+    for (const [m, open, high, low, close, volume] of minutes) {
+      const start = 540 + Math.floor((m - 540) / k) * k;
+      const bar = bars.get(start);
+      if (!bar) bars.set(start, [start, open, high, low, close, volume]);
+      else bars.set(start, [start, bar[1], Math.max(bar[2], high), Math.min(bar[3], low), close, bar[5] + volume]);
+    }
+    return [String(k), [...bars.values()]];
+  }));
   const asked = [];
   const history = async ({ code, resolution, before }) => {
     asked.push({ code, resolution, before });
     const older = dates.filter((date) => date < before);
     if (resolution === "minute") {
       const page = older.slice(-5);
-      return { ok: true, days: page.map((date) => ({ trading_date: date, source: "kbar_store", timeframe: 1, segments: [[[540, 810]]], bars: rows.get(date) })),
+      return { ok: true, days: page.map((date) => ({ trading_date: date, source: "kbar_store", frames: frames(rows.get(date)) })),
         next_before: older.length > 5 ? page[0] : null };
     }
     return { ok: true, bars: older.map((date) => {

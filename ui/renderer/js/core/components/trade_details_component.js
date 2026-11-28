@@ -11,7 +11,8 @@ import { syncSegmented } from "../settings_ui.js";
 import { mountShell } from "../component_shell.js";
 import { titleBarMarkup } from "./title_bar.js";
 import { bindDateMenu, dateOptionsHtml } from "./date_menu.js";
-import { ledgerMessageHtml, ledgerPairRowHtml, ledgerTableHtml } from "./ledger_list.js";
+import { ledgerPairRowHtml, ledgerTableHtml } from "./ledger_list.js";
+import { emptyStateRowHtml, loadStateRowHtml } from "../load_state_view.js";
 
 const COLSPAN = PAPER_LEDGER_REALIZED_COLUMNS.length;
 const SIDE_CLASS = { 多: "price-up", 空: "price-down" };
@@ -32,7 +33,7 @@ function shell() {
         </div>
       </div>
     </div>
-    <div class="ledger-card">${ledgerTableHtml({ role: "trade-body", wrapRole: "trade-scroll", columns: PAPER_LEDGER_REALIZED_COLUMNS, empty: "交易明細載入中…" })}</div>
+    <div class="ledger-card settings-group">${ledgerTableHtml({ role: "trade-body", wrapRole: "trade-scroll", columns: PAPER_LEDGER_REALIZED_COLUMNS })}</div>
   </div>`;
 }
 
@@ -119,9 +120,9 @@ export class TradeDetailsComponent {
     const body = role(this.host, "trade-body");
     if (!body) return;
     if (!rows.length) {
-      const empty = error || (loading || !loaded ? "交易明細載入中…"
-        : query ? "沒有符合的交易" : scope === "today" ? `${date || "這天"} 沒有已配對交易` : "尚無歷史已配對交易");
-      morphInto(body, ledgerMessageHtml(COLSPAN, empty, error ? "danger-text" : "muted"));
+      morphInto(body, error ? loadStateRowHtml(COLSPAN, "failed", error)
+        : loading || !loaded ? loadStateRowHtml(COLSPAN, "loading")
+        : emptyStateRowHtml(COLSPAN, query ? "沒有符合的交易" : scope === "today" ? `${date || "這天"} 沒有已配對交易` : "尚無歷史已配對交易"));
       return;
     }
     morphInto(body, rows.map((item) => {

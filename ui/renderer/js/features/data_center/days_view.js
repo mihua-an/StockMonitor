@@ -9,6 +9,7 @@ import { expandCellHtml } from "../../core/data_grid.js";
 import { displayInstrumentName } from "../../core/instrument_names.js";
 import { eventDisplayTime, eventFeedKey, eventInfoClass, renderEventInfoHtml } from "../../core/event_feed_format.js";
 import { signedValueClass } from "../../core/market_color_policy.js";
+import { slotLabel } from "../../core/model_predictions.js";
 import { closingStatusView, combinedResultView, resultView } from "./closing_status.js";
 
 const RECENT_DAYS = 10;
@@ -142,11 +143,6 @@ export function renderDayUse(date, uses, today) {
   return item("用途", dayUse(date, info, today).text) + item("樣本", Number(info?.samples) > 0 ? `${int(info.samples)} 筆` : "--");
 }
 
-const slotName = (key) => {
-  const match = /^(\d+)m_(up|down)$/.exec(String(key || ""));
-  return match ? `${match[1]} 分${match[2] === "up" ? "上漲" : "下跌"}` : String(key || "");
-};
-
 /** How each live model did on the day: how often it called (probability at least a half) and how often it was right.
  * "" when none has a record of this day. */
 export function renderDayModels(info) {
@@ -155,7 +151,7 @@ export function renderDayModels(info) {
   if (!models.length) return "";
   const rate = (part, whole) => (Number(whole) > 0 ? formatPercent(Number(part) / Number(whole)) : "--");
   return `<table class="data-table dc-category-table"><thead><tr><th>上線模型</th><th>樣本</th><th>實際發生</th><th>模型預測會發生</th><th>命中率</th></tr></thead><tbody>${models.map((model) => (
-    `<tr><td>${escapeHtml(slotName(model.key))}</td><td>${int(model.samples)}</td><td>${rate(model.positives, model.samples)}</td><td>${int(model.called)}</td><td>${rate(model.hits, model.called)}</td></tr>`)).join("")}</tbody></table>`;
+    `<tr><td>${escapeHtml(slotLabel(model.key))}</td><td>${int(model.samples)}</td><td>${rate(model.positives, model.samples)}</td><td>${int(model.called)}</td><td>${rate(model.hits, model.called)}</td></tr>`)).join("")}</tbody></table>`;
 }
 
 /** 用到的交易日 of the latest run, and the days the next one adds. */
@@ -166,7 +162,7 @@ export function renderModelDays(uses) {
   const range = (list) => (list.length > 1 ? `${monthDay(list[0])} – ${monthDay(list.at(-1))}` : list.length ? monthDay(list[0]) : "--");
   const samples = (list) => list.reduce((sum, date) => sum + Number(uses[date].samples || 0), 0);
   const row = (label, note, list) => `<div class="settings-item"><span class="settings-item-main"><b>${label}</b><span class="settings-item-value">${escapeHtml(note)}</span></span>`
-    + `<span class="dc-item-number">${range(list)}${samples(list) ? ` · ${compactCount(samples(list))} 筆` : ""}</span></div>`;
+    + `<span class="settings-item-number">${range(list)}${samples(list) ? ` · ${compactCount(samples(list))} 筆` : ""}</span></div>`;
   const train = of("train"), validation = of("validation"), test = of("test");
   const next = dates.filter((date) => !uses[date].use && uses[date].next);
   return row("訓練", `${train.length} 個完整交易日`, train) + row("驗證", `${validation.length} 個交易日`, validation)
@@ -181,7 +177,7 @@ export function renderEventTiles(events) {
 
 /** A day's events, newest first; `horizons`: the two the trend's footer shows. */
 export function renderDayEvents(events, horizons) {
-  const columns = horizons.flatMap((minutes) => [[`${minutes}m_up`, `${minutes} 分上漲`], [`${minutes}m_down`, `${minutes} 分下跌`]]);
+  const columns = horizons.flatMap((minutes) => [`${minutes}m_up`, `${minutes}m_down`].map((key) => [key, slotLabel(key)]));
   const head = ["時間", "股號", "股名", "事件", ...columns.map(([, name]) => name), ""];
   const body = events.length ? events.map((event) => {
     const time = eventDisplayTime(event);

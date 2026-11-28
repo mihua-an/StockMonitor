@@ -102,15 +102,21 @@ impl PartitionKey {
                session: session.to_uppercase(), code: code.to_uppercase() }
     }
 
-    fn market_dir(&self, root: &Path) -> PathBuf {
-        root.join(format!("source={}", self.source)).join(format!("market={}", self.market))
+    /// The folder of every market of the key's source.
+    pub fn source_dir(&self, root: &Path) -> PathBuf {
+        root.join(format!("source={}", self.source))
+    }
+
+    pub fn market_dir(&self, root: &Path) -> PathBuf {
+        self.source_dir(root).join(format!("market={}", self.market))
     }
 
     pub fn date_dir(&self, root: &Path) -> PathBuf {
         self.market_dir(root).join(format!("trading_date={}", self.trading_date))
     }
 
-    fn session_dir(&self, root: &Path) -> PathBuf {
+    /// The folder of every partition of the key's session.
+    pub fn session_dir(&self, root: &Path) -> PathBuf {
         self.date_dir(root).join(format!("session={}", self.session))
     }
 
@@ -290,10 +296,7 @@ impl Store {
 
     /// Takes the store lock, waiting while another process holds it.
     pub fn lock(&self) -> io::Result<StoreLock> {
-        fs::create_dir_all(&self.config.root)?;
-        let file = File::options().create(true).truncate(false).write(true).open(self.config.root.join(LOCK_FILE))?;
-        file.lock()?;
-        Ok(StoreLock { _file: file })
+        Ok(StoreLock { _file: crate::fsutil::lock_file(&self.config.root, LOCK_FILE)? })
     }
 
     /// A new staging folder for one job, its lock taken before the folder exists (so a prune never takes a folder
@@ -366,17 +369,10 @@ impl Store {
     /// a folder whose lock file can be locked (or has none) belongs to no running job.
     fn sweep_staging(&self) {
         let staging = self.config.root.join(STAGING_DIR);
-        let entries = match fs::read_dir(&staging) {
-            Ok(entries) => entries,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return,
-            Err(e) => {
-                eprintln!("[historical_store] listing {}: {e}", staging.display());
-                return;
-            }
-        };
+        let Some(entries) = listed(&staging) else { return };
         let mut names = BTreeSet::new();
-        for entry in entries.flatten() {
-            let name = entry.file_name().to_string_lossy().into_owned();
+        for entry in entries {
+            let name = name_of(&entry);
             names.insert(name.strip_suffix(".lock").map(str::to_owned).unwrap_or(name));
         }
         for name in names {
@@ -445,25 +441,13 @@ fn settle_replacement(aside: &Path, target: &Path) -> Result<(), String> {
 /// Every replacement a killed job left, settled before retention and the totals look at the partitions.
 fn settle_interrupted_replacements(root: &Path) {
     let mut each = |date_dir: &Path| {
-        let sessions = match fs::read_dir(date_dir) {
-            Ok(sessions) => sessions,
-            Err(e) => {
-                eprintln!("[historical_store] listing {}: {e}", date_dir.display());
-                return;
-            }
-        };
-        for session in sessions.flatten().filter(|s| s.file_name().to_string_lossy().starts_with("session=")) {
-            let entries = match fs::read_dir(session.path()) {
-                Ok(entries) => entries,
-                Err(e) => {
-                    eprintln!("[historical_store] listing {}: {e}", session.path().display());
-                    continue;
-                }
-            };
-            for entry in entries.flatten() {
-                let name = entry.file_name().to_string_lossy().into_owned();
+        let Some(sessions) = listed(date_dir) else { return };
+        for session in sessions.into_iter().filter(|s| name_of(s).starts_with("session=")) {
+            let Some(entries) = listed(&session) else { continue };
+            for entry in entries {
+                let name = name_of(&entry);
                 let Some(code) = name.strip_prefix('.').and_then(|n| n.strip_suffix(REPLACED_SUFFIX)) else { continue };
-                if let Err(e) = settle_replacement(&entry.path(), &session.path().join(code)) {
+                if let Err(e) = settle_replacement(&entry, &session.join(code)) {
                     eprintln!("[historical_store] {e}; tried again at the next prune");
                 }
             }
@@ -506,29 +490,39 @@ fn replace_dir(staged: &Path, target: &Path) -> Result<(), String> {
     Ok(())
 }
 
+/// The entries of `dir` (fsutil::list_dir: none when it does not exist). One that cannot be listed is recorded and
+/// is None: what is under it is left as it is until the next pass.
+fn listed(dir: &Path) -> Option<Vec<PathBuf>> {
+    crate::fsutil::list_dir(dir).map_err(|e| eprintln!("[historical_store] listing {}: {e}", dir.display())).ok()
+}
+
+fn name_of(path: &Path) -> String {
+    path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()
+}
+
 /// Every `trading_date=` folder of one market.
 fn stored_dates(market_dir: &Path) -> Vec<String> {
-    let Ok(entries) = fs::read_dir(market_dir) else { return Vec::new() };
-    entries.flatten().filter_map(|e| e.file_name().to_string_lossy().strip_prefix("trading_date=").map(str::to_owned)).collect()
+    let Some(entries) = listed(market_dir) else { return Vec::new() };
+    entries.iter().filter_map(|e| name_of(e).strip_prefix("trading_date=").map(str::to_owned)).collect()
 }
 
 /// Every partition of a session folder, upper-cased.
 fn codes_of(session_dir: &Path) -> Vec<String> {
-    let Ok(entries) = fs::read_dir(session_dir) else { return Vec::new() };
-    entries.flatten().filter(|e| !is_hidden(&e.path())).map(|e| e.file_name().to_string_lossy().to_uppercase()).collect()
+    let Some(entries) = listed(session_dir) else { return Vec::new() };
+    entries.iter().filter(|e| !is_hidden(e)).map(|e| name_of(e).to_uppercase()).collect()
 }
 
 fn prune_all(inputs: &Inputs, root: &Path) -> usize {
     let mut removed = 0;
-    let Ok(sources) = fs::read_dir(root) else { return 0 };
-    for source_dir in sources.flatten() {
-        let name = source_dir.file_name().to_string_lossy().into_owned();
+    let Some(sources) = listed(root) else { return 0 };
+    for source_dir in sources {
+        let name = name_of(&source_dir);
         let Some(source) = name.strip_prefix("source=") else { continue };
-        let Ok(markets) = fs::read_dir(source_dir.path()) else { continue };
-        for market_dir in markets.flatten() {
-            let name = market_dir.file_name().to_string_lossy().into_owned();
+        let Some(markets) = listed(&source_dir) else { continue };
+        for market_dir in markets {
+            let name = name_of(&market_dir);
             let Some(market) = name.strip_prefix("market=") else { continue };
-            removed += prune_market(inputs, source, market, &market_dir.path());
+            removed += prune_market(inputs, source, market, &market_dir);
         }
     }
     removed
@@ -558,20 +552,20 @@ fn remove_tree(dir: &Path) -> usize {
 /// One date of a market: the partitions `remove(code, codes of its session folder)` names go; a session folder and
 /// the date folder go with their last partition, and a date that keeps some gets its totals rewritten.
 fn remove_partitions(date_dir: &Path, remove: impl Fn(&str, &[String]) -> bool) -> usize {
-    let Ok(sessions) = fs::read_dir(date_dir) else { return 0 };
+    let Some(sessions) = listed(date_dir) else { return 0 };
     let mut removed = 0;
     let mut left = 0;
-    for session in sessions.flatten() {
+    for session in sessions {
         // The date's totals file is no session.
-        if !session.file_name().to_string_lossy().starts_with("session=") {
+        if !name_of(&session).starts_with("session=") {
             continue;
         }
-        let Ok(codes) = fs::read_dir(session.path()) else {
+        let Some(codes) = listed(&session) else {
             left += 1;
             continue;
         };
-        let (hidden, codes): (Vec<fs::DirEntry>, Vec<fs::DirEntry>) = codes.flatten().partition(|c| is_hidden(&c.path()));
-        let names: Vec<String> = codes.iter().map(|c| c.file_name().to_string_lossy().to_uppercase()).collect();
+        let (hidden, codes): (Vec<PathBuf>, Vec<PathBuf>) = codes.into_iter().partition(|c| is_hidden(c));
+        let names: Vec<String> = codes.iter().map(|c| name_of(c).to_uppercase()).collect();
         // A previous copy that could not be settled is never removed with the folder around it.
         let mut session_left = hidden.len();
         for (code, name) in codes.iter().zip(&names) {
@@ -579,9 +573,9 @@ fn remove_partitions(date_dir: &Path, remove: impl Fn(&str, &[String]) -> bool) 
                 session_left += 1;
                 continue;
             }
-            let gone = if code.path().is_dir() { remove_tree(&code.path()) } else {
-                fs::remove_file(code.path()).map(|_| 1).unwrap_or_else(|e| {
-                    eprintln!("[historical_store] prune {}: {e}", code.path().display());
+            let gone = if code.is_dir() { remove_tree(code) } else {
+                fs::remove_file(code).map(|_| 1).unwrap_or_else(|e| {
+                    eprintln!("[historical_store] prune {}: {e}", code.display());
                     0
                 })
             };
@@ -589,7 +583,7 @@ fn remove_partitions(date_dir: &Path, remove: impl Fn(&str, &[String]) -> bool) 
             session_left += 1 - gone;
         }
         if session_left == 0 {
-            removed += remove_tree(&session.path());
+            removed += remove_tree(&session);
         } else {
             left += 1;
         }
@@ -633,20 +627,7 @@ fn sync_all(root: &Path) -> usize {
 /// Every `trading_date=` folder of every market of the store. A folder that cannot be listed is reported.
 fn for_each_date(root: &Path, each: &mut dyn FnMut(&Path)) {
     let list = |dir: &Path, prefix: &str| -> Vec<PathBuf> {
-        match fs::read_dir(dir) {
-            Ok(entries) => entries.filter_map(|e| match e {
-                Ok(e) => Some(e),
-                Err(err) => {
-                    eprintln!("[historical_store] listing {}: {err}", dir.display());
-                    None
-                }
-            }).filter(|e| e.file_name().to_string_lossy().starts_with(prefix)).map(|e| e.path()).collect(),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => Vec::new(),
-            Err(e) => {
-                eprintln!("[historical_store] listing {}: {e}", dir.display());
-                Vec::new()
-            }
-        }
+        listed(dir).unwrap_or_default().into_iter().filter(|e| name_of(e).starts_with(prefix)).collect()
     };
     for source in list(root, "source=") {
         for market in list(&source, "market=") {

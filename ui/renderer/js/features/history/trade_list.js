@@ -1,9 +1,10 @@
-// 歷史回放 交易明細: the ledger's 當沖 pairs, read whole and narrowed here by scope, date and what was typed; and the replayed
-// product's 當沖 markers.
+// 歷史回放 交易明細: the ledger's 當沖 pairs, read whole and narrowed here by scope, date and what was typed. The replayed
+// product's 當沖 markers are the same pairs (history_event_markers.js), so a new read redraws them as well.
 import { pickedHistoryDate } from "./picked_date.js";
-import { apiGet, apiGetOk } from "../../core/api.js";
+import { apiGetOk } from "../../core/api.js";
 import { userFacingMessage } from "../../core/user_action.js";
-import { historyHooks, historyQueries, historyState } from "./history_state.js";
+import { matchesStock } from "../../core/stock_match.js";
+import { historyHooks, historyState } from "./history_state.js";
 
 // The ledger's pairs change when a trade is imported or typed in: an answer this old is read again.
 const FRESH_MS = 10000;
@@ -26,15 +27,14 @@ export async function loadHistoryTrades({ force = false } = {}) {
     Object.assign(state, { loading: false, error: userFacingMessage(error, "交易明細載入失敗，請稍後再試", { context: "HISTORY_TRADES_LOAD" }) });
   }
   historyHooks.invalidateReplayComponents("tradeDetails");
+  historyHooks.rerenderHistoryCurrentChart();
 }
 
 /** The rows 交易明細 shows: the typed code (its start) or name narrows 總覽 and 今日 alike. */
 export function historyTradeRows() {
   const { rows, scope, query } = historyState.tradeDetails;
   const date = historyTradeDate();
-  const term = query.trim().toUpperCase();
-  return rows.filter((row) => (scope !== "today" || String(row.realized_date).slice(0, 10) === date)
-    && (!term || String(row.code).toUpperCase().startsWith(term) || String(row.name || "").toUpperCase().includes(term)));
+  return rows.filter((row) => (scope !== "today" || String(row.realized_date).slice(0, 10) === date) && matchesStock(row, query));
 }
 
 /** 今日's date: the one picked in 交易明細, else the replayed day. */
@@ -46,41 +46,4 @@ export function historyTradeDate() {
 export function historyTradeDates() {
   const dates = new Set([...historyState.dates, ...historyState.tradeDetails.rows.map((row) => String(row.realized_date).slice(0, 10))]);
   return [...dates].filter(Boolean).sort((a, b) => b.localeCompare(a));
-}
-
-let markerRequestSerial = 0;
-
-export async function loadHistoryDaytradeMarkerRows(options = {}) {
-  // Every call supersedes the requests before it, the cached and empty answers included.
-  const request = (markerRequestSerial += 1);
-  const date = pickedHistoryDate();
-  const code = String(historyState.selectedCode || "").trim();
-  if (!date || !code) {
-    historyState.daytradeMarkerRows = [];
-    historyHooks.rerenderHistoryCurrentChart();
-    return;
-  }
-  const key = `${date}|${code}`;
-  const cached = options.force ? null : historyQueries.getMarkers(key);
-  if (cached) {
-    historyState.daytradeMarkerRows = Array.isArray(cached?.items) ? cached.items : [];
-    historyHooks.rerenderHistoryCurrentChart();
-    return;
-  }
-  // Only the newest request for the date/symbol on screen may change the markers -- its answer and its failure alike
-  // (an earlier request that fails late must not clear the markers the current one has drawn).
-  const current = () => request === markerRequestSerial
-    && pickedHistoryDate() === date
-    && String(historyState.selectedCode || "").trim() === code;
-  try {
-    const result = await apiGet(`/api/history/daytrade-markers?date=${encodeURIComponent(date)}&code=${encodeURIComponent(code)}`);
-    historyQueries.putMarkers(key, result);
-    if (!current()) return;
-    historyState.daytradeMarkerRows = Array.isArray(result?.items) ? result.items : [];
-  } catch (error) {
-    console.warn(`[HISTORY DAYTRADE MARKERS] load failed (${key})`, error);
-    if (!current()) return;
-    historyState.daytradeMarkerRows = [];
-  }
-  historyHooks.rerenderHistoryCurrentChart();
 }

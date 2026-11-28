@@ -268,20 +268,13 @@ impl Store {
 
 /// The dates with a manifest, oldest first. Err: the directory exists but cannot be listed.
 fn published_dates(dir: &Path) -> Result<Vec<String>, String> {
-    let entries = match std::fs::read_dir(dir) {
-        Ok(entries) => entries,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(e) => return Err(format!("{}: {e}", dir.display())),
-    };
-    let mut dates: Vec<String> = entries.filter_map(|e| e.ok())
-        .filter_map(|e| {
-            let name = e.file_name().to_string_lossy().into_owned();
-            let date = name.strip_suffix(".manifest.json")?.to_string();
+    let entries = market_runtime::fsutil::list_dir(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    Ok(entries.iter()
+        .filter_map(|path| {
+            let date = path.file_name()?.to_string_lossy().strip_suffix(".manifest.json")?.to_string();
             parse_calendar_date(&date).is_some().then_some(date)
         })
-        .collect();
-    dates.sort();
-    Ok(dates)
+        .collect())
 }
 
 /// The one manifest layout read (service/market/projection/volume_baseline_service.py MANIFEST_SCHEMA). It names the

@@ -1,6 +1,6 @@
 // First: every later warning and error is recorded as text (js/core/console_relay.js).
 import "./js/core/console_relay.js";
-import { apiGet, apiJsonPost, apiPost } from "./js/core/api.js";
+import { apiJsonPost, apiPost } from "./js/core/api.js";
 import { userFacingMessage } from "./js/core/user_action.js";
 import { TradeEditor } from "./js/features/account/trade_editor_form.js";
 import { accountSyncDeadlineMs } from "./js/features/account/account_sync_deadline.js";
@@ -44,22 +44,6 @@ async function ledgerWrite(path, body) {
 }
 
 
-async function getGoogleFormConfig() {
-  const config = await apiGet("/api/actual-account/config");
-  if (config?.ok === false) throw new Error(config.error || "帳務設定讀取失敗");
-  const ok = Boolean(
-    config?.google_form_prefill_url
-    && config?.google_form_param_trade_date
-    && config?.google_form_param_market
-    && config?.google_form_param_action
-    && config?.google_form_param_code
-    && config?.google_form_param_trade_info
-    && config?.google_form_param_trade_time
-  );
-  if (!ok) throw new Error("Google Form 尚未設定完成。請先到主 App 的設定頁完成預填連結與對應參數。");
-  return config;
-}
-
 // Why a sent form's outcome is unknown (ui/main/trade_form.js `reason`); each says to check before sending again.
 const UNCERTAIN_MESSAGES = {
   TIMEOUT: "Google Form 逾時沒有回應，結果待確認；請先核對帳務再操作",
@@ -70,20 +54,21 @@ const UNCERTAIN_MESSAGES = {
 
 async function submitAddTrade(body) {
   setMessage("正在送出 Google Form…");
-  const config = await getGoogleFormConfig();
   if (!window.desktopAPI?.submitGoogleFormTrade) throw new Error("Electron 交易送出功能尚未載入，請重新啟動 App");
+  // Main reads the Google Form settings and checks they are complete (ui/main/trade_form.js); NOT_CONFIGURED says
+  // what is missing.
   const result = await window.desktopAPI.submitGoogleFormTrade(body);
   if (!result?.ok) {
     submissionUncertain = Boolean(result?.uncertain);
     throw Object.assign(new Error(result?.error || "Google Form submit failed"), {
       userMessage: submissionUncertain
         ? (UNCERTAIN_MESSAGES[result?.reason] || UNCERTAIN_MESSAGES.TRANSPORT)
-        : "Google Form 送出失敗，請稍後再試",
+        : result?.reason === "NOT_CONFIGURED" ? result.error : "Google Form 送出失敗，請稍後再試",
     });
   }
   editor.reset({ preserveDateMarket: true, action: currentPayload.action });
   setMessage("已送出，可繼續輸入下一筆（帳務背景同步中）");
-  syncAfterAdd(config).then(() => setMessage("交易已送出，帳務同步完成")).catch((error) => {
+  syncAfterAdd().then(() => setMessage("交易已送出，帳務同步完成")).catch((error) => {
     console.warn("[syncing the account after adding a trade] failed", error);
     return setMessage("交易已送出，但背景同步失敗；請到帳務頁重新同步，勿重送交易", true);
   });
@@ -92,11 +77,12 @@ async function submitAddTrade(body) {
 
 // The ledger catches up with the sheet after a new trade: the account page's sync, waited for as long as the server
 // says one can take (account_sync_deadline.js) -- a fixed 20 s reported a sync of ~22 s as failed while it completed.
-// The phone publish is scheduled with it, and the main window refreshes once the ledger has the trade.
-async function syncAfterAdd(config) {
+// The phone publish is scheduled with it, and the main window refreshes once the ledger has the trade. The settings are
+// read here only for that bound.
+async function syncAfterAdd() {
   apiPost("/api/actual-account/mobile-publish/schedule")
     .catch((error) => console.warn("[trade window: scheduling the phone publish] failed", error));
-  const result = await apiPost("/api/actual-account/sync", { timeoutMs: await accountSyncDeadlineMs(config) });
+  const result = await apiPost("/api/actual-account/sync", { timeoutMs: await accountSyncDeadlineMs() });
   if (!result?.ok) throw new Error(result?.error || "同步失敗");
   await window.desktopAPI?.notifyTradeWindowChanged?.({ kind: "add-synced" });
 }

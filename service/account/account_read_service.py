@@ -292,32 +292,6 @@ class AccountReadService:
             ).fetchall()
         return self._serialize_daytrade_rows(rows)
 
-    def get_daytrade_symbol_date_rows(
-        self,
-        realized_date: str,
-        code: str,
-        market: str = "台股",
-    ) -> list[dict[str, Any]]:
-        """Small bounded dataset used by Replay trade-entry markers.
-
-        This deliberately queries only one date + one symbol, so chart markers
-        never require the full history.
-        """
-        target_date = str(realized_date or "").strip()
-        target_code = str(code or "").strip()
-        if not target_date or not target_code:
-            return []
-        with self._connection(caller="history.daytrade.symbol_date") as conn:
-            rows = conn.execute(
-                """
-                SELECT * FROM realized_matches
-                WHERE market=? AND trade_type='當沖' AND code=? AND realized_date=?
-                ORDER BY realized_date DESC, sort_order DESC, id DESC
-                """,
-                (market, target_code, target_date),
-            ).fetchall()
-        return self._serialize_daytrade_rows(rows)
-
     def get_summary(self) -> dict[str, Any]:
         """The 帳務 home cards: today / week / month / total / 當沖 realized and the holding cost per market, as
         AccountAnalyticsService.market_performance computes them (renamed to the cards' tw / us keys)."""

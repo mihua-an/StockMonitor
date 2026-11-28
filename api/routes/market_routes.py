@@ -103,7 +103,7 @@ def create_market_router(d: MarketRouteDependencies) -> APIRouter:
     # One trading day's events from Rust B's event file (G13): today's tape is Market Runtime's `events.subscribe`.
     # The 事件列表 reads the exact date Market Runtime names (its ARCHIVE presentation) and 歷史回放 its day; the
     # date list the renderer searched through is gone.
-    def get_monitor_events(date: str = "", limit: int = 500, view: str = ""):
+    def get_monitor_events(date: str = "", limit: int | None = None, view: str = ""):
         # Rust B's event file is the only source: nothing writes `signal_event` any more, so there is no raw
         # stream to rebuild a missing day from (the old fallback called a method AnalysisEventArchive never had).
         # The caller names the day (Market Runtime's presentation date, or 歷史回放's day).

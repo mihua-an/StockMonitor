@@ -362,6 +362,13 @@ class RustDaemonEventSink:
         if self._control is not None:
             self._control.set_max_subscriptions(max_subscriptions, stream_budget=stream_budget)
 
+    def us_session(self) -> tuple[dict[str, Any] | None, str | None]:
+        """A's US session as told on the adapter-control connection (AdapterControlConnection.us_session), or None and
+        why it is unknown (a provider that registered no adapter is never told it)."""
+        if self._control is None:
+            return None, "NO_ADAPTER_REGISTERED"
+        return self._control.us_session()
+
     def subscriptions_changed(self) -> None:
         """The provider's broker state moved: report the plan in force again."""
         if self._control is not None:

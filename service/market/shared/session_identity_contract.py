@@ -119,26 +119,6 @@ def _specs(source: str, market: str, session: str) -> list[dict[str, Any]]:
     return specs
 
 
-def session_segments(source: str, market: str, session: str, trading_date: str) -> list[list[list[int]]]:
-    """Each business session of a partition on ``trading_date`` as its trading intervals: what an N-minute bar's buckets
-    count. A US half day (config.market_holidays.us_half_day) reads the sessions' ``half_day_intervals``, as Rust B's
-    K-bar store folds that day (native/market_runtime/src/calendar.rs ``segments``)."""
-    from config.market_holidays import us_half_day
-
-    specs = _specs(source, market, session)
-    half = any(spec.get("half_day_intervals") for spec in specs) and us_half_day(date.fromisoformat(iso_trading_date(trading_date)))
-    return [[list(interval) for interval in ((spec.get("half_day_intervals") or spec["intervals"]) if half else spec["intervals"])]
-            for spec in specs]
-
-
-def trading_span(source: str, market: str, session: str, trading_date: str) -> tuple[int, int]:
-    """First and last trading minute (inclusive minute starts) of a partition on ``trading_date``: Shioaji STK DAY is
-    (540, 810), 09:00 through the 13:30 minute -- Market Runtime's equity_span (rollover.rs), not a written clock."""
-    segments = session_segments(source, market, session, trading_date)
-    return (min(first for intervals in segments for first, _last in intervals),
-            max(last for intervals in segments for _first, last in intervals))
-
-
 def partition_end(source: str, market: str, trading_date: str, session: str) -> datetime:
     """A partition's close (exchange time): the start of its last trading minute or print instant, where the venue
     stamps its closing match (config/trading_sessions.json; minutes are inclusive minute starts, and one past 1440 is
@@ -158,7 +138,10 @@ def partition_open(source: str, market: str, trading_date: str, session: str) ->
 
 
 def session_minute_span(source: str, market: str, session: str) -> tuple[int, int]:
-    """First and last trading minute (inclusive minute starts, config/trading_sessions.json) of a market's session."""
+    """First and last trading minute (inclusive minute starts, config/trading_sessions.json) of a market's session on a
+    whole day: Shioaji STK DAY is (540, 810), 09:00 through the 13:30 minute, as Market Runtime's equity_span
+    (rollover.rs). A day's own sessions (a US half day's are shorter) are Rust A's and Rust B's calendar, never read
+    here."""
     specs = _specs(source, market, session)
     return (min(min(first for first, _last in spec["intervals"]) for spec in specs),
             max(max(last for _first, last in spec["intervals"]) for spec in specs))

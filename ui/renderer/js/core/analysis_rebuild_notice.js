@@ -15,7 +15,7 @@ export function analysisRebuildHtml(state) {
   // Without a measured span (a B that does not report where it started) only the words are shown; no bar is guessed.
   const percent = progress === null ? "" : `${PERCENT.format(Math.floor(progress * 100))}%`;
   const bar = progress === null ? ""
-    : `<div class="analysis-rebuild-bar" aria-hidden="true"><div class="analysis-rebuild-fill" style="width:${(progress * 100).toFixed(1)}%"></div></div>`;
+    : `<div class="job-bar analysis-rebuild-bar" aria-hidden="true"><i class="job-bar-fill" style="width:${(progress * 100).toFixed(1)}%"></i></div>`;
   return `<div class="analysis-rebuild-card" role="status"><div class="analysis-rebuild-text">分析資料重建中`
     + `${percent ? `<span class="analysis-rebuild-percent">${percent}</span>` : ""}</div>${bar}</div>`;
 }

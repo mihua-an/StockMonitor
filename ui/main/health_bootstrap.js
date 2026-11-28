@@ -26,7 +26,8 @@ const fs = require("fs");
 const path = require("path");
 const { spawn } = require("child_process");
 const { resolveVarPaths } = require("../../config/js/var_paths.js");
-const { readControllerToken } = require("../../service/platform/js/daemon_auth.js");
+const { readControllerToken, ROLE_TOKEN_FILES } = require("../../service/platform/js/daemon_auth.js");
+const { CREDENTIAL_DIR_ENV } = require("../../service/platform/js/runtime_credentials.js");
 const { fetchJson } = require("../../service/platform/js/fetch_timeout.js");
 const { rotateIfLarger } = require("../../service/platform/js/atomic_files.js");
 const { TRIGGERS, killChildAndRecord, childExited, waitChildExit } = require("../../service/platform/js/forced_termination.js");
@@ -329,7 +330,8 @@ function createHealthBootstrap({
   // Health starts from an allowlisted environment, not Electron's whole one. It is the role
   // credentials' minter, so it alone also receives the token-file overrides and the market_runtime token directory.
   function healthEnv() {
-    const grant = Object.fromEntries(Object.entries(env).filter(([name]) => /^STOCK_MONITOR_(?:[A-Z_]+_TOKEN_FILE|RUNTIME_CREDENTIAL_DIR)$/i.test(name)));
+    const names = [...Object.values(ROLE_TOKEN_FILES).map(([overrideEnv]) => overrideEnv), CREDENTIAL_DIR_ENV];
+    const grant = Object.fromEntries(names.filter((name) => env[name] !== undefined).map((name) => [name, env[name]]));
     return childEnv(env, { ...grant, ELECTRON_RUN_AS_NODE: "1", ...(isPackaged ? { STOCK_MONITOR_RESOURCES_PATH: resourcesPath } : {}) });
   }
 
