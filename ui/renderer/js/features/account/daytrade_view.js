@@ -3,13 +3,13 @@
 // formats, and opens a group's pairs by the ids the slice gives. Replay placement is daytrade_replay_host.js.
 import { ACCOUNT_DAYTRADE_DETAIL_COLUMNS } from "../../core/column_schemas.js";
 import { emptyStateRowHtml, loadStateHtml } from "../../core/load_state_view.js";
-import { createExpandMotion } from "../../core/expand_motion.js";
-import { applyStandardDataGrids, expandDetailRowHtml, recordExpandBody } from "../../core/data_grid.js";
+import { createExpandableRecords } from "../../core/components/expandable_records.js";
+import { applyStandardDataGrids } from "../../core/data_grid.js";
 import { applyColumnSchema, defineColumnSchema, renderColumnHeaderHtml } from "../../core/column_title.js";
 import { $, escapeHtml } from "../../core/utility.js";
 import { syncSegmented } from "../../core/settings_ui.js";
 import { dailyActionIcon, formatMetricMoney, formatPercent, formatRatio, formatSignedMoney, formatTradePrice, profitClass } from "./account_format.js";
-import { account, actualAccountDaytradeMetricSort, actualAccountScrollController, persistAccountSort } from "./account_state.js";
+import { account, accountRecordTables, actualAccountDaytradeMetricSort, actualAccountScrollController, persistAccountSort } from "./account_state.js";
 import { daytradeFormatHoldMinutes } from "./analytics.js";
 import { metricCells } from "./home_summary_view.js";
 import { pairReplayAvailable } from "./pair_replay.js";
@@ -108,62 +108,51 @@ export function renderMetricTable(bodyId, headId, items, firstLabel, bucketKind,
     });
   }
 
-  body.innerHTML = rows.map((item) => {
+  const html = rows.map((item) => {
     const bucketIndex = item.bucket_index;
-    const clickable = Boolean(bucketKind);
-    const selected = clickable
-      && account.daytradeBucketSelection.kind === bucketKind
-      && Number(account.daytradeBucketSelection.index) === bucketIndex;
-    const attrs = clickable
-      ? ` data-daytrade-bucket-kind="${escapeHtml(bucketKind)}" data-daytrade-bucket-index="${bucketIndex}"`
-      : "";
-    const metricRow = `<tr class="${clickable ? "account-daytrade-bucket-row" : ""} ${selected ? "active" : ""}"${attrs}><td>${escapeHtml(item.label)}</td>${directional ? metricCellsCompact(item) : metricCells(item, { profitClass, formatMetricMoney, formatPercent })}</tr>`;
-    const motionKey = `${bucketKind}:${bucketIndex}`;
-    if (!(selected || (clickable && bucketMotion.closing(motionKey)))) return metricRow;
-
-    const selectedBucket = { rows: slicePairs(slice, item.pair_ids) };
-    const detailRow = expandDetailRowHtml({ colspan: columnCount, attrs: `data-daytrade-bucket-detail="${escapeHtml(motionKey)}"`,
-      contentHtml: `
+    const cells = `<td>${escapeHtml(item.label)}</td>${directional ? metricCellsCompact(item) : metricCells(item, { profitClass, formatMetricMoney, formatPercent })}`;
+    if (!bucketKind) return `<tr>${cells}</tr>`;
+    const key = `${bucketKind}:${bucketIndex}`;
+    const metricRow = bucketRecords.rowHtml(key, cells, { className: "account-daytrade-bucket-row",
+      attrs: `data-daytrade-bucket-kind="${escapeHtml(bucketKind)}" data-daytrade-bucket-index="${bucketIndex}"` });
+    const detailRow = bucketRecords.detailHtml(key, columnCount, () => `
           <div class="account-daytrade-bucket-detail account-daytrade-bucket-detail-inline">
             <div class="table-wrap finance-table-wrap account-daytrade-bucket-detail-wrap">
               <table class="data-table finance-table account-daytrade-bucket-detail-table">
                 ${renderColumnHeaderHtml(ACCOUNT_DAYTRADE_DETAIL_COLUMNS)}
-                <tbody>${daytradeBucketDetailRowsHtml(selectedBucket.rows)}</tbody>
+                <tbody>${daytradeBucketDetailRowsHtml(slicePairs(slice, item.pair_ids))}</tbody>
               </table>
             </div>
             <div class="account-daytrade-bucket-replay-host" data-daytrade-bucket-replay-host></div>
-          </div>` });
+          </div>`, { attrs: `data-daytrade-bucket-detail="${escapeHtml(key)}"` });
     return metricRow + detailRow;
   }).join("");
-  // The band's trades are a grid of their own; split now, so the motion measures the block at its final height.
-  applyStandardDataGrids(body);
-  if (bucketKind) bucketMotion.play();
+  // A band's trades are a grid of their own; split before the motion measures the block.
+  if (!bucketKind) { body.innerHTML = html; return; }
+  bucketRecords.bind(body);
+  bucketRecords.render(body, html, (written) => applyStandardDataGrids(written));
 }
 
-// A band's and a weekday's trades open and close with the shared expand motion; opening one closes the one that was
-// open. A band's key is "<kind>:<index>".
-const bucketMotion = createExpandMotion({
-  find: (key) => recordExpandBody(document.querySelector(`tr[data-daytrade-bucket-detail="${CSS.escape(key)}"]`)),
+// A band's and a weekday's trades are expandable record tables, one open at a time: the 持有時間 and 進場時間 bands
+// share one (a band's key is "<kind>:<index>"), the weekdays have their own.
+const bucketRecords = createExpandableRecords({
+  root: document,
   redraw: () => renderDaytradeAnalysis(),
-  reveal: actualAccountScrollController.revealFrom((key) => {
-    const [kind, index] = key.split(":");
-    return document.querySelector(`[data-daytrade-bucket-kind="${CSS.escape(kind)}"][data-daytrade-bucket-index="${CSS.escape(index)}"]`);
-  }),
+  single: true,
+  revealFrom: actualAccountScrollController.revealFrom,
 });
-const weekdayMotion = createExpandMotion({
-  find: (weekday) => recordExpandBody(document.querySelector(`tr[data-daytrade-weekday-detail="${CSS.escape(weekday)}"]`)),
+const weekdayRecords = createExpandableRecords({
+  root: () => $("actualDaytradeWeekdayBody"),
   redraw: () => renderDaytradeAnalysis(),
-  reveal: actualAccountScrollController.revealFrom((weekday) => document.querySelector(`[data-daytrade-weekday="${CSS.escape(weekday)}"]`)),
+  single: true,
+  revealFrom: actualAccountScrollController.revealFrom,
 });
+accountRecordTables.add(bucketRecords);
+accountRecordTables.add(weekdayRecords);
 
-/** Start the motions of switching an only-one-open selection from `previous` to `next` (either may be null); false
- * while one of them is still moving. */
-function startSwitch(motion, previous, next) {
-  const keys = [previous, next].filter((key) => key !== null);
-  if (keys.some((key) => motion.busy(key))) return false;
-  if (previous !== null) motion.start(previous, false);
-  if (next !== null && next !== previous) motion.start(next, true);
-  return true;
+/** Closes the open band (a new 當沖 mode has other bands). */
+export function closeDaytradeBuckets() {
+  bucketRecords.clear();
 }
 
 export function renderAnalysisSummary(targetId, metric, label = "當沖") {
@@ -306,12 +295,12 @@ export function renderDaytradeWeekdayReport(slice) {
   const colCount = 10;
   const items = Array.isArray(slice?.weekdays) ? slice.weekdays : [];
 
-  body.innerHTML = items.map((item) => {
-    const selected = account.daytradeWeekdaySelection !== null && Number(account.daytradeWeekdaySelection) === Number(item.weekday);
-    const mainRow = `<tr class="account-daytrade-weekday-row ${selected ? "active" : ""}" data-daytrade-weekday="${item.weekday}"><td>${escapeHtml(item.label)}</td>${weekdayMetricRowCells(item)}</tr>`;
-    if (!selected && !weekdayMotion.closing(String(item.weekday))) return mainRow;
-    return mainRow + expandDetailRowHtml({ colspan: colCount, attrs: `data-daytrade-weekday-detail="${item.weekday}"`,
-      contentHtml: `
+  weekdayRecords.bind(body);
+  weekdayRecords.render(body, items.map((item) => {
+    const key = String(item.weekday);
+    const mainRow = weekdayRecords.rowHtml(key, `<td>${escapeHtml(item.label)}</td>${weekdayMetricRowCells(item)}`,
+      { className: "account-daytrade-weekday-row", attrs: `data-daytrade-weekday="${item.weekday}"` });
+    return mainRow + weekdayRecords.detailHtml(key, colCount, () => `
           <div class="account-daytrade-weekday-detail">
             <div class="table-wrap finance-table-wrap account-daytrade-weekday-detail-wrap">
               <table class="data-table finance-table account-daytrade-bucket-detail-table">
@@ -319,23 +308,8 @@ export function renderDaytradeWeekdayReport(slice) {
                 <tbody>${daytradeBucketDetailRowsHtml(slicePairs(slice, item.pair_ids))}</tbody>
               </table>
             </div>
-          </div>` });
-  }).join("");
-  applyStandardDataGrids(body);
-  weekdayMotion.play();
-}
-
-export function bindDaytradeWeekdayActions() {
-  document.querySelectorAll("[data-daytrade-weekday]").forEach((row) => {
-    row.addEventListener("click", () => {
-      const weekday = Number(row.dataset.daytradeWeekday);
-      const previous = account.daytradeWeekdaySelection === null ? null : Number(account.daytradeWeekdaySelection);
-      const next = previous === weekday ? null : weekday;
-      if (!startSwitch(weekdayMotion, previous === null ? null : String(previous), next === null ? null : String(next))) return;
-      account.daytradeWeekdaySelection = next;
-      renderDaytradeAnalysis();
-    });
-  });
+          </div>`, { attrs: `data-daytrade-weekday-detail="${item.weekday}"` });
+  }).join(""), (written) => applyStandardDataGrids(written));
 }
 
 export function daytradeBucketDetailRowsHtml(rows) {
@@ -360,23 +334,6 @@ export function daytradeBucketDetailRowsHtml(rows) {
       <td><button class="account-row-icon-btn" type="button" data-daytrade-replay-action aria-label="展開這筆交易的走勢圖"${canReplay ? "" : " disabled"}>${dailyActionIcon("chart")}</button></td>
     </tr>`;
   }).join("");
-}
-
-export function bindDaytradeBucketActions() {
-  document.querySelectorAll("[data-daytrade-bucket-kind][data-daytrade-bucket-index]").forEach((row) => {
-    row.addEventListener("click", () => {
-      const kind = String(row.dataset.daytradeBucketKind || "");
-      const index = Number(row.dataset.daytradeBucketIndex);
-      const current = account.daytradeBucketSelection;
-      const previous = current.kind && current.index !== null ? `${current.kind}:${Number(current.index)}` : null;
-      const same = previous === `${kind}:${index}`;
-      if (!startSwitch(bucketMotion, previous, same ? null : `${kind}:${index}`)) return;
-      account.daytradeBucketSelection = same
-        ? { kind: "", index: null }
-        : { kind, index };
-      renderDaytradeAnalysis();
-    });
-  });
 }
 
 export function renderDirectionReport(slice) {
@@ -468,7 +425,5 @@ export function renderDaytradeAnalysis() {
   renderDirectionReport(slice);
   renderDaytradeReplayHost();
   bindDaytradeReplayActions(slice);
-  bindDaytradeBucketActions();
-  bindDaytradeWeekdayActions();
   actualAccountScrollController.syncStickyMetrics();
 }

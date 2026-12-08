@@ -6,6 +6,7 @@
     <button data-settings-section="subscription">訂閱管理</button>
     <button data-settings-section="account">實際帳務</button>
     <button data-settings-section="capital">資金</button>
+    <button data-settings-section="largeOrder">大單</button>
     <button data-settings-section="storage">資料儲存</button>
     <button data-settings-section="system">系統</button>
   </div>
@@ -234,6 +235,24 @@
       <!-- 資金：實際帳務的每日交易額度、模擬帳務（只有台股）的起始本金與每日交易額度（pages/settings_capital.js 建立兩組） -->
       <div class="page-frame-view settings-pagewrap" data-settings-panel="capital" hidden>
         <div id="settingsCapitalGroups"></div>
+      </div>
+
+      <!-- 大單：台股大單門檻＝依參考價的金額曲線，通過使用者設的基準點（settings_api flow_rules，儲存即生效） -->
+      <div class="page-frame-view settings-pagewrap" data-settings-panel="largeOrder" hidden>
+
+        <div class="settings-group-title"><span>台股大單門檻</span><span class="settings-group-title-side">參考價在這個價位時，單筆或連續攻擊合計到這麼多張就是大單</span></div>
+        <div id="largeOrderPoints" class="settings-group"></div>
+        <div class="settings-group">
+          <label class="settings-item"><span class="settings-item-main"><b>連續攻擊每筆至少</b><small>同方向連續成交，每筆要到這個比例才算進攻擊</small></span><span class="settings-select"><select id="largeOrderMember"></select></span></label>
+        </div>
+        <div class="settings-actions">
+          <span id="largeOrderMessage" class="settings-actions-note"></span>
+          <button id="largeOrderAddPointBtn" class="btn is-compact" type="button">新增基準點</button>
+          <button id="largeOrderSaveBtn" class="btn is-compact primary" type="button" disabled>儲存</button>
+        </div>
+
+        <div class="settings-group-title"><span>各價位的門檻</span></div>
+        <div id="largeOrderPreview" class="settings-group"></div>
       </div>
 
       <!-- 資料儲存：原始逐筆／五檔的保存天數、模型訓練資料，與會逐漸變大的資料的位置 -->

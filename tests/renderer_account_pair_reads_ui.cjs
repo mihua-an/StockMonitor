@@ -74,8 +74,8 @@ async function scenario(base, accountHtml) {
   document.querySelector("main").innerHTML = accountHtml;
 
   (await import(`${base}js/core/page_frame.js`)).hydratePageFrames(document);
-  const { account, actualAccountExpandedStockStats } = await import(`${base}js/features/account/account_state.js`);
-  const { renderStockStats } = await import(`${base}js/features/account/stock_stats_view.js`);
+  const { account } = await import(`${base}js/features/account/account_state.js`);
+  const { renderStockStats, stockRecords } = await import(`${base}js/features/account/stock_stats_view.js`);
   const { renderDaytradeAnalysis } = await import(`${base}js/features/account/daytrade_view.js`);
 
   // A stock's figures as the ledger sends them -- deliberately not what its pairs would sum to, so a page that
@@ -96,7 +96,7 @@ async function scenario(base, accountHtml) {
   const body = document.getElementById("actualStockStatsBody");
   const mainRow = body.querySelector('tr[data-stock-stat-code="2330"]');
   if (!mainRow || !mainRow.cells[4].textContent.includes("12,345")) fail(`總收益 is the ledger's: ${mainRow?.cells[4].textContent}`);
-  actualAccountExpandedStockStats.add("2330");
+  stockRecords.openNow(["2330"]);
   renderStockStats(analytics());
   if (!body.textContent.includes("載入中")) fail("an expanded stock says 載入中 until its pairs are read");
   await wait(50);

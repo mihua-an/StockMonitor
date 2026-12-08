@@ -5,7 +5,8 @@
 //
 // Children are matched by `data-morph-key` when they carry one (a list whose rows move), otherwise by position and
 // tag. A child the component added itself and marked `data-morph-keep` (an overlay painted after the render) is left
-// in place.
+// in place. An element marked `data-morph-own` is placed by the markup but filled by its own owner: its attributes
+// follow the markup, its children are left as the owner drew them.
 
 function sameKind(a, b) {
   return a.nodeType === b.nodeType && a.nodeName === b.nodeName;
@@ -40,6 +41,9 @@ function morphNode(target, source) {
     return;
   }
   syncAttributes(target, source);
+  // A surface whose content its own owner draws (a replay panel inside a table's detail): the markup places it, the
+  // owner fills it. Give it a data-morph-key that names what it shows, so showing something else is a new element.
+  if (target.nodeType === 1 && target.hasAttribute("data-morph-own")) return;
   morphChildren(target, source);
   syncFormState(target, source);
   if (target.nodeName === "SELECT") {

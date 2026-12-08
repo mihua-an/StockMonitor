@@ -8,8 +8,11 @@
   flex:1;
 }
 
+/* No vertical padding: the row pitch (--row-height-trade-detail, set by the row snap) is the only height, and every
+   cell's content, the 20 px 漲停/跌停 price box included, fits inside it. With 4 px above and below, a box row needed
+   29 px against the 27 px pitch the wheel scrolls by, so a tape at the limit drifted off whole rows. */
 .tick-table th,.tick-table td {
-  padding:4px 5px;
+  padding:0 4px;
   font-size:11px;
   white-space:nowrap;
 }
@@ -268,16 +271,12 @@ td .tick-details-price-anchor > .tick-details-large-badge {
 .tick-table > thead > tr > th {
   box-sizing: border-box;
   height: calc(var(--product-quote-header-height) - 1px);
-  padding-top: 0;
-  padding-bottom: 0;
   line-height: 18px;
   vertical-align: middle;
 }
 
 .tick-table > thead > tr > th,
 .tick-table > tbody > tr > td {
-  padding-left: 4px;
-  padding-right: 4px;
   text-align: center;
 }
 

@@ -15,9 +15,9 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::SystemTime;
 
-/// v2: rule events are evaluated by the data (events::evaluate_pending) and each partition carries its pending second;
-/// a v1 image holds events a publish-time evaluation made, so it is not read: B rebuilds from the durable stream.
-pub const SCHEMA: &str = "analysis-runtime-checkpoint-v2";
+/// v3: an attack holds the money (or lots) its members add up to under the rule's cutoff, not the book it ate; an
+/// older image is not read: B rebuilds from the durable stream.
+pub const SCHEMA: &str = "analysis-runtime-checkpoint-v3";
 
 #[derive(Serialize, Deserialize)]
 pub struct Body {

@@ -18,15 +18,14 @@
 // Updates patch the DOM (dom_morph); tiles, titles, tabs and the 刪改 card's controls are built once.
 
 import { escapeHtml } from "../../../core/utility.js";
-import { morphInto } from "../../../core/dom_morph.js";
 import { emptyStateRowHtml, loadStateRowHtml } from "../../../core/load_state_view.js";
 import { inFlight, runSingleFlight } from "../../../core/user_action.js";
 import { mountShell } from "../../../core/component_shell.js";
 import { renderColumnGroupHtml } from "../../../core/column_title.js";
 import { PAPER_LEDGER_ORDER_COLUMNS, PAPER_LEDGER_POSITION_COLUMNS, PAPER_LEDGER_REALIZED_COLUMNS } from "../../../core/column_schemas.js";
-import { ledgerDetailRowHtml, ledgerPairRowHtml, ledgerStockName as stockName, ledgerTableHtml as tableHtml, ledgerTinted as tinted } from "../../../core/components/ledger_list.js";
-import { destroyStandardDataGrid, recordExpandBody, upgradeStandardDataGrid } from "../../../core/data_grid.js";
-import { createExpandMotion } from "../../../core/expand_motion.js";
+import { ledgerPairRowHtml, ledgerStockName as stockName, ledgerTableHtml as tableHtml, ledgerTinted as tinted } from "../../../core/components/ledger_list.js";
+import { destroyStandardDataGrid, upgradeStandardDataGrid } from "../../../core/data_grid.js";
+import { createExpandableRecords } from "../../../core/components/expandable_records.js";
 import { syncSegmented } from "../../../core/settings_ui.js";
 import { bindProductQuoteHeaders, productQuoteSearchHtml, registerProductQuoteSearchProvider } from "../../../core/components/product_quote_search.js";
 import { orderBookReadView } from "../../../core/market_read_model.js";
@@ -165,7 +164,6 @@ export class PaperLedgerComponent {
     this.orders = { orders: [], loaded: false }; this.fills = null; this.funds = null; this.positions = []; this.pairs = null;
     this.edit = null; this.bookVm = null; this.submitting = false; this.loads = { busy: false, again: false };
     this.ordering = false; this.side = null; this.searchName = ""; this.tab = "orders";
-    this.open = new Set();
   }
 
   mount({ host, context, hydrate }) {
@@ -181,9 +179,9 @@ export class PaperLedgerComponent {
     this.grids = ["ledger-orders-wrap", "ledger-realized-wrap", "ledger-positions-wrap"].map((role) => this.$(role));
     this.grids.forEach((wrap) => upgradeStandardDataGrid(wrap, { x: "hidden", width: "fill" }));
     syncSegmented(this.$("ledger-tabs"));
-    // An opened row's lines open and close with the shared motion; a closed one is drawn again without them.
-    this.motion = createExpandMotion({
-      find: (key) => recordExpandBody(this.root?.querySelector(`tr[data-detail-key="${CSS.escape(key)}"]`)),
+    // The three lists are one expandable record table's records (keys o: / t: / r: / p:): a row opens to its lines.
+    this.records = createExpandableRecords({
+      root: () => this.root,
       redraw: () => { this.#renderOrders(); this.#renderRealized(); this.#renderHoldings(); },
     });
     // The search box's typing, ↑/↓, Enter and list clicks are handled once per document (product_quote_search.js).
@@ -241,7 +239,7 @@ export class PaperLedgerComponent {
       const open = event.target.closest("[data-ledger-edit]");
       if (open) { this.#toggleEdit(open.dataset.ledgerEdit); return; }
       const row = event.target.closest("tr[data-row-key]");
-      if (row && !event.target.closest("button")) { this.#toggleRow(row.dataset.rowKey); return; }
+      if (row && !event.target.closest("button")) { this.records.toggle(row.dataset.rowKey); return; }
       const mode = event.target.closest("[data-ledger-mode]");
       if (mode && !mode.disabled) { this.#setMode(mode.dataset.ledgerMode); return; }
       const step = event.target.closest("[data-ledger-step]");
@@ -272,20 +270,6 @@ export class PaperLedgerComponent {
     syncSegmented(this.$("ledger-tabs"));
     this.$("ledger-orders-view").hidden = tab !== "orders";
     this.$("ledger-realized-view").hidden = tab !== "realized";
-  }
-
-  // One row's lines open or close; a click while they move is ignored (expand_motion.js).
-  #toggleRow(key) {
-    const opening = !this.open.has(key);
-    if (!this.motion.start(key, opening)) return;
-    if (opening) this.open.add(key); else this.open.delete(key);
-    this.#renderOrders();
-    this.#renderRealized();
-    this.#renderHoldings();
-  }
-
-  #detailRow(key, colspan, contentHtml) {
-    return ledgerDetailRowHtml({ key, colspan, open: this.open.has(key) || this.motion.closing(key), contentHtml });
   }
 
   // ------------------------------------------------------------------ data
@@ -374,24 +358,23 @@ export class PaperLedgerComponent {
   #renderOrders() {
     const body = this.$("ledger-orders");
     const state = this.orders;
-    if (!state.loaded) { morphInto(body, loadStateRowHtml(5, "loading")); return; }
-    if (state.error) { morphInto(body, loadStateRowHtml(5, "failed", state.error)); return; }
+    if (!state.loaded) { this.records.render(body, loadStateRowHtml(5, "loading")); return; }
+    if (state.error) { this.records.render(body, loadStateRowHtml(5, "failed", state.error)); return; }
     const rows = orderRows(state.orders, this.fills);
-    if (!rows.length) { morphInto(body, emptyStateRowHtml(5, "今天沒有委託")); return; }
-    morphInto(body, rows.map((row) => this.#orderRowHtml(row)).join(""));
-    this.motion.play();
+    if (!rows.length) { this.records.render(body, emptyStateRowHtml(5, "今天沒有委託")); return; }
+    this.records.render(body, rows.map((row) => this.#orderRowHtml(row)).join(""));
   }
 
   #orderRowHtml(row) {
-    const open = this.open.has(row.key) || this.motion.closing(row.key);
+    const detail = (lines) => this.records.detailHtml(row.key, 5, () => linesHtml(PAPER_LEDGER_ORDER_COLUMNS, lines));
     if (row.trade) {
       // A trade typed in by hand: filled, no order behind it.
       const f = row.trade;
       const lines = [[escapeHtml(toMinute(f.time)), money(f.avg_price), `${money(f.qty)} 股`, "", "成交"]];
-      return `<tr class="ledger-row paper-ledger-done${open ? " expanded" : ""}" data-morph-key="${escapeHtml(row.key)}" data-row-key="${escapeHtml(row.key)}">
+      return this.records.rowHtml(row.key, `
           <td class="ledger-name">${tinted(stockName(f.code, f.name), "")}</td><td>${money(f.avg_price)}</td><td>${money(f.qty)} 股</td>
-          <td>${escapeHtml(f.time || "")}</td><td>${tinted(f.action, sideClass(f.action))}</td></tr>
-        ${this.#detailRow(row.key, 5, linesHtml(PAPER_LEDGER_ORDER_COLUMNS, lines))}`;
+          <td>${escapeHtml(f.time || "")}</td><td>${tinted(f.action, sideClass(f.action))}</td>`, { rowClass: "ledger-row", className: "paper-ledger-done" })
+        + detail(lines);
     }
     const o = row.order;
     const units = (shares) => money(paperOrderUnitCount(o.lot, shares));
@@ -416,21 +399,18 @@ export class PaperLedgerComponent {
     const lines = [[escapeHtml(toMinute(o.created_at)), placedAt == null ? "市價" : money(placedAt), `${money(o.qty)} 股`, "", "委託"],
       ...later.map((line) => [escapeHtml(toMinute(line.time)), ...line.cells])];
     const selected = this.edit?.orderId === o.order_id;
-    return `<tr class="ledger-row${o.final ? " paper-ledger-done" : ""}${open ? " expanded" : ""}${selected ? " selected" : ""}" data-morph-key="${escapeHtml(row.key)}" data-row-key="${escapeHtml(row.key)}">
+    return this.records.rowHtml(row.key, `
         <td class="ledger-name">${tinted(stockName(o.code, o.name), o.final ? "" : sideClass(o.side))}</td>
-        ${cells.map((cell) => `<td>${cell}</td>`).join("")}<td>${op}</td></tr>
-      ${this.#detailRow(row.key, 5, linesHtml(PAPER_LEDGER_ORDER_COLUMNS, lines))}`;
+        ${cells.map((cell) => `<td>${cell}</td>`).join("")}<td>${op}</td>`,
+    { rowClass: "ledger-row", className: [o.final ? "paper-ledger-done" : "", selected ? "selected" : ""].filter(Boolean).join(" ") })
+      + detail(lines);
   }
 
   #renderRealized() {
     const body = this.$("ledger-realized");
-    if (this.pairs === null) { morphInto(body, loadStateRowHtml(5, "loading")); return; }
-    if (!this.pairs.length) { morphInto(body, emptyStateRowHtml(5, "今天還沒有已實現")); return; }
-    morphInto(body, this.pairs.map((p) => {
-      const key = `r:${p.id}`;
-      return ledgerPairRowHtml(p, { key, open: this.open.has(key) || this.motion.closing(key) });
-    }).join(""));
-    this.motion.play();
+    if (this.pairs === null) { this.records.render(body, loadStateRowHtml(5, "loading")); return; }
+    if (!this.pairs.length) { this.records.render(body, emptyStateRowHtml(5, "今天還沒有已實現")); return; }
+    this.records.render(body, this.pairs.map((p) => ledgerPairRowHtml(p, this.records, { key: `r:${p.id}` })).join(""));
   }
 
   #renderHoldings() {
@@ -439,17 +419,15 @@ export class PaperLedgerComponent {
     // 股數 and 總損益 carry no sign (使用者 11-04): the colour says which way it went. A row opens to 均價 / 市價 over
     // 成本 / 現值 (使用者 11-11), 市價 and 現值 "-" until the stock has a live price.
     const figure = (label, value) => `<div class="paper-ledger-figure"><span>${label}</span><b>${value}</b></div>`;
-    morphInto(this.$("ledger-positions"), rows.length ? rows.map((r) => {
+    this.records.render(this.$("ledger-positions"), rows.length ? rows.map((r) => {
       const key = `p:${r.code}`;
-      const open = this.open.has(key) || this.motion.closing(key);
       const detail = `<div class="paper-ledger-figures">${figure("均價", r.avgCost === null ? "-" : money(Math.round(r.avgCost * 100) / 100))}${figure("市價", r.mark === null ? "-" : money(r.mark))}
         ${figure("成本", money(Math.round(r.cost)))}${figure("現值", r.value === null ? "-" : money(Math.round(r.value)))}</div>`;
-      return `<tr class="ledger-row${open ? " expanded" : ""}" data-morph-key="${escapeHtml(key)}" data-row-key="${escapeHtml(key)}">
+      return this.records.rowHtml(key, `
       <td class="ledger-name">${escapeHtml(stockName(r.code, r.name))}</td><td>${money(Math.abs(r.qty))}</td>
-      <td>${r.pnl === null ? "-" : tinted(money(Math.abs(Math.round(r.pnl))), signClass(r.pnl))}</td>
-    </tr>${this.#detailRow(key, 3, detail)}`;
+      <td>${r.pnl === null ? "-" : tinted(money(Math.abs(Math.round(r.pnl))), signClass(r.pnl))}</td>`, { rowClass: "ledger-row" })
+        + this.records.detailHtml(key, 3, detail);
     }).join("") : emptyStateRowHtml(3, "沒有模擬庫存"));
-    this.motion.play();
     const set = (node, text, cls = "") => {
       if (node.textContent !== text) node.textContent = text;
       if (node.className !== cls) node.className = cls;
@@ -756,7 +734,7 @@ export class PaperLedgerComponent {
     try { this.book?.destroy?.(); } catch (error) { console.warn("[paper ledger: destroying the 買賣報價] failed", error); }
     try { this.orderBook?.destroy?.(); } catch (error) { console.warn("[paper ledger: destroying the 下單 買賣報價] failed", error); }
     try { this.ticket?.destroy(); } catch (error) { console.warn("[paper ledger: destroying the order ticket] failed", error); }
-    this.book = null; this.orderBook = null; this.ticket = null; this.marks = null; this.grids = null; this.motion = null;
+    this.book = null; this.orderBook = null; this.ticket = null; this.marks = null; this.grids = null; this.records = null;
     this.host = null; this.root = null; this.context = null;
   }
 }

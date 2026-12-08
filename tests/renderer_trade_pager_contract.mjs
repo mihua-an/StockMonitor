@@ -18,9 +18,21 @@ assert.equal(pager.state.page,1);assert.equal(pager.state.bootstrapReady,true);
 const noPoll=()=>assert.equal([...timers.values()].filter(t=>t.delay===15000).length,0,'no 15-second metadata poll');
 noPoll();pending.shift().resolve(response());await Promise.resolve();await Promise.resolve();
 await pager.load({latest:true});assert.equal(pending.length,0,'the count is read once per symbol, not per page-1 open');
-// The count read froze the paging cut: older pages are read below that watermark, not shifted by new trades.
-load=pager.load({page:2});assert.equal(new URL(pending.at(-1).url,'http://offline').searchParams.get('snapshot_watermark'),'201');
-pending.at(-1).resolve(response({page:2,snapshot_watermark:201}));await load;
+// Leaving page 1 cuts the older pages at now (watermark 0), not at the symbol's first count read: that cut stayed
+// where the symbol was opened, so intraday page 2 showed the trades from before the open and later pages were empty.
+const sentWatermark=()=>new URL(pending.at(-1).url,'http://offline').searchParams.get('snapshot_watermark');
+load=pager.load({page:2});assert.equal(sentWatermark(),'0','leaving page 1 reads the older pages as of now');
+pending.at(-1).resolve(response({page:2,snapshot_watermark:950}));await load;
+assert.equal(pager.state.snapshotWatermark,950);
+// Among the older pages the cut is frozen at that answer, so they are not shifted by new trades.
+let among=pager.load({page:3});assert.equal(sentWatermark(),'950','paging among older pages keeps the cut');
+pending.at(-1).resolve(response({page:3,snapshot_watermark:950}));await among;
+among=pager.load({page:2});assert.equal(sentWatermark(),'950');
+pending.at(-1).resolve(response({page:2,snapshot_watermark:950}));await among;
+// Back to page 1 and out again: a new cut at now.
+await pager.load({latest:true});assert.equal(pager.state.page,1);
+among=pager.load({page:2});assert.equal(sentWatermark(),'0','every exit from page 1 cuts anew');
+pending.at(-1).resolve(response({page:2,snapshot_watermark:990}));await among;
 const old=pager.load({page:3});const oldRequest=pending.at(-1);
 query={...query,target:'2344',actualContract:'2344',requestIdentityKey:'STK|2344|2026-09-04|DAY|2344'};
 const current=pager.load({latest:true});

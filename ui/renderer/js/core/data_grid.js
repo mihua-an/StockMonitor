@@ -370,8 +370,9 @@ function updateScrollbarLane(state) {
   const reservedLane = overlayScrollbar ? 0 : Math.max(0, Number(state.wrapper?.dataset?.scrollbarLaneMin) || 0);
   let measuredLane = 0;
   if (!overlayScrollbar) {
-    const vertical = state.bodyScroll.scrollHeight > state.bodyScroll.clientHeight + 1;
-    measuredLane = vertical ? Math.max(0, Math.round(state.bodyScroll.offsetWidth - state.bodyScroll.clientWidth)) : 0;
+    // The body's own width less its content width is the lane it gives the scrollbar: 0 while nothing overflows,
+    // and the full lane all the time when its gutter is stable (a grid with expandable records, data-grid.css).
+    measuredLane = Math.max(0, Math.round(state.bodyScroll.offsetWidth - state.bodyScroll.clientWidth));
   }
   const lane = Math.max(measuredLane, reservedLane);
   if (state.scrollbarLane !== lane) {

@@ -650,13 +650,28 @@ impl Engine {
     }
 
     /// Checkpoint form: aggregates only (prints folded), exactly at `cursor` -- the stored folds alone.
+    #[cfg(test)]
     pub fn checkpoint_view(&self) -> Engine {
+        let mut out = self.checkpoint_capture();
+        out.fold_for_checkpoint();
+        out
+    }
+
+    /// The stored folds at `cursor` as they are, prints not folded yet: cheap to take on the stream thread (each
+    /// instrument's minutes are shared Arcs). `fold_for_checkpoint` turns it into the checkpoint form elsewhere.
+    pub fn checkpoint_capture(&self) -> Engine {
         Engine {
             cal: self.cal.clone(), rules: self.rules.clone(),
-            instruments: self.instruments.iter().map(|(k, v)| (k.clone(), v.checkpoint_view())).collect(),
+            instruments: self.instruments.clone(),
             scopes: self.scopes.clone(), stats: self.stats.clone(), cursor: self.cursor, baselines: self.baselines.clone(),
             rolled: self.rolled.clone(), cleared: self.cleared.clone(), subscribed: self.subscribed.clone(), coverage_epoch: self.coverage_epoch.clone(),
             live: LiveOverlay::default(), live_joined_late_ns: None,
+        }
+    }
+
+    pub fn fold_for_checkpoint(&mut self) {
+        for instrument in self.instruments.values_mut() {
+            instrument.fold_for_checkpoint();
         }
     }
 

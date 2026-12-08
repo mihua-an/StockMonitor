@@ -28,6 +28,14 @@ assert.match(actualHtml, /今日已用額度/);
 assert.match(actualHtml, /class="settings-group"/);
 assert.doesNotMatch(actualHtml, /settings-tile/);
 assert.match(html, /class="settings-tiles"/);
+// With a limit set, the paper tile is the number and its usage bar only: no 剩 … note under it (user 12-01).
+const limited = { 台股: { ...capital.台股, daily_limit: 600000, used_today: 561000, remaining_today: 39000 } };
+const limitedHtml = capitalMarkup(limited, { market: "台股", formatMoney: fmt, profitClass: cls, isPaper: true });
+assert.match(limitedHtml, />561,000 \/ 600,000<\/div><div class="settings-meter">/);
+assert.doesNotMatch(limitedHtml, /剩 |超過不能再交易/);
+assert.match(limitedHtml, /<div class="settings-meter-fill" style="width:93\.5%"><\/div><\/div><\/div>/, "the tile ends at the bar");
+// The actual ledger still says what is left, and that it is shown only.
+assert.match(capitalMarkup(limited, { market: "台股", formatMoney: fmt, profitClass: cls }), /剩 39,000（實際交易只顯示）/);
 
 const read = (path) => readFileSync(new URL(`../${path}`, import.meta.url), "utf8");
 assert.equal((read("ui/renderer/pages/account.html").match(/data-account-capital/g) || []).length, 2, "首頁 and 庫存");

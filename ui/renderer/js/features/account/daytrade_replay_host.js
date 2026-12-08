@@ -79,12 +79,19 @@ export function renderDaytradeReplayHost() {
   bindPairReplayControls();
 }
 
+// The slice the replay buttons and rows open from; the clicks are bound once, on the document (the rows are redrawn
+// in place, so a listener per row would be added again on every draw).
+let replaySlicePairs = new Map();
+let replayClicksBound = false;
+
 export function bindDaytradeReplayActions(slice) {
   const rows = Array.isArray(slice?.pairs) ? slice.pairs : [];
-  const byId = new Map(rows.map((item) => [String(item.id ?? ""), item]));
+  replaySlicePairs = new Map(rows.map((item) => [String(item.id ?? ""), item]));
+  if (replayClicksBound) return;
+  replayClicksBound = true;
 
   const trigger = (row) => {
-    const item = byId.get(String(row?.dataset.daytradeReplayId || ""));
+    const item = replaySlicePairs.get(String(row?.dataset.daytradeReplayId || ""));
     const origin = row && rowOrigin(row);
     if (!item || !origin || !pairReplayAvailable(item)) return;
     const opened = openPairReplay(item, origin);
@@ -92,18 +99,14 @@ export function bindDaytradeReplayActions(slice) {
     actualAccountScrollController.openReplay(scrollTarget(item.id, origin));
   };
 
-  document.querySelectorAll("[data-daytrade-replay-id] [data-daytrade-replay-action]").forEach((button) => {
-    button.addEventListener("click", (event) => {
-      event.stopPropagation();
-      if (button.disabled) return;
-      trigger(button.closest("[data-daytrade-replay-id]"));
-    });
-  });
-
-  document.querySelectorAll("tr[data-daytrade-replay-id]").forEach((row) => {
-    row.addEventListener("click", (event) => {
-      if (event.target.closest("button")) return;
-      trigger(row);
-    });
+  document.addEventListener("click", (event) => {
+    const row = event.target.closest("tr[data-daytrade-replay-id]");
+    if (!row) return;
+    const button = event.target.closest("button");
+    if (button) {
+      if (button.matches("[data-daytrade-replay-action]") && !button.disabled) trigger(row);
+      return;
+    }
+    trigger(row);
   });
 }

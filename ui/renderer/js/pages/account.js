@@ -28,7 +28,7 @@ import { VIEW_META, account, installAccountPageHooks, actualAccountDirtyViews, a
 import { accountApiPath, accountStorageKey, currentAnalytics, ledgerMarkets, formatMetricMoney, formatMoney, formatPercent, formatQty, formatRatio, formatSignedMoney, formatSignedPercent, formatTradePrice, isPaperWalletMode, profitClass, setMessage, updateActualAccountPageTitle } from "../features/account/account_format.js";
 import { closePairReplay, installPairReplayOrigin } from "../features/account/pair_replay.js";
 import { renderStockReplayHost, renderStockStats } from "../features/account/stock_stats_view.js";
-import { renderDaytradeAnalysis } from "../features/account/daytrade_view.js";
+import { closeDaytradeBuckets, renderDaytradeAnalysis } from "../features/account/daytrade_view.js";
 import { isDaytradeReplayOrigin, renderDaytradeReplayHost } from "../features/account/daytrade_replay_host.js";
 import { renderDailyStats, renderPairDetails } from "../features/account/daily_pairs_view.js";
 import { createPaperOrderHistoryView } from "../features/account/paper_order_history_view.js";
@@ -526,7 +526,7 @@ function initAccountPage(mode = "actual") {
       const modeName = button.dataset.daytradeMode;
       if (!["overview", "long", "short"].includes(modeName)) return;
       account.daytradeMode = modeName;
-      account.daytradeBucketSelection = { kind: "", index: null };
+      closeDaytradeBuckets();
       renderDaytradeAnalysis();
     });
   });

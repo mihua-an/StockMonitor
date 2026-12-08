@@ -86,7 +86,8 @@ export function replayPanelHtml(pair) {
     cardHtml("價量", "", `<div class="pair-replay-fill" data-replay-price-flow></div>`),
     cardHtml("大單流向", "", `<div class="pair-replay-fill"><div class="trade-flow"><div class="big-order-content" data-replay-flow></div></div></div>`),
   ].join("");
-  return `<div class="pair-replay" data-pair-replay-panel data-pair-replay-pair="${escapeHtml(String(pair?.id ?? ""))}">`
+  // Its cards are drawn by the replay session, not by the table it sits in (dom_morph.js data-morph-own).
+  return `<div class="pair-replay" data-pair-replay-panel data-pair-replay-pair="${escapeHtml(String(pair?.id ?? ""))}" data-morph-key="replay:${escapeHtml(String(pair?.id ?? ""))}" data-morph-own>`
     + `<div class="pair-replay-grid">${cards}</div>${playBarHtml()}</div>`;
 }
 

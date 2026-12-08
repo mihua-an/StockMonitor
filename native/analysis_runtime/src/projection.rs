@@ -543,12 +543,16 @@ impl Instrument {
         (wire, listed, Some(frame))
     }
 
-    /// The rule the classification used, stated (the trade detail shows its threshold, never a guess).
+    /// The rule the classification used, stated (the trade detail shows its threshold, never a guess): `cutoff` is
+    /// the size this instrument's prints are held to (null while an amount_by_price rule has no reference price).
     fn thresholds_wire(&self, rules: &RuleSet) -> Value {
         match rules.flow_rule(&self.id.source, &self.id.market, &self.id.code) {
-            Some(r) => json!({"rule_id": r.rule_id, "threshold_type": r.threshold_type, "threshold": r.threshold, "unit": r.unit,
-                              "volume_cutoff": if r.threshold_type == "volume" { json!(r.threshold) } else { Value::Null },
-                              "impact_ratio": r.impact_ratio, "episode_gap_ms": r.episode_gap_ms}),
+            Some(r) => {
+                let cutoff = r.cutoff(self.price.reference.comparison_price());
+                json!({"rule_id": r.rule_id, "threshold_type": r.threshold_type, "threshold": r.threshold, "unit": r.unit,
+                       "currency": r.currency, "price_points": r.price_points, "cutoff": cutoff,
+                       "episode_gap_ms": r.episode_gap_ms, "member_min_fraction": r.member_min_fraction})
+            }
             None => Value::Null,
         }
     }
@@ -621,7 +625,7 @@ impl Instrument {
     /// One listed print; `minute` is its minute on the session's axis, the one its bucket is on.
     fn large_order_row(&self, minute: i32, t: &CTrade) -> Value {
         {
-            let reason = [(LARGE_BY_VOLUME, "VOLUME"), (LARGE_BY_EPISODE, "EPISODE"), (LARGE_BY_IMPACT, "IMPACT")].iter()
+            let reason = [(LARGE_BY_VOLUME, "VOLUME"), (LARGE_BY_EPISODE, "EPISODE")].iter()
                 .filter(|(bit, _)| t.large_reason & bit != 0).map(|(_, name)| *name).collect::<Vec<_>>().join("+");
             // Exchange-local wall clock (market offsets are whole minutes, so the seconds are the UTC seconds).
             let time = market_local_minute(&self.id.market, t.ts)

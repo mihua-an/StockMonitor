@@ -1,28 +1,31 @@
 {
-  "created_at": "2026-10-14T02:55:08.230+00:00",
+  "created_at": "2026-12-03T02:00:00.000+00:00",
   "domain": "flow_rules",
   "previous_revision": 1,
   "revision": 2,
   "schema": "stock-monitor-config-revision-v1",
   "source": "claude-maintenance",
-  "summary": "user 10-14: large order 50 lots (single print and attack total); impact floor 50, member >= 10 lots",
+  "summary": "user 12-04: large order by money on a curve through 10 TWD -> 500k, 50 TWD -> 15 lots, 100 TWD -> 10 lots, 2250 TWD -> 5 lots; member >= half the cutoff",
   "values": {
-    "note": "seeded from config/settings.py LARGE_ORDER_* (single-print volume and accumulated attack); other markets have no rule until one is saved",
+    "note": "seeded from config/settings.py LARGE_ORDER_* (single print or accumulated attack reaching the money the reference price calls for); other markets have no rule until one is saved",
     "rules": [
       {
         "currency": "TWD",
         "episode_gap_ms": 1500,
         "episode_max_ms": 3000,
-        "impact_min_fraction": 1.0,
-        "impact_ratio": 0.3,
         "match": {
           "market": "STK",
           "source": "shioaji"
         },
-        "member_min_fraction": 0.2,
-        "rule_id": "tw-stock-large-volume",
-        "threshold": 50.0,
-        "threshold_type": "volume",
+        "member_min_fraction": 0.5,
+        "price_points": [
+          {"amount": 500000.0, "price": 10.0},
+          {"amount": 750000.0, "price": 50.0},
+          {"amount": 1000000.0, "price": 100.0},
+          {"amount": 11250000.0, "price": 2250.0}
+        ],
+        "rule_id": "tw-stock-large-amount-by-price",
+        "threshold_type": "amount_by_price",
         "unit": "lot",
         "unit_size": 1000
       }

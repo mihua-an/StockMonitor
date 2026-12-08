@@ -23,8 +23,9 @@ export function capitalMarkup(capital, { market, formatMoney, profitClass, isPap
     : `<span>無待交割</span>`;
   const limit = Number(view.daily_limit) || 0;
   const limitValue = limit > 0 ? `${money(view.used_today)} / ${money(limit)}` : money(view.used_today);
+  // The paper tile's bar already shows how much of the limit is left: no note under it once a limit is set.
   const limitNote = limit > 0
-    ? `剩 ${money(view.remaining_today)}${isPaper ? "，超過不能再交易" : "（實際交易只顯示）"}`
+    ? (isPaper ? "" : `剩 ${money(view.remaining_today)}（實際交易只顯示）`)
     : "未設定額度（設定 → 資金）";
   // 本金 only for a ledger that keeps one (the paper ledger; the actual ledger's money is the broker's).
   const hasPrincipal = view.principal !== undefined;
@@ -43,7 +44,8 @@ export function capitalMarkup(capital, { market, formatMoney, profitClass, isPap
       + `</div>`;
   }
   const cell = (label, value, note, valueClass = "", extra = "") => `<div class="settings-tile"><div class="settings-tile-label">${label}</div>`
-    + `<div class="settings-tile-value ${valueClass}">${escapeHtml(value)}</div>${extra}<div class="settings-tile-note account-capital-note">${note}</div></div>`;
+    + `<div class="settings-tile-value ${valueClass}">${escapeHtml(value)}</div>${extra}`
+    + `${note ? `<div class="settings-tile-note account-capital-note">${note}</div>` : ""}</div>`;
   const used = Number(view.used_today) || 0;
   const meter = limit > 0
     ? `<div class="settings-meter"><div class="settings-meter-fill" style="width:${Math.min(100, Math.max(0, (used / limit) * 100)).toFixed(1)}%"></div></div>`

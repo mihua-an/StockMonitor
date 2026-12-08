@@ -196,6 +196,7 @@ pub(crate) fn apply_event(shared: &Shared, local: &mut Local, event: &MarketEven
             let gone: HashSet<KeyId> = retired.into_iter().collect();
             shared.queue.retain(|task| !gone.contains(&task.key));
             touched.retain(|k| !gone.contains(k));
+            local.pending_inference.retain(|k| !gone.contains(k));
         }
         if let Folded::Changed(key) = folded {
             if !touched.contains(&key) {
@@ -214,9 +215,7 @@ pub(crate) fn apply_live_batch(shared: &Shared, local: &mut Local, storage: Opti
         let lane = Lane::live(storage, &event.provider, &event.market);
         apply_event(shared, local, &event, lane, &mut touched);
     }
-    for key in &touched {
-        schedule(shared, &local.features, key);
-    }
+    local.pending_inference.extend(touched);
 }
 
 pub(crate) fn apply_durable_batch(shared: &Shared, local: &mut Local, to: Option<u64>, replay: bool,
@@ -290,9 +289,7 @@ pub(crate) fn apply_durable_batch(shared: &Shared, local: &mut Local, to: Option
     }
     flush_capture(shared);
     if !replay || local.cursor.lag() <= CATCH_UP_LAG {
-        for key in &touched {
-            schedule(shared, &local.features, key);
-        }
+        local.pending_inference.extend(touched);
     }
     if local.cursor.head <= local.cursor.cursor {
         local.replaying = false;

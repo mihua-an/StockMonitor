@@ -46,15 +46,15 @@ async function scenario(base, accountHtml) {
   (await import(`${base}js/core/page_frame.js`)).hydratePageFrames(document);
   document.querySelector('[data-account-view-panel="pairs"]').hidden = false;
   await import(`${base}js/dashboard_components.js`);
-  const { account, actualAccountExpandedPairDays } = await import(`${base}js/features/account/account_state.js`);
-  const { renderPairDetails } = await import(`${base}js/features/account/daily_pairs_view.js`);
+  const { account } = await import(`${base}js/features/account/account_state.js`);
+  const { pairDayRecords, renderPairDetails } = await import(`${base}js/features/account/daily_pairs_view.js`);
   const { installPairReplayOrigin } = await import(`${base}js/features/account/pair_replay.js`);
   installPairReplayOrigin(() => renderPairDetails());
   account.mode = "actual";
   account.market = "台股";
   account.dashboard = { analytics: { 台股: { available: true, stock_stats: [], daily_stats: [], pair_days: [{ date: "2026-10-15", total_profit: 2000, daytrade_profit: 2000, total_count: 1 }] } } };
   account.currentView = "pairs";
-  actualAccountExpandedPairDays.add("2026-10-15");
+  pairDayRecords.openNow(["2026-10-15"]);
   renderPairDetails();
   await wait(50);
 

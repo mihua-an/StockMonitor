@@ -94,6 +94,9 @@ pub(crate) struct Local {
     pub(crate) voided: Arc<market_runtime::voided::Voided>,
     pub(crate) cursor: DurableCursor,
     pub(crate) features: FeatureStore,
+    /// Keys whose features changed and still owe inference a task (inference_runtime::schedule): drained each loop
+    /// turn, a key staying while its slot's previous task waits for the worker.
+    pub(crate) pending_inference: HashSet<KeyId>,
     pub(crate) engine: engine::Engine,
     pub(crate) projection_epoch: u64,
     pub(crate) need_full_publish: bool,
@@ -893,9 +896,11 @@ pub(crate) fn run_connection(shared: &Shared, local: &mut Local, args: &StreamAr
         }
         let caught_up = !local.replaying && local.cursor.lag() <= CATCH_UP_LAG;
         if caught_up && shared.reschedule.swap(false, Ordering::AcqRel) {
-            for key in local.features.key_ids() {
-                schedule(shared, &local.features, &key);
-            }
+            local.pending_inference.extend(local.features.key_ids());
+        }
+        if !local.pending_inference.is_empty() {
+            let Local { pending_inference, features, .. } = &mut *local;
+            pending_inference.retain(|key| !schedule(shared, features, key));
         }
         if let Err(lost) = publish_turn(publisher, shared, local, args, caught_up) {
             return Some(lost);
@@ -1024,4 +1029,5 @@ pub(crate) fn stream_loop(shared: Arc<Shared>, args: StreamArgs, mut local: Loca
     checkpoint_retry_ended(&shared, "abandoned", json!({"reason": "analysis_runtime stopped"}));
     // The final checkpoint's outcome is what the `stopped` report tells Health.
     shared.view.lock().unwrap().last_checkpoint = local.checkpoint_info.clone();
+    shared.stream_stopped.store(true, Ordering::Release);
 }

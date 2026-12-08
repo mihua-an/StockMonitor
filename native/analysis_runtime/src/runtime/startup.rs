@@ -217,7 +217,7 @@ pub fn run_daemon(options: cli::DaemonOptions) {
     });
 
     let shared = Arc::new(Shared {
-        instance: format!("ar-{}-{}", std::process::id(), now_ns()), spec: spec.clone(), stop: AtomicBool::new(false),
+        instance: format!("ar-{}-{}", std::process::id(), now_ns()), spec: spec.clone(), stop: AtomicBool::new(false), stream_stopped: AtomicBool::new(false),
         config: RwLock::new(None), epoch: AtomicU64::new(0), stream_id: Mutex::new(String::new()), queue: TaskQueue::new(1),
         results: ResultOutbox::default(), signals_health: Mutex::new(json!({})), counters: Counters::default(), view: Mutex::new(StreamView::default()),
         reload: AtomicBool::new(false), reschedule: AtomicBool::new(false), ready_said: AtomicBool::new(false), capture: Mutex::new(None),
@@ -243,7 +243,7 @@ pub fn run_daemon(options: cli::DaemonOptions) {
             detail: json!({"selected": source, "problems": problems, "cursor": cursor})});
     }
     let mut local = Local {
-        cursor: DurableCursor::default(), features: FeatureStore::with_context(options.context.clone()), engine: engine::Engine::new(calendar::Calendar::default(), rules_set.clone()),
+        cursor: DurableCursor::default(), features: FeatureStore::with_context(options.context.clone()), pending_inference: Default::default(), engine: engine::Engine::new(calendar::Calendar::default(), rules_set.clone()),
         // Without a checkpoint B cannot know the epoch A last accepted. Starting at 1 made A reject the whole rebuilt
         // projection as a stale epoch ("1 < 9") and keep serving what the previous incarnation said.
         // Wall-clock seconds are above any epoch a checkpointed restart (+1 each) could have reached.
@@ -330,17 +330,27 @@ pub fn run_daemon(options: cli::DaemonOptions) {
     // The stream thread is waited for only until the deadline (plus the margin it already left): a turn stuck past it
     // is reported, not waited out until Health kills the process without a receipt.
     let deadline = stop_deadline(&shared) + Duration::from_millis(STOP_REPORT_MARGIN_MS / 2);
-    while !stream.is_finished() && Instant::now() < deadline {
-        thread::sleep(timing::STOP_JOIN_CHECK);
-    }
-    let joined = stream.is_finished() && stream.join().is_ok();
-    // Clean = the stream thread finished and its final checkpoint did not fail (a never-connected B has nothing
+    // Waited for is the stream thread's own word that its final checkpoint's outcome is recorded, not the thread's
+    // end: after it the thread frees the whole engine state, seconds for a full day, and a checkpoint already written
+    // read as unclean when that drop ran past the deadline. The process exits without waiting for that drop.
+    // A thread that panicked never says so.
+    let stopped = await_stream_stopped(&shared, deadline);
+    drop(stream);
+    // Clean = the stream thread recorded its final checkpoint and it did not fail (a never-connected B has nothing
     // to checkpoint, which is clean).
     let checkpoint = shared.view.lock().unwrap().last_checkpoint.clone();
-    let clean = joined && checkpoint.get("error").is_none();
+    let clean = stopped && checkpoint.get("error").is_none();
     stdout_line(&json!({"type": "stopped", "service_id": SERVICE_ID, "instance_id": shared.instance, "clean": clean,
         "checkpoint": checkpoint, "metrics": metrics(&shared)}));
     std::process::exit(0);
+}
+
+/// Whether the stream thread recorded its final checkpoint by `deadline`.
+pub(crate) fn await_stream_stopped(shared: &Shared, deadline: Instant) -> bool {
+    while !shared.stream_stopped.load(Ordering::Acquire) && Instant::now() < deadline {
+        thread::sleep(timing::STOP_JOIN_CHECK);
+    }
+    shared.stream_stopped.load(Ordering::Acquire)
 }
 
 /// The historical store's prune (retention, then every date's totals checked against its partitions): once at the

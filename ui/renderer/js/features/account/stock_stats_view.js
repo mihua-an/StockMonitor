@@ -3,12 +3,12 @@
 import { ACCOUNT_STOCK_DAYTRADE_COLUMNS, ACCOUNT_STOCK_NORMAL_TRADE_COLUMNS } from "../../core/column_schemas.js";
 import { emptyStateRowHtml, loadStateHtml, loadStateRowHtml } from "../../core/load_state_view.js";
 import { renderColumnHeaderHtml } from "../../core/column_title.js";
-import { applyStandardDataGrids, expandCellHtml, expandDetailRowHtml, recordExpandBody } from "../../core/data_grid.js";
-import { createExpandMotion } from "../../core/expand_motion.js";
+import { applyStandardDataGrids, expandCellHtml } from "../../core/data_grid.js";
+import { createExpandableRecords } from "../../core/components/expandable_records.js";
 import { syncSegmented } from "../../core/settings_ui.js";
 import { $, escapeHtml } from "../../core/utility.js";
 import { currentAnalytics, dailyActionIcon, formatMetricMoney, formatMoney, formatPercent, formatQty, formatRatio, formatTradePrice, profitClass, updateActualAccountPageTitle } from "./account_format.js";
-import { account, actualAccountExpandedStockStats, actualAccountOpenStockTradeDetails, actualAccountReplayState, actualAccountScrollController, actualAccountStockTradeModes } from "./account_state.js";
+import { account, accountRecordTables, actualAccountReplayState, actualAccountScrollController, actualAccountStockTradeModes } from "./account_state.js";
 import { actualReplayRowSelector, bindPairReplayControls, closePairReplay, openPairReplay, pairReplayAvailable, replayPanelHtml } from "./pair_replay.js";
 import { stockPairs } from "./day_reads.js";
 import { compareAccountSortValue } from "./sort_utils.js";
@@ -226,13 +226,25 @@ export function stockInlineTradeDetailContent(item) {
     </section>`;
 }
 
+// 個股數據一次只展開一檔；收起一檔（或展開另一檔）就關掉它的回放。
+export const stockRecords = createExpandableRecords({
+  root: () => $("actualStockStatsBody"),
+  redraw: () => renderStockStats(currentAnalytics()),
+  single: true,
+  revealFrom: actualAccountScrollController.revealFrom,
+  onToggle: (code, opening) => {
+    if (actualAccountReplayState.origin !== "stockStats") return;
+    if (opening) closePairReplay();
+    else if (actualAccountReplayState.pair?.code === code) {
+      closePairReplay();
+      actualAccountReplayState.origin = "stockStats";
+    }
+  },
+});
+accountRecordTables.add(stockRecords);
+
 function stockStatRowHtml(item) {
-  const detailOpen = actualAccountExpandedStockStats.has(item.code) || stockMotion.closing(item.code);
-  const expandedContent = detailOpen
-    ? `${stockStatExpandedContent(item)}${stockInlineTradeDetailContent(item)}`
-    : "";
-  return `
-    <tr class="record-expand-row ${detailOpen ? "expanded" : ""}" data-stock-stat-code="${escapeHtml(item.code)}">
+  const cells = `
       ${expandCellHtml(escapeHtml(item.code))}
       <td class="account-stock-name-cell">${escapeHtml(item.name || "")}</td>
       <td>${formatQty(item.holding_qty)}</td>
@@ -244,46 +256,12 @@ function stockStatRowHtml(item) {
       <td class="${profitClass(item.short_profit)}">${formatMetricMoney(item.short_profit)}</td>
       <td>${formatRatio(item.daytrade_profit_loss_ratio)}</td>
       <td>${formatRatio(item.long_profit_loss_ratio)}</td>
-      <td>${formatRatio(item.short_profit_loss_ratio)}</td>
-    </tr>
-    ${expandDetailRowHtml({ colspan: 12, open: detailOpen, className: "account-stock-stat-expanded-row",
-      attrs: `data-stock-stat-detail="${escapeHtml(item.code)}"`,
-      contentHtml: `<div class="account-stock-stat-expanded-stack">${expandedContent}</div>` })}`;
+      <td>${formatRatio(item.short_profit_loss_ratio)}</td>`;
+  return stockRecords.rowHtml(item.code, cells, { attrs: `data-stock-stat-code="${escapeHtml(item.code)}"` })
+    + stockRecords.detailHtml(item.code, 12,
+      () => `<div class="account-stock-stat-expanded-stack">${stockStatExpandedContent(item)}${stockInlineTradeDetailContent(item)}</div>`,
+      { className: "account-stock-stat-expanded-row", attrs: `data-stock-stat-detail="${escapeHtml(item.code)}"` });
 }
-
-// 個股數據一次只展開一檔。Clicking the open one closes it (and its replay).
-function toggleStockStat(analytics, row) {
-  const code = row.dataset.stockStatCode || "";
-  if (!code || stockMotion.busy(code)) return;
-  const others = [...actualAccountExpandedStockStats].filter((open) => open !== code);
-  if (others.some((open) => stockMotion.busy(open))) return;
-  stockMotion.start(code, !actualAccountExpandedStockStats.has(code));
-  others.forEach((open) => stockMotion.start(open, false));
-  if (actualAccountExpandedStockStats.has(code)) {
-    actualAccountExpandedStockStats.delete(code);
-    actualAccountOpenStockTradeDetails.delete(code);
-    if (actualAccountReplayState.origin === "stockStats" && actualAccountReplayState.pair?.code === code) {
-      closePairReplay();
-      actualAccountReplayState.origin = "stockStats";
-    }
-    renderStockStats(analytics);
-  } else {
-    // 個股數據一次只展開一檔。
-    actualAccountExpandedStockStats.clear();
-    actualAccountOpenStockTradeDetails.clear();
-    if (actualAccountReplayState.origin === "stockStats") closePairReplay();
-    actualAccountExpandedStockStats.add(code);
-    actualAccountOpenStockTradeDetails.add(code);
-    renderStockStats(analytics);
-  }
-}
-
-// A stock's detail opens and closes with the shared expand motion; opening one closes the one that was open.
-const stockMotion = createExpandMotion({
-  find: (code) => recordExpandBody(document.querySelector(`tr[data-stock-stat-detail="${CSS.escape(code)}"]`)),
-  redraw: () => renderStockStats(currentAnalytics()),
-  reveal: actualAccountScrollController.revealFrom((code) => document.querySelector(`tr[data-stock-stat-code="${CSS.escape(code)}"]`)),
-});
 
 // Open a stock's trade pair replay from its row or its button.
 // A row click opens only a replayable pair; the button is disabled for the others.
@@ -298,41 +276,34 @@ function openStockPairReplay(code, id, { requireAvailable = false } = {}) {
   if (opened) actualAccountScrollController.openReplay(actualReplayRowSelector(detail.id, "stockStats"));
 }
 
-function bindStockStatRows(body, analytics) {
-  body.querySelectorAll("tr[data-stock-stat-code]").forEach((row) => {
-    row.addEventListener("click", (event) => {
-      if (event.target.closest("button")) return;
-      toggleStockStat(analytics, row);
-    });
-  });
-  body.querySelectorAll("button[data-stock-trade-mode]").forEach((button) => {
-    button.addEventListener("click", (event) => {
-      event.stopPropagation();
-      const code = button.dataset.stockTradeCode || "";
-      const mode = button.dataset.stockTradeMode || "normal";
+// The body keeps its elements across draws (morphInto), so its clicks are bound once, on the body.
+let stockStatsBody = null;
+function bindStockStatRows(body) {
+  stockRecords.bind(body);
+  if (stockStatsBody === body) return;
+  stockStatsBody = body;
+  body.addEventListener("click", (event) => {
+    const modeButton = event.target.closest("button[data-stock-trade-mode]");
+    if (modeButton) {
+      const code = modeButton.dataset.stockTradeCode || "";
+      const mode = modeButton.dataset.stockTradeMode || "normal";
       if (!code || !["normal", "daytrade"].includes(mode)) return;
       if (mode !== "daytrade" && actualAccountReplayState.origin === "stockStats" && actualAccountReplayState.pair?.code === code) {
         closePairReplay();
         actualAccountReplayState.origin = "stockStats";
       }
       actualAccountStockTradeModes.set(code, mode);
-      actualAccountOpenStockTradeDetails.add(code);
-      renderStockStats(analytics);
-    });
-  });
-
-  body.querySelectorAll("button[data-stock-pair-action='replay']").forEach((button) => {
-    button.addEventListener("click", (event) => {
-      event.stopPropagation();
-      if (button.disabled) return;
-      openStockPairReplay(stockOfDetail(button), String(button.closest("[data-stock-replay-id]")?.dataset.stockReplayId || ""));
-    });
-  });
-  body.querySelectorAll("tr[data-stock-replay-id]").forEach((row) => {
-    row.addEventListener("click", (event) => {
-      if (event.target.closest("button")) return;
-      openStockPairReplay(stockOfDetail(row), String(row.dataset.stockReplayId || ""), { requireAvailable: true });
-    });
+      renderStockStats(currentAnalytics());
+      return;
+    }
+    const replayButton = event.target.closest("button[data-stock-pair-action='replay']");
+    if (replayButton) {
+      if (!replayButton.disabled) openStockPairReplay(stockOfDetail(replayButton), String(replayButton.closest("[data-stock-replay-id]")?.dataset.stockReplayId || ""));
+      return;
+    }
+    if (event.target.closest("button")) return;
+    const replayRow = event.target.closest("tr[data-stock-replay-id]");
+    if (replayRow) openStockPairReplay(stockOfDetail(replayRow), String(replayRow.dataset.stockReplayId || ""), { requireAvailable: true });
   });
 }
 
@@ -344,21 +315,21 @@ export function renderStockStats(analytics) {
   if (count) count.textContent = `${items.length} 檔`;
   if (account.currentView === "stockStats") updateActualAccountPageTitle("stockStats", analytics);
   if (!body) return;
+  bindStockStatRows(body);
   if (!items.length) {
     // A ledger built by another version is not shown patched -- it is said to need a rebuild.
     const ledgerState = account.dashboard?.analytics?.ledger_state;
     const pending = ledgerState && ledgerState.state !== "CURRENT";
-    body.innerHTML = pending ? loadStateRowHtml(12, "unavailable", ledgerState.reason || "帳務需要重新計算") : emptyStateRowHtml(12, "尚無個股數據");
+    stockRecords.render(body, pending ? loadStateRowHtml(12, "unavailable", ledgerState.reason || "帳務需要重新計算") : emptyStateRowHtml(12, "尚無個股數據"));
     return;
   }
 
-  body.innerHTML = items.map((item) => stockStatRowHtml(item)).join("");
-  // A stock's trade tables are grids of their own; split now, so the motion measures the block at its final height.
-  applyStandardDataGrids(body);
-  body.querySelectorAll(".settings-seg").forEach(syncSegmented);
-  stockMotion.play();
+  // A stock's trade tables are grids of their own; split before the motion measures the block.
+  stockRecords.render(body, items.map((item) => stockStatRowHtml(item)).join(""), (written) => {
+    applyStandardDataGrids(written);
+    written.querySelectorAll(".settings-seg").forEach(syncSegmented);
+  });
   actualAccountScrollController.syncStickyMetrics();
-  bindStockStatRows(body, analytics);
   if (actualAccountReplayState.origin === "stockStats" && actualAccountReplayState.pair) {
     renderStockReplayHost();
   }

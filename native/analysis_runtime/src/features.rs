@@ -787,7 +787,19 @@ impl FeatureStore {
     }
 
     pub fn warm_count(&self) -> usize {
-        self.key_ids().iter().filter(|k| self.snapshot(k).is_some_and(|s| s.warm)).count()
+        self.key_ids().iter().filter(|k| self.is_warm(k)).count()
+    }
+
+    /// Whether `snapshot(key)` would be warm, without computing its features.
+    pub fn is_warm(&self, key: &KeyId) -> bool {
+        let (state, scope) = match (self.live_keys.get(key), self.live_scopes.get(&key.scope())) {
+            (Some(state), Some(scope)) => (state, scope),
+            _ => match (self.keys.get(key), self.scopes.get(&key.scope())) {
+                (Some(state), Some(scope)) => (state, scope),
+                _ => return false,
+            },
+        };
+        warm(state, scope)
     }
 }
 
@@ -1165,6 +1177,14 @@ impl Row {
     }
 }
 
+/// A key has seen WARMUP_MINUTES of its own prices by its scope's last closed minute.
+fn warm(state: &KeyState, scope: &ScopeState) -> bool {
+    match (scope.clock.map(|c| c - 1), state.first_price_minute) {
+        (Some(last), Some(first)) => last - first + 1 >= WARMUP_MINUTES,
+        _ => false,
+    }
+}
+
 fn evaluate(state: &KeyState, scope: &ScopeState, refs: &Refs) -> FeatureSnapshot {
     let last = scope.clock.map(|c| c - 1);
     let mut day_minutes = state.day_minutes.clone();
@@ -1276,9 +1296,18 @@ fn evaluate(state: &KeyState, scope: &ScopeState, refs: &Refs) -> FeatureSnapsho
     // 壓力／支撐
     // A volume node (user's definition): of the 3 largest-volume prices on one side of the last price, the nearest.
     let largest_three = |side: &dyn Fn(i64) -> bool| -> Vec<(i64, f64)> {
-        let mut nodes: Vec<(i64, f64)> = state.profile.iter().filter(|(p, _)| side(**p)).map(|(p, b)| (*p, b.volume)).collect();
-        nodes.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
-        nodes.truncate(3);
+        // One pass keeping the best three (volume descending, then price ascending): evaluate runs for every
+        // scheduled key, and sorting the whole profile each time cost more than the rest of the row.
+        let before = |a: &(i64, f64), b: &(i64, f64)| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)).is_lt();
+        let mut nodes: Vec<(i64, f64)> = Vec::with_capacity(4);
+        for node in state.profile.iter().filter(|(p, _)| side(**p)).map(|(p, b)| (*p, b.volume)) {
+            if nodes.len() == 3 && !before(&node, &nodes[2]) {
+                continue;
+            }
+            let at = nodes.iter().position(|n| before(&node, n)).unwrap_or(nodes.len());
+            nodes.insert(at, node);
+            nodes.truncate(3);
+        }
         nodes
     };
     let (upper, lower) = match last_units {
@@ -1434,10 +1463,7 @@ fn evaluate(state: &KeyState, scope: &ScopeState, refs: &Refs) -> FeatureSnapsho
     }
 
     debug_assert_eq!(row.0.len(), NUMERIC_COLUMNS.len());
-    let warm = match (last, state.first_price_minute) {
-        (Some(last), Some(first)) => last - first + 1 >= WARMUP_MINUTES,
-        _ => false,
-    };
+    let warm = warm(state, scope);
     let categories = vec![refs.industry_group.clone().unwrap_or_else(|| MISSING_TOKEN.to_string()), refs.code.clone()];
     FeatureSnapshot { values: row.0, categories, warm, watermark: state.watermark, generation: state.generation, cutoff_ns: state.cutoff_ns }
 }
@@ -1529,6 +1555,28 @@ mod tests {
         assert!(near(values[col("lower_node_volume_share")], 30.0 / 125.0));
         assert!(near(values[col("nearest_resistance")], 1.0 / 110.0));
         assert_eq!(values[col("levels_within_1pct")], 1.0, "111 is within 1%");
+    }
+
+    /// The one-pass pick of the three largest prices orders like the full sort did: volume descending, a tie by the
+    /// lower price; and is_warm answers what the full row's `warm` says.
+    #[test]
+    fn volume_nodes_break_ties_by_the_lower_price_and_warmth_needs_no_row() {
+        let mut s = FeatureStore::default();
+        for (i, (units, volume)) in [(1_000_000, 5), (1_010_000, 9), (1_020_000, 5), (1_030_000, 5), (1_040_000, 9), (1_050_000, 1), (1_200_000, 1)]
+            .into_iter().enumerate() {
+            s.fold(&event(i as u64 + 1, "A", "2026-09-29", 1, trade(units, 540 + i as i32, volume, 1)));
+        }
+        // Below 120: 101 and 104 (9 each), then 100 (5, lowest of the three fives). The nearest of them is 104.
+        let snapshot = s.snapshot(&key("A")).unwrap();
+        assert!((snapshot.values[col("dist_lower_node")] - (120.0 - 104.0) / 120.0).abs() < 1e-12);
+        assert!((snapshot.values[col("lower_node_volume_share")] - 9.0 / 35.0).abs() < 1e-12);
+        assert!(snapshot.warm, "first price 09:00, scope clock 09:06");
+        assert_eq!(s.is_warm(&key("A")), snapshot.warm);
+        assert_eq!(s.warm_count(), 1);
+        let mut cold = FeatureStore::default();
+        cold.fold(&event(1, "B", "2026-09-29", 1, trade(1_000_000, 540, 1, 1)));
+        assert!(!cold.snapshot(&key("B")).unwrap().warm);
+        assert!(!cold.is_warm(&key("B")) && !cold.is_warm(&key("missing")));
     }
 
     /// Market Runtime's coverage record of A or B at a Taipei minute of the test's trading date.

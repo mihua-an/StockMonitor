@@ -1,11 +1,11 @@
 // 帳務 每日明細 / 配對明細: the per-day statistics with their trade fills, and the closed trade pairs by day (split
 // out of pages/account.js).
-import { expandCellHtml, expandDetailRowHtml, recordExpandBody } from "../../core/data_grid.js";
-import { createExpandMotion } from "../../core/expand_motion.js";
+import { expandCellHtml } from "../../core/data_grid.js";
+import { createExpandableRecords } from "../../core/components/expandable_records.js";
 import { emptyStateHtml, emptyStateRowHtml, loadStateHtml } from "../../core/load_state_view.js";
 import { $, escapeHtml } from "../../core/utility.js";
 import { currentAnalytics, dailyActionIcon, formatMetricMoney, formatMoney, formatPercent, formatQty, formatRatio, formatTradePrice, profitClass } from "./account_format.js";
-import { account, actualAccountExpandedDays, actualAccountExpandedPairDays, actualAccountReplayState, actualAccountScrollController } from "./account_state.js";
+import { account, accountRecordTables, actualAccountReplayState, actualAccountScrollController } from "./account_state.js";
 import { buildCumulativeRealizedByDate } from "./analytics.js";
 import { actualReplayRowSelector, bindPairReplayControls, closePairReplay, openPairReplay, pairReplayAvailable, replayEntryRef, replayExitRef, replayPanelHtml, replayPeriodClockText } from "./pair_replay.js";
 import { compareAccountSortValue } from "./sort_utils.js";
@@ -55,17 +55,37 @@ export function dailyTradeDetailsHtml(date) {
   return `<div class="account-detail-list"><div class="settings-group">${tradeRows}</div></div>`;
 }
 
-// A day's and a pair day's details open and close with the shared expand motion.
-const dailyMotion = createExpandMotion({
-  find: (date) => recordExpandBody(document.querySelector(`tr[data-daily-detail="${CSS.escape(date)}"]`)),
+// A day's and a pair day's details open and close with the shared expandable record table; closing a pair day closes a
+// replay of one of its pairs.
+export const dailyRecords = createExpandableRecords({
+  root: () => $("actualDailyBody"),
   redraw: () => renderDailyStats(currentAnalytics()),
-  reveal: actualAccountScrollController.revealFrom((date) => document.querySelector(`tr[data-daily-date="${CSS.escape(date)}"]`)),
+  revealFrom: actualAccountScrollController.revealFrom,
 });
-const pairDayMotion = createExpandMotion({
-  find: (date) => recordExpandBody(document.querySelector(`tr[data-pair-detail="${CSS.escape(date)}"]`)),
+export const pairDayRecords = createExpandableRecords({
+  root: () => $("actualPairBody"),
   redraw: () => renderPairDetails(),
-  reveal: actualAccountScrollController.revealFrom((date) => document.querySelector(`tr[data-pair-date="${CSS.escape(date)}"]`)),
+  revealFrom: actualAccountScrollController.revealFrom,
+  onToggle: (date, opening) => {
+    if (!opening && actualAccountReplayState.pair?.realized_date === date) closePairReplay();
+  },
 });
+accountRecordTables.add(dailyRecords);
+accountRecordTables.add(pairDayRecords);
+
+// The body keeps its elements across draws (morphInto), so its clicks are bound once, on the body.
+let dailyBody = null;
+function bindDailyRows(body) {
+  dailyRecords.bind(body);
+  if (dailyBody === body) return;
+  dailyBody = body;
+  body.addEventListener("click", (event) => {
+    const button = event.target.closest(".account-daily-raw-row[data-trade-id] [data-daily-action='edit']");
+    if (!button) return;
+    const trade = readTrade(String(button.closest("[data-trade-id]")?.dataset.tradeId || ""));
+    if (trade) loadTradeIntoEditor(trade);
+  });
+}
 
 export function renderDailyStats(analytics) {
   const body = $("actualDailyBody");
@@ -76,27 +96,26 @@ export function renderDailyStats(analytics) {
     return { ...item, cumulative_normal_profit: cumulative.normal_profit, cumulative_daytrade_profit: cumulative.daytrade_profit };
   }).sort((a, b) => compareAccountSortValue(a, b, account.dailySortKey, account.dailySortDirection));
   if (!body) return;
+  bindDailyRows(body);
 
   if (account.dailyAutoOpenPending && items.length) {
     const newestDate = items
       .map((item) => String(item?.date || ""))
       .filter(Boolean)
       .sort((a, b) => b.localeCompare(a))[0] || "";
-    actualAccountExpandedDays.clear();
-    if (newestDate) actualAccountExpandedDays.add(newestDate);
+    dailyRecords.clear();
+    if (newestDate) dailyRecords.openNow([newestDate]);
     account.dailyAutoOpenPending = false;
   }
 
   if (!items.length) {
-    body.innerHTML = emptyStateRowHtml(11, "尚無每日明細");
+    dailyRecords.render(body, emptyStateRowHtml(11, "尚無每日明細"));
     return;
   }
 
-  body.innerHTML = items.map((item) => {
-    const expanded = actualAccountExpandedDays.has(item.date) || dailyMotion.closing(item.date);
+  dailyRecords.render(body, items.map((item) => {
     const cumulative = { normal_profit: item.cumulative_normal_profit, daytrade_profit: item.cumulative_daytrade_profit };
-    return `
-      <tr class="account-daily-summary-row record-expand-row ${expanded ? "expanded" : ""}" data-daily-date="${escapeHtml(item.date)}">
+    const cells = `
         ${expandCellHtml(escapeHtml(item.date))}
         <td class="${profitClass(item.settlement)}">${formatMetricMoney(item.settlement)}</td>
         <td class="${profitClass(item.today_realized)}">${formatMetricMoney(item.today_realized)}</td>
@@ -107,33 +126,11 @@ export function renderDailyStats(analytics) {
         <td class="${profitClass(item.long_profit)}">${formatMetricMoney(item.long_profit)}</td>
         <td class="${profitClass(item.short_profit)}">${formatMetricMoney(item.short_profit)}</td>
         <td class="${profitClass(cumulative.normal_profit)}">${formatMetricMoney(cumulative.normal_profit)}</td>
-        <td class="${profitClass(cumulative.daytrade_profit)}">${formatMetricMoney(cumulative.daytrade_profit)}</td>
-      </tr>
-      ${expanded ? expandDetailRowHtml({ colspan: 11, className: "account-daily-detail-row", attrs: `data-daily-detail="${escapeHtml(item.date)}"`, contentHtml: dailyTradeDetailsHtml(item.date) }) : ""}
-    `;
-  }).join("");
-  dailyMotion.play();
-
-  body.querySelectorAll(".account-daily-summary-row[data-daily-date]").forEach((row) => {
-    row.addEventListener("click", () => {
-      const date = row.dataset.dailyDate || "";
-      const opening = !actualAccountExpandedDays.has(date);
-      if (!date || !dailyMotion.start(date, opening)) return;
-      if (opening) actualAccountExpandedDays.add(date);
-      else actualAccountExpandedDays.delete(date);
-      renderDailyStats(currentAnalytics());
-    });
-  });
-
-  body.querySelectorAll(".account-daily-raw-row[data-trade-id] [data-daily-action='edit']").forEach((button) => {
-    button.addEventListener("click", (event) => {
-      event.stopPropagation();
-      const row = button.closest("[data-trade-id]");
-      const id = String(row?.dataset.tradeId || "");
-      const trade = readTrade(id);
-      if (trade) loadTradeIntoEditor(trade);
-    });
-  });
+        <td class="${profitClass(cumulative.daytrade_profit)}">${formatMetricMoney(cumulative.daytrade_profit)}</td>`;
+    return dailyRecords.rowHtml(item.date, cells, { className: "account-daily-summary-row", attrs: `data-daily-date="${escapeHtml(item.date)}"` })
+      + dailyRecords.detailHtml(item.date, 11, () => dailyTradeDetailsHtml(item.date),
+        { className: "account-daily-detail-row", attrs: `data-daily-detail="${escapeHtml(item.date)}"` });
+  }).join(""));
 }
 
 export function pairPeriodText(pair) {
@@ -199,9 +196,7 @@ function pairDays(pairDayStats) {
 function pairDayRowHtml(date, { statsByDate, cumulativeByDate }) {
   const stat = statsByDate.get(date) || NO_PAIR_DAY;
   const cumulative = cumulativeByDate.get(date) || { normal_profit: 0, daytrade_profit: 0 };
-  const expanded = actualAccountExpandedPairDays.has(date) || pairDayMotion.closing(date);
-  return `
-      <tr class="account-pair-summary-row record-expand-row ${expanded ? "expanded" : ""}" data-pair-date="${escapeHtml(date)}">
+  const cells = `
         ${expandCellHtml(escapeHtml(date))}
         <td class="${profitClass(stat.total_profit)}">${formatMetricMoney(stat.total_profit)}</td>
         <td class="${profitClass(stat.daytrade_profit)}">${formatMetricMoney(stat.daytrade_profit)}</td>
@@ -209,21 +204,10 @@ function pairDayRowHtml(date, { statsByDate, cumulativeByDate }) {
         <td class="${profitClass(stat.long_profit)}">${formatMetricMoney(stat.long_profit)}</td>
         <td class="${profitClass(stat.short_profit)}">${formatMetricMoney(stat.short_profit)}</td>
         <td class="${profitClass(cumulative.normal_profit)}">${formatMetricMoney(cumulative.normal_profit)}</td>
-        <td class="${profitClass(cumulative.daytrade_profit)}">${formatMetricMoney(cumulative.daytrade_profit)}</td>
-      </tr>
-      ${expanded ? expandDetailRowHtml({ colspan: 8, className: "account-pair-detail-row", attrs: `data-pair-detail="${escapeHtml(date)}"`, contentHtml: pairRowsHtml(date) }) : ""}
-    `;
-}
-
-// Opening or closing one day; closing it closes a replay of one of its pairs.
-function togglePairDay(date) {
-  const opening = !actualAccountExpandedPairDays.has(date);
-  if (!date || !pairDayMotion.start(date, opening)) return;
-  if (!opening) {
-    actualAccountExpandedPairDays.delete(date);
-    if (actualAccountReplayState.pair?.realized_date === date) closePairReplay();
-  } else actualAccountExpandedPairDays.add(date);
-  renderPairDetails();
+        <td class="${profitClass(cumulative.daytrade_profit)}">${formatMetricMoney(cumulative.daytrade_profit)}</td>`;
+  return pairDayRecords.rowHtml(date, cells, { className: "account-pair-summary-row", attrs: `data-pair-date="${escapeHtml(date)}"` })
+    + pairDayRecords.detailHtml(date, 8, () => pairRowsHtml(date),
+      { className: "account-pair-detail-row", attrs: `data-pair-detail="${escapeHtml(date)}"` });
 }
 
 // A row click opens only a replayable pair; the button is disabled for the others.
@@ -234,36 +218,34 @@ function openRealizedPairReplay(id, { requireAvailable = false } = {}) {
   if (opened) actualAccountScrollController.openReplay(actualReplayRowSelector(pair.id, "pairs"));
 }
 
+// The body keeps its elements across draws (morphInto), so its clicks are bound once, on the body.
+let pairBody = null;
 function bindPairRows(body) {
-  body.querySelectorAll(".account-pair-summary-row[data-pair-date]").forEach((row) => {
-    row.addEventListener("click", () => togglePairDay(row.dataset.pairDate || ""));
-  });
-  body.querySelectorAll(".account-daily-pair-row[data-pair-id] [data-pair-action='replay']").forEach((button) => {
-    button.addEventListener("click", (event) => {
-      event.stopPropagation();
-      if (button.disabled) return;
-      openRealizedPairReplay(button.closest("[data-pair-id]")?.dataset.pairId);
-    });
-  });
-  body.querySelectorAll(".account-daily-pair-row[data-pair-id]").forEach((row) => {
-    row.addEventListener("click", (event) => {
-      if (event.target.closest("button")) return;
-      openRealizedPairReplay(row.dataset.pairId || "", { requireAvailable: true });
-    });
+  pairDayRecords.bind(body);
+  if (pairBody === body) return;
+  pairBody = body;
+  body.addEventListener("click", (event) => {
+    const button = event.target.closest(".account-daily-pair-row[data-pair-id] [data-pair-action='replay']");
+    if (button) {
+      if (!button.disabled) openRealizedPairReplay(button.closest("[data-pair-id]")?.dataset.pairId);
+      return;
+    }
+    if (event.target.closest("button")) return;
+    const row = event.target.closest(".account-daily-pair-row[data-pair-id]");
+    if (row) openRealizedPairReplay(row.dataset.pairId || "", { requireAvailable: true });
   });
 }
 
 export function renderPairDetails() {
   const body = $("actualPairBody");
   if (!body) return;
+  bindPairRows(body);
   const pairDayStats = Array.isArray(currentAnalytics()?.pair_days) ? currentAnalytics().pair_days : [];
   if (!pairDayStats.length) {
-    body.innerHTML = emptyStateRowHtml(8, "尚無配對明細");
+    pairDayRecords.render(body, emptyStateRowHtml(8, "尚無配對明細"));
     return;
   }
   const days = pairDays(pairDayStats);
-  body.innerHTML = days.dates.map((date) => pairDayRowHtml(date, days)).join("");
-  pairDayMotion.play();
-  bindPairRows(body);
+  pairDayRecords.render(body, days.dates.map((date) => pairDayRowHtml(date, days)).join(""));
   bindPairReplayControls();
 }

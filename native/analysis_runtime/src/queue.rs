@@ -99,6 +99,11 @@ impl TaskQueue {
         Pushed::Queued
     }
 
+    /// A task for this slot is queued and not taken yet.
+    pub fn is_waiting(&self, slot: &SlotId) -> bool {
+        self.inner.lock().unwrap().pending.contains_key(slot)
+    }
+
     /// Next task, or None after `timeout` / when closed.
     pub fn pop(&self, timeout: Duration) -> Option<Task> {
         let mut inner = self.inner.lock().unwrap();

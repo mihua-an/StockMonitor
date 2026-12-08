@@ -180,6 +180,13 @@
   contain: paint;
 }
 
+/* An expandable record table (components/expandable_records.js) keeps its scrollbar lane: opening a record can bring
+   the rows to just the viewport's height, where the scrollbar's appearing narrows the rows, the narrower detail
+   reflows past the fold or back under it, and the scrollbar flips on and off every frame. */
+[data-expandable-records="1"] > .standard-data-grid-body-scroll {
+  scrollbar-gutter: stable;
+}
+
 .standard-data-grid-body-scroll[data-standard-grid-x="hidden"] {
   overflow-x: hidden;
   overscroll-behavior-x: none;

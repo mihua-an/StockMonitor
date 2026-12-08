@@ -6,6 +6,7 @@ import { readPreference, writePreference } from "../core/preferences.js";
 import { disposeSystemSettings, initSystemSettings } from "./settings_system.js";
 import { disposeStorageSettings, initStorageSettings } from "./settings_storage.js";
 import { disposeCapitalSettings, initCapitalSettings } from "./settings_capital.js";
+import { disposeLargeOrderSettings, initLargeOrderSettings } from "./settings_large_order.js";
 import { disposeProviderSdkSettings, initProviderSdkSettings } from "./settings_provider_sdk.js";
 import { disposeBrokerConnectionSettings, initBrokerConnectionSettings } from "./settings_broker_connections.js";
 import { disposeShioajiCredentialSettings, initShioajiCredentialSettings, refreshShioajiCredentialSettings } from "./settings_shioaji_credentials.js";
@@ -17,7 +18,7 @@ let settingsInitialized = false;
 
 // ---- section navigation: one category at a time; the last one is remembered per viewer.
 const SETTINGS_SECTION_KEY = "settingsSection";
-const SETTINGS_SECTIONS = ["display", "broker", "subscription", "account", "capital", "storage", "system"];
+const SETTINGS_SECTIONS = ["display", "broker", "subscription", "account", "capital", "largeOrder", "storage", "system"];
 
 function rememberedSection() {
   const value = readPreference(SETTINGS_SECTION_KEY, { context: "settings section" });
@@ -48,6 +49,7 @@ export function initSettingsPage() {
   initSystemSettings();
   initStorageSettings();
   initCapitalSettings();
+  initLargeOrderSettings();
   initProviderSdkSettings();
   initBrokerConnectionSettings();
   initSubscriptionSettings();
@@ -63,6 +65,7 @@ export function disposeSettingsPage() {
   disposeSystemSettings();
   disposeStorageSettings();
   disposeCapitalSettings();
+  disposeLargeOrderSettings();
   disposeProviderSdkSettings();
   disposeBrokerConnectionSettings();
   disposeShioajiCredentialSettings();

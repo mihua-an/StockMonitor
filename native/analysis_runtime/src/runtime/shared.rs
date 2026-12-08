@@ -150,6 +150,9 @@ pub(crate) struct Shared {
     pub(crate) instance: String,
     pub(crate) spec: SpecIdentity,
     pub(crate) stop: AtomicBool,
+    /// Set by the stream thread once its final checkpoint's outcome is in `view.last_checkpoint`: the `stopped` report
+    /// waits for this, not for the thread to end, since the thread still frees the whole engine state after it.
+    pub(crate) stream_stopped: AtomicBool,
     pub(crate) config: RwLock<Option<Arc<ActiveConfig>>>,
     pub(crate) epoch: AtomicU64,
     pub(crate) stream_id: Mutex<String>,

@@ -51,7 +51,8 @@ impl CheckpointWriter {
                 state.busy = true;
                 job
             };
-            let (body, dir, capture_us, last) = job;
+            let (mut body, dir, capture_us, last) = job;
+            body.engine.fold_for_checkpoint();
             let info = write_body(&shared, &body, &dir, capture_us);
             *out.lock().unwrap() = Some(info.clone());
             let mut state = lock.lock().unwrap();
@@ -184,7 +185,7 @@ pub(crate) fn capture_checkpoint(shared: &Shared, local: &Local) -> Option<(pers
     }
     let body = persist::Body {
         schema: persist::SCHEMA.into(), durable_stream_id: stream_id, projection_epoch: local.projection_epoch,
-        cursor: local.cursor.cursor, written_at_ns: now_ns(), engine: local.engine.checkpoint_view(),
+        cursor: local.cursor.cursor, written_at_ns: now_ns(), engine: local.engine.checkpoint_capture(),
         features: local.features.image(),
         config_label: persist::config_label(&local.engine, &local.voided), paper: local.paper.checkpoint(),
     };

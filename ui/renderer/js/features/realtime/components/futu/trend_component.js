@@ -226,7 +226,7 @@ export class MoomooTrendComponent extends MoomooFocusedComponent{
     // the cumulative session total shared with the Futu order-book header.
     const totalVolume=window?window.figures.volume:header?.stockInfo?.totalVolume;
     const high=window?window.figures.high:header?.stockInfo?.high,low=window?window.figures.low:header?.stockInfo?.low;
-    const open=window?usShownOpen(this.usSession(),header?.stockInfo?.open):header?.stockInfo?.open,avg=window?window.figures.average:p?.avg,amplitude=window?window.amplitude:p?.amplitude;
+    const open=window?usShownOpen(this.usSession(),header?.stockInfo?.open):header?.stockInfo?.open,avg=window?window.figures.average:usWindowFigures(this.lastRows).average,amplitude=window?window.amplitude:p?.amplitude;
     const metricValues={
       prev:price(prev),open:price(open),high:price(high),low:price(low),avg:price(avg),
       "change-pct":pct===null?"--":`${Math.abs(pct).toFixed(2)}%`,
@@ -246,8 +246,10 @@ export class MoomooTrendComponent extends MoomooFocusedComponent{
   draw(rows,code){
     const p=focusedProduct(code);
     const crypto=isCryptoCode(code);
-    // A tab's 均價 is one running line over its window; crypto trades 24 hours and is one line all day.
-    const points=futuTrendPoints(crypto?rows:withWindowAverage(rows));
+    // A tab's 均價 is one running line over its window's prints (amount over volume); crypto trades 24 hours and its
+    // window is the whole New York date. Futu sends no average for crypto, and its quote's turnover counts a
+    // different day, so the minutes' own amounts are the only source.
+    const points=futuTrendPoints(withWindowAverage(rows));
     const session=crypto?"full":this.activeSession;
     const window=this.windowFigures(p?.prev??null);
     const fallbackRead=futuReadModel({code,trend:rows},{quote:p||{},overrides:{trend:points}});

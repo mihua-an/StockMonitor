@@ -16,6 +16,26 @@ use market_runtime::calendar;
 use super::{shared::*, inference_runtime::*, checkpoint_service::*, replay_runtime::*, ingest::*, stream_runtime::*};
 
 #[test]
+fn the_stop_report_waits_for_the_recorded_checkpoint_not_the_threads_end() {
+    // The stream thread says so once its final checkpoint is recorded, then spends long freeing its state: the
+    // report is clean as soon as it said so, though the thread is still running.
+    let shared = test_shared();
+    let s = shared.clone();
+    let (release, hold) = std::sync::mpsc::channel::<()>();
+    let stream = thread::spawn(move || {
+        s.stream_stopped.store(true, Ordering::Release);
+        let _ = hold.recv();
+    });
+    assert!(super::startup::await_stream_stopped(&shared, Instant::now() + Duration::from_secs(5)));
+    assert!(!stream.is_finished(), "the thread is still freeing its state");
+    release.send(()).unwrap();
+    stream.join().unwrap();
+    // A thread that never recorded it (stuck, or panicked) is not clean at the deadline.
+    let silent = test_shared();
+    assert!(!super::startup::await_stream_stopped(&silent, Instant::now() + Duration::from_millis(50)));
+}
+
+#[test]
 fn a_broken_durable_batch_container_is_a_contract_violation() {
     // `events` that is not a list must not read as an empty batch that moves the head past the cursor.
     let ok = durable_batch_container(&mut json!({"to_sequence": 100, "events": [{"a": 1}], "replay": true}));
@@ -105,7 +125,7 @@ fn inference_results_are_never_dropped_and_the_newest_of_a_slot_wins() {
 
 fn test_shared() -> Arc<Shared> {
     Arc::new(Shared {
-        instance: "test".into(), spec: SpecIdentity::of(&json!({})), stop: AtomicBool::new(false),
+        instance: "test".into(), spec: SpecIdentity::of(&json!({})), stop: AtomicBool::new(false), stream_stopped: AtomicBool::new(false),
         config: RwLock::new(None), epoch: AtomicU64::new(0), stream_id: Mutex::new(String::new()), queue: TaskQueue::new(1),
         results: ResultOutbox::default(), signals_health: Mutex::new(json!({})), counters: Counters::default(), view: Mutex::new(StreamView::default()),
         reload: AtomicBool::new(false), reschedule: AtomicBool::new(false), ready_said: AtomicBool::new(false), capture: Mutex::new(None),
@@ -151,7 +171,7 @@ fn the_feature_capture_takes_effect_with_the_first_config_only() {
 
 fn test_local(shared: &Arc<Shared>) -> Local {
     Local {
-        cursor: DurableCursor::default(), features: FeatureStore::default(), engine: engine::Engine::default(),
+        cursor: DurableCursor::default(), features: FeatureStore::default(), pending_inference: Default::default(), engine: engine::Engine::default(),
         projection_epoch: 1, need_full_publish: false, last_publish: Instant::now(), last_status: Instant::now(),
         last_checkpoint: Instant::now(), last_rules_check: Instant::now(), rules_stamp: None, rule_problems: Vec::new(),
         checkpoint_info: json!({}), checkpoints: CheckpointWriter::start(shared.clone()), replaying: false,
@@ -168,9 +188,11 @@ fn test_local(shared: &Arc<Shared>) -> Local {
 /// committing its line count and content hash). Returns what `replay.prepare` names it by.
 fn write_recording(dir: &std::path::Path, n: u64) -> Value {
     std::fs::create_dir_all(dir).unwrap();
+    // The day's reference price comes first (the provider sends it before the open): the large-order cutoff follows it.
     let price = |i: u64| 1_000_000 + [0, 12_000, 24_000, 12_000][(i / 60 % 4) as usize] + (i % 9) as i64 * 500;
-    let text: String = (0..n).map(|i| serde_json::to_string(&crate::accum::tests::trade_at(i + 1, 540 + (i / 60) as i32, (i % 60) as i32,
-        price(i), 1.0 + (i % 7) as f64 * 40.0, if i % 2 == 0 { 1 } else { -1 })).unwrap() + "\n").collect();
+    let reference = serde_json::to_string(&crate::accum::tests::reference_at(1, 1_000_000)).unwrap() + "\n";
+    let text: String = reference + &(1..n).map(|i| serde_json::to_string(&crate::accum::tests::trade_at(i + 1, 540 + (i / 60) as i32, (i % 60) as i32,
+        price(i), 1.0 + (i % 7) as f64 * 40.0, if i % 2 == 0 { 1 } else { -1 })).unwrap() + "\n").collect::<String>();
     let mut hash: u64 = 0xcbf29ce484222325;
     for byte in text.as_bytes() {
         hash ^= *byte as u64;
@@ -298,7 +320,7 @@ fn every_position_of_a_built_timeline_reads_back_as_the_day_analysed_step_by_ste
 fn timeline_build_probe() {
     let path = std::env::var("PROBE_EVENTS").expect("PROBE_EVENTS names a recorded events.jsonl");
     let shared = Arc::new(Shared {
-        instance: "probe".into(), spec: super::startup::feature_spec(), stop: AtomicBool::new(false),
+        instance: "probe".into(), spec: super::startup::feature_spec(), stop: AtomicBool::new(false), stream_stopped: AtomicBool::new(false),
         config: RwLock::new(None), epoch: AtomicU64::new(0), stream_id: Mutex::new(String::new()), queue: TaskQueue::new(1),
         results: ResultOutbox::default(), signals_health: Mutex::new(json!({})), counters: Counters::default(), view: Mutex::new(StreamView::default()),
         reload: AtomicBool::new(false), reschedule: AtomicBool::new(false), ready_said: AtomicBool::new(false), capture: Mutex::new(None),
@@ -1018,4 +1040,38 @@ fn an_odd_lot_event_is_read_by_the_paper_desk_alone_and_passes_the_cursor() {
     assert!(touched.is_empty() && local.engine.instruments.is_empty(), "nothing analysed");
     assert_eq!(local.paper.applied, 7, "the paper desk read it");
     assert_eq!(local.engine.cursor, 7, "and the durable position moved past it");
+}
+
+#[test]
+fn a_key_whose_slot_still_waits_is_kept_pending_and_its_features_go_out_once_taken() {
+    // Every input batch computed the full feature row of every touched key only for the queue to replace the task
+    // still waiting for the worker. A waiting slot now keeps the key pending; the row is computed when it can go out.
+    let shared = test_shared();
+    shared.queue.set_capacity(8);
+    let started = AtomicBool::new(true);
+    apply_config(&shared, json!({"type": "config", "config_version": 1, "horizon_authority_version": 1, "allowed_minutes": [3],
+        "slots": [{"horizon_minutes": 3, "direction": "up"}], "test_only_predictor": true,
+        "queue_capacity": 8, "workers": 1, "task_ttl_ms": 60000}), &started).unwrap();
+    let mut store = FeatureStore::default();
+    let trade = |seq: u64, minute: i32| -> MarketEvent { serde_json::from_value(json!({
+        "schema_version": EVENT_SCHEMA_VERSION, "durable_sequence": seq, "symbol": "shioaji:STK:A", "provider": "shioaji",
+        "market": "STK", "code": "A", "session": "DAY", "trading_date": "2026-09-29", "generation": 1, "sequence": seq,
+        "exchange_ts_ns": seq as i64 * 1_000_000_000,
+        "payload": {"kind": "trade", "price": 1_000_000, "volume": 1, "total_volume": 1, "side": 1, "trade_id": "", "minute": minute,
+                    "open": 1_000_000, "high": 1_000_000, "low": 1_000_000, "average": 1_000_000, "total_amount": 0.0, "amount": 1000.0}})).unwrap() };
+    for (i, minute) in (540..547).enumerate() {
+        store.fold(&trade(i as u64 + 1, minute));
+    }
+    let key = features::KeyId { source: "shioaji".into(), market: "STK".into(), trading_date: "2026-09-29".into(), session: "DAY".into(), code: "A".into() };
+    assert!(store.is_warm(&key));
+    assert!(schedule(&shared, &store, &key), "a free slot takes the task: the key is done");
+    assert_eq!(shared.queue.counts().depth, 1);
+    let first = shared.queue.pop(Duration::from_millis(10)).unwrap();
+    shared.queue.push(first.clone());
+    store.fold(&trade(20, 547));
+    assert!(!schedule(&shared, &store, &key), "the slot's task still waits: the key stays pending");
+    assert_eq!(shared.queue.pop(Duration::from_millis(10)).unwrap().input_watermark, first.input_watermark,
+               "the waiting task was not replaced");
+    assert!(schedule(&shared, &store, &key), "once taken, the newest features go out");
+    assert!(shared.queue.pop(Duration::from_millis(10)).unwrap().input_watermark > first.input_watermark);
 }

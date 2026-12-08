@@ -7,7 +7,7 @@
 //! Unknown volume is never zero: a minute nobody observed is MISSING, not a no-trade minute.
 
 use market_runtime::calendar::{CalKey, Calendar};
-use crate::rules::RuleSet;
+use crate::rules::{reaches, RuleSet};
 use market_runtime::event::{minute_timestamp, partition_local_minute, MarketEvent, Payload};
 use market_runtime::state::Reference;
 use serde::{Deserialize, Serialize};
@@ -229,7 +229,7 @@ pub struct CTrade {
     pub method: u8,
     pub id: String,
     pub large: Option<bool>,
-    /// Why it is large: bit 1 = single-print volume, bit 2 = accumulated attack impact.
+    /// Why it is large: LARGE_BY_VOLUME (the print alone), LARGE_BY_EPISODE (its attack in total).
     pub large_reason: u8,
     /// The attack episode the print belongs to (0 = none / unknown side).
     pub episode: u64,
@@ -266,16 +266,14 @@ impl CTrade {
     }
 }
 
+/// The print alone reached the rule's cutoff.
 pub const LARGE_BY_VOLUME: u8 = 1;
-pub const LARGE_BY_IMPACT: u8 = 2;
-/// The attack the print belongs to reached the rule's threshold in total (e.g. 5 x 80 lots against 100 lots).
+/// The attack the print belongs to reached the rule's cutoff in total (e.g. 5 x 80 lots against 100 lots).
 pub const LARGE_BY_EPISODE: u8 = 4;
 /// An attack is bounded in time as well as by its gaps: a large order split into child orders completes in
 /// seconds; without a cap a busy stock's continuous small buying could chain into one "attack".
 pub const EPISODE_MAX_MS_DEFAULT: i64 = 3000;
-/// Impact needs the attack to reach this fraction of the size threshold too (see FlowRule::impact_min_fraction).
-pub const IMPACT_MIN_FRACTION_DEFAULT: f64 = 0.5;
-/// Smallest print (as a fraction of the size threshold) an attack's verdict applies to (FlowRule::member_min_fraction).
+/// Smallest print (as a fraction of the cutoff) an attack counts and shares its verdict with (FlowRule::member_min_fraction).
 pub const MEMBER_MIN_FRACTION_DEFAULT: f64 = 0.1;
 /// Prints remembered per attack for the retroactive mark (an attack longer than this is not a split order).
 const EPISODE_MEMBERS_MAX: usize = 256;
@@ -292,25 +290,20 @@ pub struct BookTop {
     pub ask_volume: f64,
 }
 
-/// One same-side attack (legacy LargeOrderPolicy episode): the opposite best liquidity it encountered and the
-/// volume it consumed.
+/// One same-side attack: consecutive prints of one side that one split order is made of.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 pub struct Episode {
     pub id: u64,
     pub side: i8,
     pub last_ts: i64,
+    /// The best opposite price the attack has reached (the ask for a buyer's attack).
     pub best_price: Option<i64>,
-    pub encountered: f64,
-    pub consumed: f64,
-    /// The order book the episode last accounted for: a print without a newer book says nothing about
-    /// replenishment (the same queue must not be counted twice).
-    pub book_ts: i64,
     pub started_ts: i64,
     /// Once the attack qualifies, every print in it is large -- earlier ones included (one attack is one order).
     pub large: bool,
     /// (minute, durable sequence) of the attack's prints big enough to share its verdict, for the retroactive mark.
     pub members: Vec<(i32, u64)>,
-    /// Volume of those prints: what the attack's total is held to the size threshold with.
+    /// Size of those prints, in the rule's cutoff unit (FlowRule::size): what the attack's total is held to it with.
     pub qualified: f64,
 }
 
@@ -1095,13 +1088,20 @@ impl Instrument {
 
     /// The checkpoint form: every minute's prints folded into its aggregate, so a restore resumes exactly the
     /// aggregates without carrying every individual print.
+    #[cfg(test)]
     pub fn checkpoint_view(&self) -> Instrument {
         let mut out = self.clone();
-        for m in out.minutes.values_mut().map(Arc::make_mut) {
+        out.fold_for_checkpoint();
+        out
+    }
+
+    /// Fold a captured copy into the checkpoint form. The copy shares its minutes with the live state (Arc), so the
+    /// fold copies each minute it touches; done on the checkpoint writer's thread, not the stream's.
+    pub fn fold_for_checkpoint(&mut self) {
+        for m in self.minutes.values_mut().filter(|m| !m.ticks.is_empty()).map(Arc::make_mut) {
             m.fold_ticks();
         }
-        out.ticks_kept = 0;
-        out
+        self.ticks_kept = 0;
     }
 
     /// At the per-instrument print cap, fold every earlier minute's prints into its aggregate (the checkpoint form)
@@ -1179,30 +1179,29 @@ impl Instrument {
         }
     }
 
-    /// Large/small for one print, causal (prints in durable order), the legacy LargeOrderPolicy semantics:
-    /// large when the print alone reaches the rule threshold, OR when the same-side attack it belongs to has
-    /// consumed at least `impact_ratio` of the opposite best-level liquidity it encountered. None when no rule
-    /// applies to the instrument (never a guessed threshold).
+    /// Large/small for one print, causal (prints in durable order): large when the print alone reaches the rule's
+    /// cutoff, OR when the same-side attack it belongs to reaches it in total. None when no rule applies to the
+    /// instrument, or the rule's cutoff needs a reference price the instrument does not have yet (never a guess).
     ///
-    /// Classification is per ATTACK, not per print: when an attack qualifies (a print alone reaches the threshold,
-    /// the attack's total reaches it, or it consumed `impact_ratio` of the opposite best liquidity it met), every
-    /// print of that attack is large -- the earlier ones are re-marked (returned in the last element for the
-    /// caller to apply). Five consecutive 80-lot buys are one 400-lot order, not three small prints and two large.
+    /// Classification is per ATTACK, not per print: when an attack qualifies (a print alone reaches the cutoff or
+    /// the attack's total does), every member of that attack is large -- the earlier ones are re-marked (returned
+    /// in the last element for the caller to apply). Five consecutive 80-lot buys are one 400-lot order, not three
+    /// small prints and two large.
     fn classify(&mut self, rules: &RuleSet, price: i64, volume: Volume, side: i8, ts: i64, minute: i32, seq: u64)
         -> (Option<bool>, u8, u64, Vec<(i32, u64)>) {
         let Some(rule) = rules.flow_rule(&self.id.source, &self.id.market, &self.id.code).cloned() else { return (None, 0, 0, Vec::new()) };
-        let mut reason = if rule.is_large(price, volume) { LARGE_BY_VOLUME } else { 0 };
+        let Some(cutoff) = rule.cutoff(self.price.reference.comparison_price()) else { return (None, 0, 0, Vec::new()) };
+        let size = rule.size(price, volume);
+        let mut reason = if reaches(size, cutoff) { LARGE_BY_VOLUME } else { 0 };
         let mut episode_id = 0;
         let mut retro = Vec::new();
-        if side != 0 {
-            let top = self.price.book_top.filter(|b| b.ts <= ts);
-            let top_ts = top.map(|b| b.ts).unwrap_or(0);
-            let (best_price, best_volume) = match (side, top) {
-                (1, Some(b)) if b.ask > 0 => (Some(b.ask), vol::positive(b.ask_volume)),
-                (-1, Some(b)) if b.bid > 0 => (Some(b.bid), vol::positive(b.bid_volume)),
-                _ => (None, None),
+        if let (true, Some(gap_ms)) = (side != 0, rule.episode_gap_ms) {
+            let best_price = match (side, self.price.book_top.filter(|b| b.ts <= ts)) {
+                (1, Some(b)) if b.ask > 0 => Some(b.ask),
+                (-1, Some(b)) if b.bid > 0 => Some(b.bid),
+                _ => None,
             };
-            let gap_ns = rule.episode_gap_ms.unwrap_or(1500).max(1) * 1_000_000;
+            let gap_ns = gap_ms.max(1) * 1_000_000;
             let ep = &mut self.flow.episode;
             let retreated = match (ep.best_price, best_price) {
                 (Some(prior), Some(now)) => (side == 1 && now < prior) || (side == -1 && now > prior),
@@ -1215,53 +1214,28 @@ impl Instrument {
             let same = ep.id > 0 && ep.side == side && (ts - ep.last_ts).abs() <= gap_ns && !retreated
                 && ts.max(ep.last_ts) - ep.started_ts.min(ts) <= max_ns && ep.members.len() < EPISODE_MEMBERS_MAX;
             if !same {
-                *ep = Episode { id: self.flow.next_episode, side, last_ts: ts, best_price, encountered: best_volume.unwrap_or(0.0), consumed: 0.0,
-                    book_ts: top_ts, started_ts: ts, large: false, members: Vec::new(), qualified: 0.0 };
+                *ep = Episode { id: self.flow.next_episode, side, last_ts: ts, best_price, started_ts: ts, large: false,
+                    members: Vec::new(), qualified: 0.0 };
                 self.flow.next_episode += 1;
-            } else if top_ts <= ep.book_ts {
-                // No newer book since the last print of this attack: nothing new was encountered.
-            } else if let (Some(now), Some(prior)) = (best_price, ep.best_price) {
-                ep.book_ts = top_ts;
-                if now != prior {
-                    // Swept to a new best level: that level's queue is encountered once.
-                    ep.encountered += best_volume.unwrap_or(0.0);
-                    ep.best_price = Some(now);
-                } else if let Some(v) = best_volume {
-                    // Same level: only liquidity replenished beyond what should remain is added.
-                    let remaining = (ep.encountered - ep.consumed).max(0.0);
-                    if vol::gt(v, remaining) {
-                        ep.encountered += v - remaining;
-                    }
-                }
-            } else if ep.best_price.is_none() {
-                ep.book_ts = top_ts;
+            } else if best_price.is_some() {
+                // The level the attack has reached: a later best price behind it ends the attack (`retreated`).
                 ep.best_price = best_price;
-                ep.encountered += best_volume.unwrap_or(0.0);
             }
-            // Every print consumes liquidity (impact), but only a print of real size is part of a split large order.
+            // Only a print of real size is part of a split large order.
             let member_fraction = rule.member_min_fraction.unwrap_or(MEMBER_MIN_FRACTION_DEFAULT).clamp(0.0, 1.0);
-            let member = member_fraction <= 0.0 || rule.is_large(price, volume / member_fraction);
-            ep.consumed += volume;
+            let member = reaches(size, cutoff * member_fraction);
             if member {
-                ep.qualified += volume;
+                ep.qualified += size;
             }
             ep.last_ts = ep.last_ts.max(ts);
             ep.started_ts = ep.started_ts.min(ts);
             episode_id = ep.id;
-            if let Some(ratio) = rule.impact_ratio {
-                let fraction = rule.impact_min_fraction.unwrap_or(IMPACT_MIN_FRACTION_DEFAULT).clamp(0.0, 1.0);
-                let floor_met = fraction <= 0.0 || rule.is_large(price, ep.qualified / fraction);
-                if floor_met && vol::positive(ep.encountered).is_some() && !vol::lt(ep.consumed / ep.encountered, ratio) {
-                    reason |= LARGE_BY_IMPACT;
-                }
-                // The attack's total against the same threshold a single print is held to (only with the
-                // accumulation rule configured; a plain per-print rule stays per print).
-                if member && ep.members.len() >= 1 && rule.is_large(price, ep.qualified) {
-                    reason |= LARGE_BY_EPISODE;
-                }
+            // The attack's total against the same cutoff a single print is held to.
+            if member && ep.members.len() >= 1 && reaches(ep.qualified, cutoff) {
+                reason |= LARGE_BY_EPISODE;
             }
             if reason != 0 && !ep.large {
-                // The attack qualifies (possibly on a small print's impact): its earlier sized prints become large.
+                // The attack qualifies: its earlier members become large.
                 ep.large = true;
                 retro = ep.members.clone();
             }
@@ -1785,8 +1759,8 @@ pub mod tests {
 
     pub fn rules() -> RuleSet {
         RuleSet { flow: vec![FlowRule { rule_id: "tw-100".into(), matcher: Match { source: Some("shioaji".into()), market: Some("STK".into()), code: None },
-            threshold_type: "volume".into(), threshold: 100.0, unit: "lot".into(), unit_size: 1000.0, multiplier: 1.0, currency: "TWD".into(),
-            impact_ratio: Some(0.30), episode_gap_ms: Some(1500), episode_max_ms: None, impact_min_fraction: None, member_min_fraction: None }],
+            threshold_type: "volume".into(), threshold: Some(100.0), unit: "lot".into(), unit_size: 1000.0, multiplier: 1.0, currency: "TWD".into(),
+            price_points: Vec::new(), episode_gap_ms: Some(1500), episode_max_ms: None, member_min_fraction: None }],
             side_inference: "quote_rule".into(), flow_revision: Some(1), ..Default::default() }
     }
 
@@ -1912,9 +1886,9 @@ pub mod tests {
     }
 
     #[test]
-    fn impact_against_a_thin_book_needs_a_real_size_too() {
-        // Best ask only 2 lots: a 1-lot buy "consumes 50%" of it. That is not a large order -- impact only lowers the
-        // bar to half the threshold (50 lots), it never replaces size.
+    fn taking_much_of_the_book_is_not_a_large_order_below_the_cutoff() {
+        // A large order is money spent (user 12-03), not a share of the queue: 60 lots that take 40% of a 150-lot ask
+        // and 1-lot buys against a 2-lot ask stay small against a 100-lot cutoff.
         let cal = Calendar::default();
         let r = rules();
         let mut inst = opened(&cal, &r);
@@ -1923,15 +1897,13 @@ pub mod tests {
             inst.apply(&cal, &r, &with_ms(trade_at(seq, 600, 1, 1_000_000, 1, 1), i as i64 * 200));
         }
         assert!(inst.minutes[&600].ticks.iter().all(|t| t.large == Some(false)), "1-lot prints against a thin book stay small");
-        // 60 lots that sweep >= 30% of a 150-lot ask: half the threshold AND a real impact -> large.
         let mut inst = opened(&cal, &r);
         inst.apply(&cal, &r, &book_at(1, 601, 0, (999_000, 150), (1_000_000, 150)));
         for (i, seq) in (2..=4).enumerate() {
             inst.apply(&cal, &r, &with_ms(trade_at(seq, 601, 1, 1_000_000, 20, 1), i as i64 * 200));
         }
         let t = &inst.minutes[&601].ticks;
-        assert!(t.iter().all(|x| x.large == Some(true)), "60 lots taking 40% of the ask is one large attack");
-        assert!(t.iter().any(|x| x.large_reason & LARGE_BY_IMPACT != 0));
+        assert!(t.iter().all(|x| x.large == Some(false) && x.large_reason == 0), "60 lots taking 40% of the ask: small");
     }
 
     #[test]
@@ -2383,8 +2355,8 @@ pub mod tests {
         assert_eq!(ticks[1].large, Some(false));
 
         // An attack: buys of 80 lots every 300 ms into a 1000-lot ask. None is large alone, but the attack is one
-        // order: once it qualifies (its total reaches 100 lots at the 2nd print, 30% impact at the 4th) EVERY print
-        // of it is large -- the first one included, retroactively.
+        // order: once it qualifies (its total reaches 100 lots at the 2nd print) EVERY print of it is large -- the
+        // first one included, retroactively.
         let mut inst = opened(&cal, &r);
         inst.apply(&cal, &r, &book_at(1, 600, 0, (999_000, 50), (1_000_000, 1000)));
         for (i, seq) in (2..=6).enumerate() {
@@ -2395,7 +2367,6 @@ pub mod tests {
         let now = inst.minutes[&600].ticks.clone();
         assert_eq!(now.iter().map(|x| x.large).collect::<Vec<_>>(), vec![Some(true); 5], "one attack, one classification");
         assert_ne!(now[1].large_reason & LARGE_BY_EPISODE, 0, "the 2nd print brought the attack to 160 >= 100 lots");
-        assert_ne!(now[3].large_reason & LARGE_BY_IMPACT, 0, "the 4th consumed 320 of 1000 (>= 30%)");
         assert_ne!(now[0].large_reason & LARGE_BY_EPISODE, 0, "the 1st is re-marked when the attack qualifies");
 
         // Out-of-order arrival (the 5th print stamped between the 1st and 2nd): still the
@@ -2419,7 +2390,7 @@ pub mod tests {
         let (flow, _, _) = inst.flow_wire(&cal, &r, ts(601, 0), None, None, None);
         let listed: Vec<u64> = flow["largeOrders"].as_array().unwrap().iter().map(|x| x["durable_sequence"].as_u64().unwrap()).collect();
         assert_eq!(listed, vec![6, 5, 4, 3, 2]);
-        assert_eq!(flow["largeOrders"][0]["large_reason"], "EPISODE+IMPACT");
+        assert_eq!(flow["largeOrders"][0]["large_reason"], "EPISODE");
         assert_eq!(flow["cumulative"]["large"]["buy"], 400, "the flow totals follow the per-attack classification");
         assert_eq!(flow["cumulative"]["small"]["buy"], 80, "the lone 80-lot print after the pause stays small");
     }
@@ -2529,7 +2500,7 @@ pub mod tests {
         let mut r = rules();
         let base = r.flow[0].clone();
         r.flow.push(FlowRule { rule_id: "fut-1".into(), matcher: Match { source: Some("shioaji".into()), market: Some("FUT".into()), code: None },
-            threshold: 1.0, impact_ratio: None, episode_gap_ms: None, ..base });
+            threshold: Some(1.0), episode_gap_ms: None, ..base });
         r
     }
 
@@ -3174,13 +3145,48 @@ pub mod tests {
     #[test]
     fn thresholds_hold_at_the_boundary_for_decimal_volumes() {
         let mut rule = rules().flow[0].clone();
-        rule.threshold = 0.3;
-        assert!(rule.is_large(1_000_000, 0.1 + 0.2), "0.30000000000000004 and 0.3 are the same size");
-        assert!(rule.is_large(1_000_000, 0.3));
-        assert!(!rule.is_large(1_000_000, 0.29));
-        rule.threshold = 100.0;
-        assert!(rule.is_large(1_000_000, 100.0));
-        assert!(!rule.is_large(1_000_000, 99.99));
+        let large = |rule: &FlowRule, volume: f64| reaches(rule.size(1_000_000, volume), rule.cutoff(None).unwrap());
+        rule.threshold = Some(0.3);
+        assert!(large(&rule, 0.1 + 0.2), "0.30000000000000004 and 0.3 are the same size");
+        assert!(large(&rule, 0.3));
+        assert!(!large(&rule, 0.29));
+        rule.threshold = Some(100.0);
+        assert!(large(&rule, 100.0));
+        assert!(!large(&rule, 99.99));
+    }
+
+    #[test]
+    fn an_amount_by_price_rule_holds_prints_to_the_money_the_reference_price_calls_for() {
+        // 50萬 at 10 元, 15 lots at 50 元, 10 lots at 100 元, 5 lots at 2,250 元 (user 12-04); an attack's member is
+        // at least half the cutoff.
+        let cal = Calendar::default();
+        let mut r = rules();
+        r.flow[0] = serde_json::from_value(json!({"rule_id": "tw-curve", "match": {"source": "shioaji", "market": "STK"},
+            "threshold_type": "amount_by_price",
+            "price_points": [{"price": 10.0, "amount": 500_000.0}, {"price": 50.0, "amount": 750_000.0},
+                             {"price": 100.0, "amount": 1_000_000.0}, {"price": 2250.0, "amount": 11_250_000.0}],
+            "unit": "lot", "unit_size": 1000, "currency": "TWD", "episode_gap_ms": 1500, "member_min_fraction": 0.5})).unwrap();
+        let price = 22_500_000; // 2,250 元
+        let mut inst = Instrument::new(id());
+        inst.apply(&cal, &r, &trade_at(0, 540, 0, price, 1, 0));
+        inst.apply(&cal, &r, &trade_at(1, 600, 1, price, 9, 1));
+        assert_eq!(inst.minutes[&600].ticks[0].large, None, "no reference price yet: not classified, never a guessed cutoff");
+        inst.apply(&cal, &r, &reference_at(2, price));
+        inst.apply(&cal, &r, &trade_at(3, 601, 1, price, 5, 1));
+        inst.apply(&cal, &r, &trade_at(4, 601, 10, price, 4, -1));
+        let t = &inst.minutes[&601].ticks;
+        assert_eq!((t[0].large, t[0].large_reason), (Some(true), LARGE_BY_VOLUME), "5 lots of a 2,250 元 share: 1,125萬");
+        assert_eq!(t[1].large, Some(false), "4 lots: 900萬");
+        // A split order: 3 + 3 lots (each at least half of 5) total 6 lots -> both large; a 1-lot print in between
+        // is somebody else's and never joins.
+        for (i, (seq, lots)) in [(5, 3), (6, 1), (7, 3)].into_iter().enumerate() {
+            inst.apply(&cal, &r, &with_ms(trade_at(seq, 602, 1, price, lots, 1), i as i64 * 200));
+        }
+        let t = &inst.minutes[&602].ticks;
+        assert_eq!(t.iter().map(|x| x.large).collect::<Vec<_>>(), vec![Some(true), Some(false), Some(true)]);
+        assert_ne!(t[0].large_reason & LARGE_BY_EPISODE, 0, "the first 3 lots are re-marked when the attack reaches 6");
+        let (flow, _, _) = inst.flow_wire(&cal, &r, ts(603, 0), None, None, None);
+        assert!((flow["thresholds"]["cutoff"].as_f64().unwrap() - 11_250_000.0).abs() < 1e-3, "{}", flow["thresholds"]);
     }
 
     #[test]

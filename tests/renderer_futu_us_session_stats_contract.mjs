@@ -57,4 +57,10 @@ for (const [phase, shown] of [["pre", null], ["regular", 100], ["after", 100], [
 }
 assert.equal(usShownOpen({ phase: "regular" }, null), null, "not known yet");
 assert.equal(usShownOpen(null, 100), null, "before A has said");
+// Crypto (12-05 CC.BTCUSD): Futu sends no average, so its 均價 line and 資訊列 均價 come from the New York date's own
+// minutes too; reading the provider average left the line empty except for minutes seen live.
+const { readFileSync } = await import("node:fs");
+const trendSource = readFileSync(new URL("../ui/renderer/js/features/realtime/components/futu/trend_component.js", import.meta.url), "utf8");
+assert.match(trendSource, /futuTrendPoints\(withWindowAverage\(rows\)\)/, "every Futu trend, crypto included, draws the window's own average");
+assert.doesNotMatch(trendSource, /p\?\.avg\b/, "the 資訊列 均價 never reads the quote's average");
 console.log("renderer futu us session stats contract passed");

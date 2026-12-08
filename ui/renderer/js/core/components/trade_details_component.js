@@ -5,8 +5,8 @@ import { CleanupBag } from "../cleanup_bag.js";
 import { byRole as role } from "../utility.js";
 import { morphInto } from "../dom_morph.js";
 import { PAPER_LEDGER_REALIZED_COLUMNS } from "../column_schemas.js";
-import { destroyStandardDataGrid, recordExpandBody, upgradeStandardDataGrid } from "../data_grid.js";
-import { createExpandMotion } from "../expand_motion.js";
+import { destroyStandardDataGrid, upgradeStandardDataGrid } from "../data_grid.js";
+import { createExpandableRecords } from "./expandable_records.js";
 import { syncSegmented } from "../settings_ui.js";
 import { mountShell } from "../component_shell.js";
 import { titleBarMarkup } from "./title_bar.js";
@@ -43,8 +43,7 @@ export class TradeDetailsComponent {
     this.context = null;
     this.cleanup = new CleanupBag("trade details");
     this.vm = {};
-    this.open = new Set();
-    this.motion = null;
+    this.records = null;
     this.dateMenu = null;
   }
 
@@ -53,10 +52,14 @@ export class TradeDetailsComponent {
     this.context = context;
     mountShell(host, shell(), { hydrate });
     upgradeStandardDataGrid(role(host, "trade-scroll"), { x: "hidden", width: "fill" });
-    // A row's detail opens and closes with the shared motion; a closed one is drawn again without it.
-    this.motion = createExpandMotion({
-      find: (key) => recordExpandBody(this.host?.querySelector(`tr[data-detail-key="${CSS.escape(key)}"]`)),
+    // An expandable record table; opening a row also replays its trade.
+    this.records = createExpandableRecords({
+      root: () => this.host,
       redraw: () => this._renderRows(),
+      onToggle: (key, opening) => {
+        const item = opening ? (this.vm?.rows || []).find((row) => keyOf(row) === key) : null;
+        if (item) this.context?.services?.tradeDetails?.onRowSelect?.(item);
+      },
     });
     this._bind(host);
     const refresh = () => context?.dataSource?.invalidate("tradeDetails", {
@@ -75,10 +78,7 @@ export class TradeDetailsComponent {
       const button = event.target.closest("[data-trade-scope]");
       if (button && button.dataset.tradeScope !== this.vm?.scope) service()?.onScopeChange?.(button.dataset.tradeScope);
     });
-    on(role(host, "trade-body"), "click", (event) => {
-      const row = event.target.closest("tr[data-row-key]");
-      if (row) this._toggle(row.dataset.rowKey);
-    });
+    this.cleanup.push(this.records.bind(role(host, "trade-body")));
     // The card clips what it holds, so the open menu goes to <body>; its nodes are kept here.
     const picker = role(host, "trade-date-picker"), list = role(host, "trade-date-list"), label = role(host, "trade-date-label");
     const menu = bindDateMenu({
@@ -87,16 +87,6 @@ export class TradeDetailsComponent {
     });
     this.dateMenu = { list, label, reposition: menu.reposition };
     this.cleanup.push(() => menu.destroy(), () => { this.dateMenu = null; });
-  }
-
-  // Opening a row also replays its trade; a click while it moves is ignored (expand_motion.js).
-  _toggle(key) {
-    const opening = !this.open.has(key);
-    if (!this.motion.start(key, opening)) return;
-    if (opening) this.open.add(key); else this.open.delete(key);
-    this._renderRows();
-    const item = opening ? (this.vm?.rows || []).find((row) => keyOf(row) === key) : null;
-    if (item) this.context?.services?.tradeDetails?.onRowSelect?.(item);
   }
 
   _renderHead() {
@@ -120,17 +110,13 @@ export class TradeDetailsComponent {
     const body = role(this.host, "trade-body");
     if (!body) return;
     if (!rows.length) {
-      morphInto(body, error ? loadStateRowHtml(COLSPAN, "failed", error)
+      this.records.render(body, error ? loadStateRowHtml(COLSPAN, "failed", error)
         : loading || !loaded ? loadStateRowHtml(COLSPAN, "loading")
         : emptyStateRowHtml(COLSPAN, query ? "沒有符合的交易" : scope === "today" ? `${date || "這天"} 沒有已配對交易` : "尚無歷史已配對交易"));
       return;
     }
-    morphInto(body, rows.map((item) => {
-      const key = keyOf(item);
-      return ledgerPairRowHtml(item, { key, open: this.open.has(key) || this.motion.closing(key),
-        selected: String(item.id) === String(selectedTradeId ?? ""), qtyClass: SIDE_CLASS[item.direction] || "" });
-    }).join(""));
-    this.motion.play();
+    this.records.render(body, rows.map((item) => ledgerPairRowHtml(item, this.records, { key: keyOf(item),
+      selected: String(item.id) === String(selectedTradeId ?? ""), qtyClass: SIDE_CLASS[item.direction] || "" })).join(""));
   }
 
   update(vm = {}) {
@@ -146,7 +132,7 @@ export class TradeDetailsComponent {
     this.cleanup.release();
     this.host = null;
     this.context = null;
-    this.motion = null;
+    this.records = null;
     this.vm = {};
   }
 }

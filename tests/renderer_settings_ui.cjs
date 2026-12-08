@@ -112,6 +112,15 @@ async function setup(base, settingsHtml) {
       return json({ ok: true, pointer: { latest: 4 }, latest: { values: { shioaji: { connections: 3, per_connection_limit: 200 } } },
         choices: { defaults: { shioaji: { connections: 3, per_connection_limit: 200 } }, shioaji: { connections: { min: 1, max: 4 }, per_connection_limit: { options: [100, 200, 500] } } } });
     }
+    // flow_rules: the Taiwan stock rule saved as a volume rule plus another market's, kept as it is on save.
+    if (p === "/api/config/flow_rules") {
+      if (method === "PUT") return json({ ok: true, revision: 8 });
+      return json({ ok: true, pointer: { latest: 7, active: 7 }, latest: { values: { side_inference: "quote_rule", rules: [
+        { rule_id: "tw", match: { source: "shioaji", market: "STK" }, threshold_type: "amount_by_price",
+          price_points: [{ price: 10, amount: 500000 }, { price: 50, amount: 750000 }, { price: 100, amount: 1000000 }, { price: 2250, amount: 11250000 }],
+          unit: "lot", unit_size: 1000, currency: "TWD", episode_gap_ms: 1500, episode_max_ms: 3000, member_min_fraction: 0.5 },
+        { rule_id: "us", match: { source: "futu", market: "US" }, threshold_type: "volume", threshold: 100, unit: "share", unit_size: 1 }] } } });
+    }
     if (p === "/api/shioaji/status") return json({ ok: true, shioaji_connected: window.__shioajiLink.connected, subscription_connections: { open: [{ connection: 1, streams: 168, room: 200 }] }, active_subscription_count: 168 });
     // A refused save answers as api does for an ActualAccountError: 422 with the reason in `error`.
     if (p === "/api/actual-account/config" && method === "POST") return json({ ok: false, error: "GAS Web App URL 已變更，請重新輸入 GAS Token", classification: "INVALID_INPUT" }, 422);
@@ -189,7 +198,7 @@ async function checks() {
   await wait(300);
 
   // ---- the frame: every category, the shared controls, nothing of the old markup
-  for (const section of ["display", "broker", "subscription", "account", "capital", "storage", "system"]) {
+  for (const section of ["display", "broker", "subscription", "account", "capital", "largeOrder", "storage", "system"]) {
     show(section);
     const panel = document.querySelector(`[data-settings-panel="${section}"]`);
     if (panel.hidden) fail(`${section} opens`);
@@ -200,7 +209,7 @@ async function checks() {
   }
   if (document.querySelector(".settings-nav-item:disabled")) fail("every category is a page");
   const navOrder = [...document.querySelectorAll(".settings-nav-item")].map((b) => b.textContent.trim());
-  if (navOrder.join(",") !== "顯示,券商帳號,訂閱管理,實際帳務,資金,資料儲存,系統") fail(`nav order ${navOrder}`);
+  if (navOrder.join(",") !== "顯示,券商帳號,訂閱管理,實際帳務,資金,大單,資料儲存,系統") fail(`nav order ${navOrder}`);
 
   // ---- a disabled .btn is faded, a live one is not
   show("storage");
@@ -284,6 +293,50 @@ async function checks() {
   await wait(100);
   const paperPosted = window.__calls.filter((c) => c.method === "POST" && c.path === "/api/paper-wallet/capital").pop();
   if (paperPosted?.body?.markets?.台股?.odd_lot_matching !== "direct") fail(`零股交易 is saved as chosen: ${JSON.stringify(paperPosted?.body)}`);
+
+  // ---- 大單: the Taiwan stock curve's points (price and lots per row), a preview per reference price, points added
+  // and removed, the whole domain saved
+  show("largeOrder");
+  const pointRowsNow = () => [...$("largeOrderPoints").querySelectorAll("[data-point]")];
+  const pointOf = (row) => [row.querySelector("[data-point-price]").value, row.querySelector("[data-point-lots]").value, row.querySelector("[data-point-amount]").textContent];
+  const shownPoints = () => pointRowsNow().map((row) => pointOf(row).join("/")).join(" ");
+  if (shownPoints() !== "10/50/金額 50 萬 50/15/金額 75 萬 100/10/金額 100 萬 2250/5/金額 1,125 萬" || $("largeOrderMember").value !== "0.5")
+    fail(`the saved points show as 元/張 with their money (${shownPoints()})`);
+  const previewText = (price) => $("largeOrderPreview").querySelector(`[data-morph-key="${price}"] .settings-item-number`)?.textContent;
+  if (previewText(10) !== "50 萬・50 張" || previewText(50) !== "75 萬・15 張" || previewText(100) !== "100 萬・10 張" || previewText(2250) !== "1,125 萬・5 張")
+    fail(`the preview passes through every point (${[10, 50, 100, 2250].map(previewText)})`);
+  if (!$("largeOrderSaveBtn").disabled) fail("nothing changed: nothing to save");
+  const setPoint = (row, price, lots) => {
+    for (const [selector, value] of [["[data-point-price]", price], ["[data-point-lots]", lots]]) {
+      const input = row.querySelector(selector);
+      input.value = value;
+      input.dispatchEvent(new Event("input", { bubbles: true }));
+    }
+  };
+  const previewRow = $("largeOrderPreview").querySelector('[data-morph-key="10000"]');
+  setPoint(pointRowsNow()[2], "100", "12");
+  if ($("largeOrderPreview").querySelector('[data-morph-key="10000"]') !== previewRow) fail("the preview's rows are updated, not rebuilt");
+  if (previewText(100) !== "120 萬・12 張" || pointOf(pointRowsNow()[2])[2] !== "金額 120 萬" || $("largeOrderSaveBtn").disabled)
+    fail(`a changed point redraws the preview and can be saved (${previewText(100)})`);
+  setPoint(pointRowsNow()[2], "100", "5");
+  if (!$("largeOrderSaveBtn").disabled || !$("largeOrderMessage").textContent.includes("100 元的金額不能比 50 元的少")) fail(`a curve Rust B cannot draw cannot be saved and says why (${$("largeOrderMessage").textContent})`);
+  setPoint(pointRowsNow()[2], "100", "12");
+  if ($("largeOrderMessage").textContent) fail("the reason goes once the draft is a curve again");
+  pointRowsNow()[1].querySelector("[data-point-remove]").click();
+  if (pointRowsNow().length !== 3 || previewText(50) === "75 萬・15 張") fail(`a removed point leaves the curve (${shownPoints()} / ${previewText(50)})`);
+  $("largeOrderAddPointBtn").click();
+  if (pointRowsNow().length !== 4 || !$("largeOrderSaveBtn").disabled || !$("largeOrderMessage").textContent.includes("大於 0")) fail("an empty new point cannot be saved");
+  setPoint(pointRowsNow()[3], "30", "20");
+  if ($("largeOrderSaveBtn").disabled || previewText(30) !== "60 萬・20 張") fail(`a point added at the end takes its place by price (${previewText(30)})`);
+  $("largeOrderSaveBtn").click();
+  await wait(100);
+  const flowPut = window.__calls.filter((c) => c.method === "PUT" && c.path === "/api/config/flow_rules").pop();
+  const savedRules = flowPut?.body?.values?.rules || [];
+  const savedPoints = JSON.stringify(savedRules[0]?.price_points);
+  if (flowPut?.body?.expected_revision !== 7 || savedRules.length !== 2 || savedRules[1].rule_id !== "us" || "threshold" in (savedRules[0] || {})
+    || savedPoints !== JSON.stringify([{ price: 10, amount: 500000 }, { price: 30, amount: 600000 }, { price: 100, amount: 1200000 }, { price: 2250, amount: 11250000 }])
+    || flowPut.body.values.side_inference !== "quote_rule") fail(`the whole domain is saved over revision 7 with the edited points by price: ${JSON.stringify(flowPut?.body)}`);
+  if (!toastTexts().some((t) => t.includes("大單門檻已儲存"))) fail("a success floats");
 
   // ---- 實際帳務: the three actions run at the same time, each with its own note left of the group's buttons; one
   // finishing or failing never clears or replaces another's that is still running.
@@ -556,7 +609,7 @@ app.whenReady().then(async () => {
       await loadSettings();
       fs.mkdirSync(shots, { recursive: true });
       await new Promise((resolve) => setTimeout(resolve, 2500));
-      for (const section of ["display", "broker", "subscription", "account", "capital", "storage", "system"]) {
+      for (const section of ["display", "broker", "subscription", "account", "capital", "largeOrder", "storage", "system"]) {
         await win.webContents.executeJavaScript(`document.querySelector('[data-settings-section="${section}"]').click()`);
         await new Promise((resolve) => setTimeout(resolve, 300));
         await capture(win, shots, `app-${section}`);

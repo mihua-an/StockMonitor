@@ -141,6 +141,39 @@ def _rule_objects(values: dict[str, Any]) -> tuple[list[tuple[int, dict[str, Any
     return good, problems
 
 
+def _threshold_problems(rule: dict[str, Any], i: int) -> list[dict[str, Any]]:
+    """A volume or amount rule has one `threshold`; an amount_by_price rule has `price_points` instead -- a curve
+    (Rust B rules.rs curve_amount) through at least two {price, amount} points, prices rising, the amount never
+    falling as the price rises."""
+    if rule.get("threshold_type") != "amount_by_price":
+        threshold = _number(rule.get("threshold"))
+        problems = [] if threshold is not None and threshold > 0 else [_problem("THRESHOLD", "threshold must be a positive number", index=i)]
+        if "price_points" in rule:
+            problems.append(_problem("PRICE_CURVE", "price_points belongs to an amount_by_price rule", index=i))
+        return problems
+    problems = []
+    if "threshold" in rule:
+        problems.append(_problem("PRICE_CURVE", "an amount_by_price rule has price_points, not threshold", index=i))
+    points = rule.get("price_points")
+    if not isinstance(points, list) or len(points) < 2:
+        return problems + [_problem("PRICE_POINTS", "price_points must be a list of at least two points", index=i)]
+    previous = None
+    for n, point in enumerate(points):
+        if not isinstance(point, dict) or set(point) != {"price", "amount"}:
+            problems.append(_problem("PRICE_POINTS", f"price_points[{n}] must be {{price, amount}}", index=i))
+            continue
+        price, amount = _number(point["price"]), _number(point["amount"])
+        if price is None or price <= 0 or amount is None or amount <= 0:
+            problems.append(_problem("PRICE_POINTS", f"price_points[{n}] needs a positive price and amount", index=i))
+            continue
+        if previous is not None and price <= previous[0]:
+            problems.append(_problem("PRICE_POINTS", f"price_points[{n}] must be priced above the point before it", index=i))
+        if previous is not None and amount < previous[1]:
+            problems.append(_problem("PRICE_POINTS", f"price_points[{n}] must not be a smaller amount than the point before it", index=i))
+        previous = (price, amount)
+    return problems
+
+
 def validate_flow_rules(values: dict[str, Any]) -> list[dict[str, Any]]:
     if not isinstance(values.get("rules"), list):
         return [_problem("RULES_REQUIRED", "rules must be a list")]
@@ -148,34 +181,30 @@ def validate_flow_rules(values: dict[str, Any]) -> list[dict[str, Any]]:
     ids: set[str] = set()
     for i, rule in rules:
         problems.extend(_rule_id_problems(rule, i, ids))
-        if rule.get("threshold_type") not in ("volume", "amount"):
-            problems.append(_problem("THRESHOLD_TYPE", "threshold_type must be volume or amount", index=i))
-        threshold = _number(rule.get("threshold"))
-        if threshold is None or threshold <= 0:
-            problems.append(_problem("THRESHOLD", "threshold must be a positive number", index=i))
-        if rule.get("threshold_type") == "amount" and not rule.get("currency"):
+        kind = rule.get("threshold_type")
+        if kind not in ("volume", "amount", "amount_by_price"):
+            problems.append(_problem("THRESHOLD_TYPE", "threshold_type must be volume, amount or amount_by_price", index=i))
+        if kind in ("amount", "amount_by_price") and not rule.get("currency"):
             problems.append(_problem("CURRENCY", "an amount rule names its currency", index=i))
+        problems.extend(_threshold_problems(rule, i))
         problems.extend(_match_problems(rule, i))
         problems.extend(_optional_types(rule, i, {"unit": "string", "currency": "string", "unit_size": "positive",
                                                   "multiplier": "positive"}))
-        # The accumulated-attack part (Rust B's episode impact rule): both or neither.
-        impact, gap = rule.get("impact_ratio"), rule.get("episode_gap_ms")
-        if (impact is None) != (gap is None):
-            problems.append(_problem("IMPACT_RULE", "impact_ratio and episode_gap_ms are set together", index=i))
-        elif impact is not None:
-            if _number(impact) is None or not 0 < _number(impact) <= 10:
-                problems.append(_problem("IMPACT_RATIO", "impact_ratio must be a number in (0, 10]", index=i))
-            if isinstance(gap, bool) or not isinstance(gap, int) or not 1 <= gap <= 60000:
-                problems.append(_problem("EPISODE_GAP", "episode_gap_ms must be an integer in [1, 60000]", index=i))
-            longest = rule.get("episode_max_ms")
-            if longest is not None and (isinstance(longest, bool) or not isinstance(longest, int) or not 1 <= longest <= 600000):
-                problems.append(_problem("EPISODE_MAX", "episode_max_ms must be an integer in [1, 600000]", index=i))
-            floor = rule.get("impact_min_fraction")
-            if floor is not None and (_number(floor) is None or not 0 <= _number(floor) <= 1):
-                problems.append(_problem("IMPACT_MIN_FRACTION", "impact_min_fraction must be a number in [0, 1]", index=i))
-            member = rule.get("member_min_fraction")
-            if member is not None and (_number(member) is None or not 0 <= _number(member) <= 1):
-                problems.append(_problem("MEMBER_MIN_FRACTION", "member_min_fraction must be a number in [0, 1]", index=i))
+        # The accumulated attack (Rust B's episode): present when episode_gap_ms is, its other fields only with it.
+        gap = rule.get("episode_gap_ms")
+        if gap is None:
+            for key in ("episode_max_ms", "member_min_fraction"):
+                if key in rule:
+                    problems.append(_problem("EPISODE_GAP", f"{key} needs episode_gap_ms", index=i))
+            continue
+        if isinstance(gap, bool) or not isinstance(gap, int) or not 1 <= gap <= 60000:
+            problems.append(_problem("EPISODE_GAP", "episode_gap_ms must be an integer in [1, 60000]", index=i))
+        longest = rule.get("episode_max_ms")
+        if longest is not None and (isinstance(longest, bool) or not isinstance(longest, int) or not 1 <= longest <= 600000):
+            problems.append(_problem("EPISODE_MAX", "episode_max_ms must be an integer in [1, 600000]", index=i))
+        member = rule.get("member_min_fraction")
+        if member is not None and (_number(member) is None or not 0 <= _number(member) <= 1):
+            problems.append(_problem("MEMBER_MIN_FRACTION", "member_min_fraction must be a number in [0, 1]", index=i))
     if values.get("side_inference", "quote_rule") not in ("quote_rule", "none"):
         problems.append(_problem("SIDE_INFERENCE", "side_inference must be quote_rule or none"))
     return problems
@@ -248,17 +277,17 @@ def network_problems(values: dict[str, Any]) -> list[dict[str, Any]]:
 
 
 def _seed_flow_rules() -> dict[str, Any]:
-    from config.settings import (LARGE_ORDER_EPISODE_GAP_MS, LARGE_ORDER_EPISODE_MAX_MS, LARGE_ORDER_FALLBACK_VOLUME, LARGE_ORDER_IMPACT_MIN_FRACTION,
-                                 LARGE_ORDER_IMPACT_RATIO, LARGE_ORDER_MEMBER_MIN_FRACTION)
+    from config.settings import (LARGE_ORDER_EPISODE_GAP_MS, LARGE_ORDER_EPISODE_MAX_MS, LARGE_ORDER_MEMBER_MIN_FRACTION,
+                                 LARGE_ORDER_PRICE_POINTS)
 
     return {"rules": [
-        {"rule_id": "tw-stock-large-volume", "match": {"source": "shioaji", "market": "STK"}, "threshold_type": "volume",
-         "threshold": float(LARGE_ORDER_FALLBACK_VOLUME), "unit": "lot", "unit_size": 1000, "currency": "TWD",
-         "impact_ratio": float(LARGE_ORDER_IMPACT_RATIO), "episode_gap_ms": int(LARGE_ORDER_EPISODE_GAP_MS),
-         "episode_max_ms": int(LARGE_ORDER_EPISODE_MAX_MS), "impact_min_fraction": LARGE_ORDER_IMPACT_MIN_FRACTION,
-         "member_min_fraction": LARGE_ORDER_MEMBER_MIN_FRACTION},
+        {"rule_id": "tw-stock-large-amount-by-price", "match": {"source": "shioaji", "market": "STK"},
+         "threshold_type": "amount_by_price",
+         "price_points": [{"price": float(price), "amount": float(amount)} for price, amount in LARGE_ORDER_PRICE_POINTS],
+         "unit": "lot", "unit_size": 1000, "currency": "TWD", "episode_gap_ms": int(LARGE_ORDER_EPISODE_GAP_MS),
+         "episode_max_ms": int(LARGE_ORDER_EPISODE_MAX_MS), "member_min_fraction": LARGE_ORDER_MEMBER_MIN_FRACTION},
     ], "side_inference": "quote_rule",
-        "note": "seeded from config/settings.py LARGE_ORDER_* (single-print volume and accumulated attack); other markets have no rule until one is saved"}
+        "note": "seeded from config/settings.py LARGE_ORDER_* (single print or accumulated attack reaching the money the reference price calls for); other markets have no rule until one is saved"}
 
 
 def _seed_event_rules() -> dict[str, Any]:

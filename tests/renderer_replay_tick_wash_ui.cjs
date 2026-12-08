@@ -59,7 +59,7 @@ async function scenario(base) {
 
   // The live tape's rules: the closing auction's 試撮 prints (13:25-13:30, `simtrade`) are not listed, and a print
   // Rust B lists among the view's large prints carries the 大單 badge.
-  const tradeflow = { cumulative: {}, minute_series: [], large_orders: [{ durable_sequence: 100, trade_id: "" }], thresholds: { volume_cutoff: 499 } };
+  const tradeflow = { cumulative: {}, minute_series: [], large_orders: [{ durable_sequence: 100, trade_id: "" }], thresholds: { threshold_type: "amount_by_price", currency: "TWD", cutoff: 499 } };
   trades = [print(100, 10018), print(101), print(102), print(103), print(104), { ...print(105, 7), simtrade: true }];
   engine.state = () => ({ summary: { prev_close: 128 }, trades, tradeflow });
   const vm = engine.tickDetailsViewModel();
@@ -68,7 +68,7 @@ async function scenario(base) {
   if (rows().length !== 5 || volumes().startsWith("7")) fail(`a 試撮 print is not listed: ${volumes()}`);
   const badges = rows().map((row) => row.querySelector(".tick-details-large-badge") ? "大" : "-").join(",");
   if (badges !== "-,-,-,-,大") fail(`only Rust B's large print carries the badge: ${badges}`);
-  if (vm.largeOrderDefinition?.threshold !== 499) fail(`the badge threshold is the view's tradeflow's: ${JSON.stringify(vm.largeOrderDefinition)}`);
+  if (vm.largeOrderDefinition?.threshold !== 499 || !vm.largeOrderDefinition.byMoney) fail(`the badge threshold is the view's tradeflow's: ${JSON.stringify(vm.largeOrderDefinition)}`);
   tape.destroy();
   engine.dispose();
   return { ok: true };

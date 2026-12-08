@@ -11,7 +11,7 @@ const flow = {
   hourSeries: [bucket("all", 540, 810, true, true, 10, 20, 200), bucket("m540", 540, 599, true, false, 10, 0, 100),
     bucket("m600", 600, 659, false, false, 0, 20, 100)],
   largeOrders: [
-    { time: "10:01:05", minute: 601, price: 175.5, volume: 20, side: "SELL", large_reason: "VOLUME+IMPACT" },
+    { time: "10:01:05", minute: 601, price: 175.5, volume: 20, side: "SELL", large_reason: "VOLUME+EPISODE" },
     { time: "09:00:03", minute: 540, price: 175, volume: 10, side: "BUY", large_reason: "EPISODE" },
   ],
 };

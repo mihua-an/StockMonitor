@@ -190,22 +190,28 @@ pub(crate) fn inference_loop(shared: Arc<Shared>) {
     }
 }
 
-/// Inference for one live key's newest features (a replay's are its timeline's: replay_runtime).
-pub(crate) fn schedule(shared: &Shared, features: &FeatureStore, key: &KeyId) {
-    let Some(active) = shared.config() else { return };
-    let Some(snapshot) = features.snapshot(key) else { return };
+/// Inference for one live key's newest features (a replay's are its timeline's: replay_runtime). Returns whether the key
+/// is done with: false while one of its slots still holds a queued task, so the caller keeps the key pending and asks
+/// again once the worker has taken it. The features are computed only for slots that can take a task now -- a waiting
+/// task is never refreshed per input batch, which computed the full row for every touched key on every batch.
+pub(crate) fn schedule(shared: &Shared, features: &FeatureStore, key: &KeyId) -> bool {
+    let Some(active) = shared.config() else { return true };
     let runnable: Vec<&ActiveSlot> = active.slots.iter().filter(|s| s.runnable() && s.covers(key)).collect();
-    if runnable.is_empty() {
-        return;
+    if runnable.is_empty() || !features.is_warm(key) {
+        return true;
     }
-    if !snapshot.warm {
-        return;
+    let free: Vec<&ActiveSlot> = runnable.iter().copied()
+        .filter(|s| !shared.queue.is_waiting(&(key.clone(), s.horizon_minutes, s.direction))).collect();
+    if free.is_empty() {
+        return false;
     }
+    let all_free = free.len() == runnable.len();
+    let Some(snapshot) = features.snapshot(key) else { return true };
     let stream_id = shared.stream_id.lock().unwrap().clone();
     let epoch = shared.epoch.load(Ordering::Acquire);
     let now = now_ns();
     let ttl_ns = (active.config.task_ttl_ms as i64).saturating_mul(1_000_000);
-    for slot in runnable {
+    for slot in free {
         let task = Task {
             task_id: shared.counters.task_ids.fetch_add(1, Ordering::Relaxed) + 1, key: key.clone(),
             horizon_minutes: slot.horizon_minutes, direction: slot.direction, features: snapshot.values.clone(),
@@ -224,9 +230,10 @@ pub(crate) fn schedule(shared: &Shared, features: &FeatureStore, key: &KeyId) {
                     Some("inference queue full; computed again with the next input".into()), None, json!({"queue": 0, "infer": 0}));
                 shared.send_result(message, Some(refused.expires_at_ns));
             }
-            Pushed::Closed => return,
+            Pushed::Closed => return true,
         }
     }
+    all_free
 }
 
 /// A failed write ends the capture (recorded on stderr, rows kept so far stay in the file): retrying every sample on

@@ -34,9 +34,18 @@ pub struct FlowRule {
     pub rule_id: String,
     #[serde(default, rename = "match")]
     pub matcher: Match,
-    /// "volume" (source volume units) or "amount" (price x volume x unit_size x multiplier, in `currency`)
+    /// "volume" (source volume units), "amount" (price x volume x unit_size x multiplier, in `currency`) or
+    /// "amount_by_price" (an amount that grows with the instrument's reference price: see `cutoff`).
     pub threshold_type: String,
-    pub threshold: f64,
+    /// The cutoff of a volume or amount rule; an amount_by_price rule has `price_points` instead.
+    #[serde(default)]
+    pub threshold: Option<f64>,
+    /// amount_by_price: the points the user sets (設定 → 大單), ascending in price. Between two neighbours the amount
+    /// follows a power of the price through both (a straight line on log-log axes); below the first point and above
+    /// the last the nearest segment continues. The user pins the size at chosen prices -- 50萬 at 10 元, 15 lots at
+    /// 50 元, 10 lots at 100 元, 5 lots at 2,250 元 (user 12-04) -- so a dear share needs more money but fewer lots.
+    #[serde(default)]
+    pub price_points: Vec<PricePoint>,
     #[serde(default)]
     pub unit: String,
     /// Shares per volume unit for amount rules (Taiwan stock lot = 1000).
@@ -46,25 +55,17 @@ pub struct FlowRule {
     pub multiplier: f64,
     #[serde(default)]
     pub currency: String,
-    /// Accumulated attack (the legacy LargeOrderPolicy "IMPACT" rule): consecutive same-side prints no more than
-    /// `episode_gap_ms` apart, whose best opposite price never retreats, form one episode; once the episode has
-    /// consumed at least `impact_ratio` of the opposite best-level liquidity it met, its prints are large. Absent
-    /// = no accumulation rule (a threshold is never invented).
-    #[serde(default)]
-    pub impact_ratio: Option<f64>,
+    /// Accumulated attack: consecutive same-side prints no more than `episode_gap_ms` apart, whose best opposite
+    /// price never retreats, form one attack -- one order split into child orders; once its members total the
+    /// cutoff, every member is large. Absent = no accumulation rule: each print is judged alone.
     #[serde(default)]
     pub episode_gap_ms: Option<i64>,
     /// Longest attack (first to last print); absent = 3000 ms.
     #[serde(default)]
     pub episode_max_ms: Option<i64>,
-    /// Impact alone never makes an attack large: the attack must also reach this fraction of the size threshold
-    /// (absent = 0.5, i.e. 50 lots against a 100-lot rule). Against a thin book, 1-lot prints "consumed 30%" of
-    /// 2 lots and were all marked large.
-    #[serde(default)]
-    pub impact_min_fraction: Option<f64>,
-    /// A print joins an attack's large verdict (EPISODE / IMPACT) only when it is itself at least this fraction
-    /// of the size threshold (absent = 0.1, i.e. 10 lots against a 100-lot rule). Same-second 1-lot prints from
-    /// unrelated traders chained into a 100-lot "attack" and were each listed as 大單.
+    /// A print is a member of an attack (counted in its total and sharing its verdict) only when it is itself at
+    /// least this fraction of the cutoff (absent = 0.1). Same-second 1-lot prints from unrelated traders chained
+    /// into a 100-lot "attack" and were each listed as 大單.
     #[serde(default)]
     pub member_min_fraction: Option<f64>,
 }
@@ -73,16 +74,50 @@ fn one() -> f64 {
     1.0
 }
 
-impl FlowRule {
-    /// `volume` is a decimal quantity in the instrument's unit (market_runtime::volume). At the threshold counts as
-    /// large; binary noise below it (0.1 + 0.2 lots against 0.3) does not make a print small.
-    pub fn is_large(&self, price: i64, volume: f64) -> bool {
-        let metric = match self.threshold_type.as_str() {
-            "amount" => money(price) * volume * self.unit_size * self.multiplier,
-            _ => volume,
-        };
-        !market_runtime::volume::lt(metric, self.threshold)
+/// One point of an amount_by_price curve: at the reference price `price` (`currency` per share) the cutoff is `amount`.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]
+pub struct PricePoint {
+    pub price: f64,
+    pub amount: f64,
+}
+
+/// The amount at `price` on the curve through `points` (ascending prices, positive amounts; settings_api validates
+/// them): the segment whose upper point is the first at or above `price`, the last segment above every point. None
+/// for fewer than two points or a degenerate segment.
+pub fn curve_amount(points: &[PricePoint], price: f64) -> Option<f64> {
+    if points.len() < 2 {
+        return None;
     }
+    let i = points.windows(2).position(|w| price <= w[1].price).unwrap_or(points.len() - 2);
+    let (a, b) = (points[i], points[i + 1]);
+    let exponent = (b.amount / a.amount).ln() / (b.price / a.price).ln();
+    Some(a.amount * (price / a.price).powf(exponent)).filter(|c| c.is_finite() && *c > 0.0)
+}
+
+impl FlowRule {
+    /// The size a print (or an attack's total) is held to on an instrument whose reference price (參考價) is
+    /// `reference`. An amount_by_price rule has none until that price is known: a cutoff is never computed from a
+    /// guessed price.
+    pub fn cutoff(&self, reference: Option<i64>) -> Option<f64> {
+        match self.threshold_type.as_str() {
+            "amount_by_price" => curve_amount(&self.price_points, money(reference.filter(|p| *p > 0)?)),
+            _ => self.threshold,
+        }
+    }
+
+    /// A print's size in its cutoff's unit: the traded money for the amount rules, the source's volume otherwise.
+    /// `volume` is a decimal quantity in the instrument's unit (market_runtime::volume).
+    pub fn size(&self, price: i64, volume: f64) -> f64 {
+        match self.threshold_type.as_str() {
+            "amount" | "amount_by_price" => money(price) * volume * self.unit_size * self.multiplier,
+            _ => volume,
+        }
+    }
+}
+
+/// At the cutoff counts as reaching it; binary noise below it (0.1 + 0.2 lots against 0.3) does not make a print small.
+pub fn reaches(size: f64, cutoff: f64) -> bool {
+    !market_runtime::volume::lt(size, cutoff)
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -231,18 +266,44 @@ mod tests {
         let set = RuleSet {
             flow: vec![
                 FlowRule { rule_id: "mkt".into(), matcher: Match { source: Some("shioaji".into()), market: Some("STK".into()), code: None },
-                    threshold_type: "volume".into(), threshold: 100.0, unit: "lot".into(), unit_size: 1000.0, multiplier: 1.0, currency: "TWD".into(), impact_ratio: None, episode_gap_ms: None, episode_max_ms: None, impact_min_fraction: None, member_min_fraction: None },
+                    threshold_type: "volume".into(), threshold: Some(100.0), unit: "lot".into(), unit_size: 1000.0, multiplier: 1.0, currency: "TWD".into(), price_points: Vec::new(), episode_gap_ms: None, episode_max_ms: None, member_min_fraction: None },
                 FlowRule { rule_id: "2330".into(), matcher: Match { source: Some("shioaji".into()), market: Some("STK".into()), code: Some("2330".into()) },
-                    threshold_type: "amount".into(), threshold: 10_000_000.0, unit: "lot".into(), unit_size: 1000.0, multiplier: 1.0, currency: "TWD".into(), impact_ratio: None, episode_gap_ms: None, episode_max_ms: None, impact_min_fraction: None, member_min_fraction: None },
+                    threshold_type: "amount".into(), threshold: Some(10_000_000.0), unit: "lot".into(), unit_size: 1000.0, multiplier: 1.0, currency: "TWD".into(), price_points: Vec::new(), episode_gap_ms: None, episode_max_ms: None, member_min_fraction: None },
             ],
             ..Default::default()
         };
         let r = set.flow_rule("shioaji", "STK", "2330").unwrap();
         assert_eq!(r.rule_id, "2330");
-        assert!(r.is_large(10_000_000, 10.0), "1000 x 10 lots x 1000 shares = 10M");
-        assert!(!r.is_large(10_000_000, 9.0));
+        let cutoff = r.cutoff(None).unwrap();
+        assert!(reaches(r.size(10_000_000, 10.0), cutoff), "1000 x 10 lots x 1000 shares = 10M");
+        assert!(!reaches(r.size(10_000_000, 9.0), cutoff));
         assert_eq!(set.flow_rule("shioaji", "STK", "2317").unwrap().rule_id, "mkt");
         assert!(set.flow_rule("futu", "US", "AAPL").is_none(), "no rule, no guess");
+    }
+
+    #[test]
+    fn an_amount_by_price_cutoff_runs_through_every_point_and_needs_a_reference_price() {
+        // User 12-04: 50萬 at 10 元, 15 lots at 50 元, 10 lots at 100 元, 5 lots at 2,250 元.
+        let rule: FlowRule = serde_json::from_value(json!({"rule_id": "tw", "threshold_type": "amount_by_price",
+            "price_points": [{"price": 10.0, "amount": 500_000.0}, {"price": 50.0, "amount": 750_000.0},
+                             {"price": 100.0, "amount": 1_000_000.0}, {"price": 2250.0, "amount": 11_250_000.0}],
+            "unit": "lot", "unit_size": 1000, "currency": "TWD"})).unwrap();
+        // References are in the wire's fixed point: 10 元 = 100_000.
+        let at = |yuan: f64| rule.cutoff(Some((yuan * 10_000.0) as i64)).unwrap();
+        let lots = |yuan: f64| at(yuan) / (yuan * 1000.0);
+        assert!((at(10.0) - 500_000.0).abs() < 1e-3, "50萬 at 10 元");
+        assert!((lots(50.0) - 15.0).abs() < 1e-9 && (lots(100.0) - 10.0).abs() < 1e-9, "{} {}", lots(50.0), lots(100.0));
+        assert!((lots(2250.0) - 5.0).abs() < 1e-9, "5 lots of a 2,250 元 share: {}", lots(2250.0));
+        // Between 50 and 100 元 the segment through those two points: 68.9 元 calls for 85.7萬.
+        assert!((at(68.9) - 857_000.0).abs() < 1_000.0, "{}", at(68.9));
+        assert!(at(20.0) > at(10.0) && at(20.0) < at(50.0) && lots(20.0) < lots(10.0), "{}", at(20.0));
+        assert!(at(10_000.0) > at(2250.0) && at(5.0) < at(10.0) && lots(5.0) > lots(10.0), "beyond the ends the end segments go on");
+        assert!((rule.size(1_000_000, 50.0) - 5_000_000.0).abs() < 1e-6, "50 lots of a 100 元 share is 500萬");
+        assert_eq!(rule.cutoff(None), None, "no reference price, no cutoff");
+        assert_eq!(rule.cutoff(Some(0)), None);
+        let mut one_point = rule.clone();
+        one_point.price_points.truncate(1);
+        assert_eq!(one_point.cutoff(Some(100_000)), None, "one point is no curve");
     }
 
     #[test]
@@ -299,8 +360,8 @@ mod tests {
     #[test]
     fn futu_never_gets_a_large_order_rule_even_when_one_is_configured() {
         let any_source = FlowRule { rule_id: "all".into(), matcher: Match { source: None, market: None, code: None },
-            threshold_type: "volume".into(), threshold: 100.0, unit: "share".into(), unit_size: 1.0, multiplier: 1.0, currency: "USD".into(),
-            impact_ratio: None, episode_gap_ms: None, episode_max_ms: None, impact_min_fraction: None, member_min_fraction: None };
+            threshold_type: "volume".into(), threshold: Some(100.0), unit: "share".into(), unit_size: 1.0, multiplier: 1.0, currency: "USD".into(),
+            price_points: Vec::new(), episode_gap_ms: None, episode_max_ms: None, member_min_fraction: None };
         let futu_rule = FlowRule { rule_id: "futu".into(), matcher: Match { source: Some("futu".into()), market: Some("US".into()), code: None }, ..any_source.clone() };
         let set = RuleSet { flow: vec![any_source, futu_rule], ..Default::default() };
         assert!(set.flow_rule("futu", "US", "NOK").is_none());

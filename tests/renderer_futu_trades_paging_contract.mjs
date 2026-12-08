@@ -60,12 +60,14 @@ assert.equal(drawn.at(-1).totalCount, 21994);
 await component.requestPage({ page: 3 });
 const pageRead = requests.at(-1);
 assert.equal(pageRead.get("page"), "3");
-assert.equal(pageRead.get("snapshot_watermark"), "5000", "older pages are read against the counted watermark");
+assert.equal(pageRead.get("snapshot_watermark"), "0", "leaving page 1 reads the older pages as of now");
 assert.equal(drawn.at(-1).page, 3);
 assert.equal(drawn.at(-1).marketRead.channels.trades.data[0].ingest_sequence, 4800);
 assert.match(drawn.at(-1).marketRead.channels.trades.data[0].datetime, /^2026-10-16 \d\d:\d\d:\d\d$/);
 component.renderData({ items: live([5003, 5002]) }, "US.MU");
 assert.equal(drawn.at(-1).page, 3, "a live frame does not pull the list back to page 1");
+await component.requestPage({ page: 2 });
+assert.equal(requests.at(-1).get("snapshot_watermark"), "5000", "paging among older pages keeps the cut that page 3 answered");
 
 // Back to page 1 is the live view at once (no read); another product starts over.
 const before = requests.length;

@@ -209,7 +209,12 @@ async function loadLiveTickPage({ page = 1, latest = false, metadataRefresh = fa
     if (!liveTickPageState.rows.length) invalidateDetails();
   }
   if (!metadataRefresh) liveTickPageState.identityKey = requestIdentityKey;
-  const frozenWatermark = latest || nextPage === 1 ? 0 : Number(liveTickPageState.snapshotWatermark || 0);
+  // The paging cut is frozen where the user leaves page 1 (0: the server cuts at now), then kept while they page among
+  // the older pages, so those do not shift under them. It used to be the cut of the symbol's first count read, kept
+  // for as long as the symbol stayed open: intraday, page 2 then showed the trades from before that open (2890 opened
+  // at 09:05, page 2 at 09:35 was 09:05's) and every page past that early count came back empty.
+  const leavingLivePage = Math.max(1, Number(liveTickPageState.page) || 1) === 1;
+  const frozenWatermark = latest || nextPage === 1 || leavingLivePage ? 0 : Number(liveTickPageState.snapshotWatermark || 0);
   const params = tradePageQuery({ market, code: target, session, tradingDate, actualContract, page: nextPage, watermark: frozenWatermark, metadataOnly: metadataRefresh });
   const controller = new AbortController();
   requests.add(controller);

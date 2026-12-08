@@ -3,7 +3,7 @@
 import { escapeHtml } from "../utility.js";
 import { loadStateRowHtml } from "../load_state_view.js";
 import { renderColumnGroupHtml, renderColumnHeaderHtml } from "../column_title.js";
-import { expandDetailRowHtml } from "../data_grid.js";
+import { EXPANDABLE_TABLE_ATTRS } from "./expandable_records.js";
 import { signedValueClass } from "../market_color_policy.js";
 import { ledgerMoney as money, ledgerSignedMoney as signed } from "../ledger_money.js";
 
@@ -16,16 +16,9 @@ const legTime = (ref) => (/^\d{4}-\d{2}-\d{2}/.test(String(ref || "")) ? String(
 
 /** A ledger's table; it reads as 載入中… until its owner draws the rows (or the shared empty / failed row). */
 export function ledgerTableHtml({ role, wrapRole, columns }) {
-  return `<div class="ledger-table-wrap" data-role="${wrapRole}" data-grid-x="hidden" data-grid-variant="card" data-row-stops="1">
+  return `<div class="ledger-table-wrap" data-role="${wrapRole}" data-grid-x="hidden" data-grid-variant="card" data-row-stops="1" ${EXPANDABLE_TABLE_ATTRS}>
       <table class="data-table ledger-table">${renderColumnGroupHtml(columns)}${renderColumnHeaderHtml(columns)}
         <tbody data-role="${role}">${loadStateRowHtml(columns.length, "loading")}</tbody></table></div>`;
-}
-
-/** An open row's detail; "" while it is closed. */
-export function ledgerDetailRowHtml({ key, colspan, open, contentHtml }) {
-  if (!open) return "";
-  return expandDetailRowHtml({ colspan, className: "ledger-detail", contentHtml,
-    attrs: `data-morph-key="${escapeHtml(`d:${key}`)}" data-detail-key="${escapeHtml(key)}"` });
 }
 
 // 價金 is what really moved: the buy's 價金 + 手續費, the sell's 價金 − 手續費 − 交易稅 (the ledger's amounts).
@@ -40,10 +33,11 @@ function pairDetailHtml(pair) {
           <tr><th>報酬率</th><td colspan="2">${roi}</td></tr></tbody></table>`;
 }
 
-/** A realized pair: 股名, 股數 (`qtyClass`: its colour), 買價, 賣價, 損益, and 買入 / 賣出 under it while it is open. */
-export function ledgerPairRowHtml(pair, { key, open, selected = false, qtyClass = "" }) {
-  return `<tr class="ledger-row${open ? " expanded" : ""}${selected ? " selected" : ""}" data-morph-key="${escapeHtml(key)}" data-row-key="${escapeHtml(key)}">
-          <td class="ledger-name">${escapeHtml(ledgerStockName(pair.code, pair.name))}</td><td>${ledgerTinted(money(pair.qty), qtyClass)}</td><td>${money(pair.buy_price)}</td>
-          <td>${money(pair.sell_price)}</td><td>${ledgerTinted(signed(Math.round(pair.profit)), signedValueClass(pair.profit))}</td></tr>
-        ${ledgerDetailRowHtml({ key, colspan: 5, open, contentHtml: pairDetailHtml(pair) })}`;
+/** A realized pair in `records` (an expandable record table): 股名, 股數 (`qtyClass`: its colour), 買價, 賣價, 損益, and
+ * 買入 / 賣出 under it while it is open. */
+export function ledgerPairRowHtml(pair, records, { key, selected = false, qtyClass = "" }) {
+  const cells = `<td class="ledger-name">${escapeHtml(ledgerStockName(pair.code, pair.name))}</td><td>${ledgerTinted(money(pair.qty), qtyClass)}</td><td>${money(pair.buy_price)}</td>
+          <td>${money(pair.sell_price)}</td><td>${ledgerTinted(signed(Math.round(pair.profit)), signedValueClass(pair.profit))}</td>`;
+  return records.rowHtml(key, cells, { rowClass: "ledger-row", className: selected ? "selected" : "" })
+    + records.detailHtml(key, 5, () => pairDetailHtml(pair), { className: "ledger-detail" });
 }

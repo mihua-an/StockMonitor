@@ -53,12 +53,16 @@ export function tapeRow(tick, isLarge) {
   };
 }
 
-// The threshold the badges follow: the same flow's, so the tape and the 大單流向 panel cannot disagree.
+// The threshold the badges follow: the same flow's, so the tape and the 大單流向 panel cannot disagree. `threshold` is
+// the cutoff Rust B applied today: lots for a volume rule, money (in `currency`) for an amount or price-curve rule.
 export function largeOrderDefinition(flow) {
-  const threshold = numberOrNull(flow?.thresholds?.volume_cutoff);
+  const thresholds = flow?.thresholds;
+  const threshold = numberOrNull(thresholds?.cutoff);
   return {
     available: threshold != null,
     threshold,
+    byMoney: thresholds?.threshold_type === "amount" || thresholds?.threshold_type === "amount_by_price",
+    currency: thresholds?.currency || null,
     version: String(flow?.definition_version || "pending-large-order-definition"),
   };
 }

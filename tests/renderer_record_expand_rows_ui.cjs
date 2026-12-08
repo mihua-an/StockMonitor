@@ -118,13 +118,13 @@ async function scenario(base, dataCenterHtml, accountHtml) {
   main.innerHTML = accountHtml;
   (await import(`${base}js/core/page_frame.js`)).hydratePageFrames(document);
   document.querySelector('[data-account-view-panel="stockStats"]').hidden = false;
-  const { account, actualAccountExpandedStockStats } = await import(`${base}js/features/account/account_state.js`);
-  const { renderStockStats } = await import(`${base}js/features/account/stock_stats_view.js`);
+  const { account } = await import(`${base}js/features/account/account_state.js`);
+  const { renderStockStats, stockRecords } = await import(`${base}js/features/account/stock_stats_view.js`);
   account.mode = "actual";
   account.market = "台股";
   const analytics = { available: true, stock_stats: [{ code: "2330", name: "台積電", total_profit: 1 }, { code: "2317", name: "鴻海", total_profit: 2 }], daily_stats: [], pair_days: [] };
   account.dashboard = { analytics: { 台股: analytics } };
-  actualAccountExpandedStockStats.add("2330");
+  stockRecords.openNow(["2330"]);
   renderStockStats(analytics);
   await wait(50);
   const stockRow = document.querySelector('tr[data-stock-stat-code="2330"]');

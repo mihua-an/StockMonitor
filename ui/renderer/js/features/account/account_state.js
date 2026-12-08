@@ -14,8 +14,6 @@ export const account = {
   currentView: "home",
   keyBound: false,
   daytradeMode: "overview",
-  daytradeBucketSelection: { kind: "", index: null },
-  daytradeWeekdaySelection: null,
   dailyAutoOpenPending: false,
   stockSortKey: localStorage.getItem("actualAccountStockSortKey") || "total_profit",
   stockSortDirection: localStorage.getItem("actualAccountStockSortDirection") || "desc",
@@ -28,13 +26,8 @@ export const account = {
   positionMarks: null,
 };
 
-export const actualAccountExpandedDays = new Set();
-
-export const actualAccountExpandedPairDays = new Set();
-
-export const actualAccountExpandedStockStats = new Set();
-
-export const actualAccountOpenStockTradeDetails = new Set();
+// The page's expandable record tables (components/expandable_records.js), each registered by its view.
+export const accountRecordTables = new Set();
 
 export const actualAccountStockTradeModes = new Map();
 
@@ -102,17 +95,12 @@ export function persistAccountSort(prefix, key, direction) {
 // once per App run). The
 // caller then redraws (and closes a replay, which is the page's).
 function clearOpenedRows() {
-  actualAccountExpandedDays.clear();
-  actualAccountExpandedPairDays.clear();
-  actualAccountExpandedStockStats.clear();
-  actualAccountOpenStockTradeDetails.clear();
+  accountRecordTables.forEach((records) => records.clear());
   actualAccountStockTradeModes.clear();
 }
 
 export function changeAccountMarket(market) {
   account.market = market;
-  account.daytradeBucketSelection = { kind: "", index: null };
-  account.daytradeWeekdaySelection = null;
   clearOpenedRows();
 }
 
@@ -120,8 +108,6 @@ export function changeAccountLedger(mode) {
   account.mode = mode;
   account.dashboard = null;
   account.daytradeMode = "overview";
-  account.daytradeBucketSelection = { kind: "", index: null };
-  account.daytradeWeekdaySelection = null;
   clearOpenedRows();
 }
 

@@ -89,5 +89,47 @@ def test_integers_and_numbers_outside_rust_b_types_are_refused(rule):
 
 def test_a_flow_number_too_large_for_a_float_is_a_problem_not_a_crash():
     problems = validate_flow_rules({"rules": [{"rule_id": "r", "threshold_type": "volume", "threshold": 10 ** 400,
-                                               "impact_ratio": 10 ** 400, "episode_gap_ms": 10}]})
-    assert {"THRESHOLD", "IMPACT_RATIO"} <= codes(problems)
+                                               "episode_gap_ms": 10, "member_min_fraction": 10 ** 400}]})
+    assert {"THRESHOLD", "MEMBER_MIN_FRACTION"} <= codes(problems)
+
+
+POINTS = [{"price": 10.0, "amount": 500_000.0}, {"price": 50.0, "amount": 750_000.0},
+          {"price": 100.0, "amount": 1_000_000.0}, {"price": 2250.0, "amount": 11_250_000.0}]
+CURVE = {"rule_id": "tw", "threshold_type": "amount_by_price", "price_points": POINTS, "unit": "lot", "unit_size": 1000,
+         "currency": "TWD", "episode_gap_ms": 1500, "episode_max_ms": 3000, "member_min_fraction": 0.5}
+
+
+def test_the_seeded_price_curve_is_valid():
+    from api.routes.config_routes import _seed_flow_rules
+
+    assert validate_flow_rules({"rules": [CURVE]}) == []
+    seeded = _seed_flow_rules()
+    assert validate_flow_rules(seeded) == []
+    assert seeded["rules"][0]["price_points"] == POINTS, "the user's 12-04 points"
+
+
+@pytest.mark.parametrize("change, code", [
+    ({"price_points": POINTS[:1]}, "PRICE_POINTS"),
+    ({"price_points": None}, "PRICE_POINTS"),
+    ({"price_points": [POINTS[1], POINTS[0]]}, "PRICE_POINTS"),
+    ({"price_points": [POINTS[0], {"price": 10.0, "amount": 600_000.0}]}, "PRICE_POINTS"),
+    ({"price_points": [POINTS[0], {"price": 50.0, "amount": 400_000.0}]}, "PRICE_POINTS"),
+    ({"price_points": [POINTS[0], {"price": 0, "amount": 600_000.0}]}, "PRICE_POINTS"),
+    ({"price_points": [POINTS[0], {"price": "50", "amount": 600_000.0}]}, "PRICE_POINTS"),
+    ({"price_points": [POINTS[0], {"price": 50.0}]}, "PRICE_POINTS"),
+    ({"price_points": [POINTS[0], {"price": 50.0, "amount": 600_000.0, "lots": 12}]}, "PRICE_POINTS"),
+    ({"price_points": [POINTS[0], 50.0]}, "PRICE_POINTS"),
+    ({"threshold": 500_000.0}, "PRICE_CURVE"),
+    ({"currency": ""}, "CURRENCY"),
+])
+def test_a_price_curve_rust_b_cannot_draw_is_refused(change, code):
+    # Rust B draws a power of the price between each two neighbouring points (rules.rs curve_amount): it needs two
+    # points or more, prices rising, and a cutoff that never falls as the price rises.
+    assert code in codes(validate_flow_rules({"rules": [{**CURVE, **change}]}))
+
+
+def test_only_a_price_curve_rule_carries_points_and_only_an_attack_its_member_fraction():
+    volume = {"rule_id": "v", "threshold_type": "volume", "threshold": 50}
+    assert "PRICE_CURVE" in codes(validate_flow_rules({"rules": [{**volume, "price_points": POINTS}]}))
+    assert "THRESHOLD" in codes(validate_flow_rules({"rules": [{"rule_id": "v", "threshold_type": "amount", "currency": "TWD"}]}))
+    assert "EPISODE_GAP" in codes(validate_flow_rules({"rules": [{**volume, "member_min_fraction": 0.5}]}))
