@@ -3,7 +3,7 @@ trades of a day followed each other -- over days whose every minute is written h
 from __future__ import annotations
 
 from array import array
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 
 import pytest
 
@@ -630,7 +630,7 @@ def wait_for(store):
 
 
 def store_of(tmp_path, broker, local=lambda *_key: [], now=datetime(2026, 10, 16, 10)):
-    return TradeDayBars(tmp_path / "bars.db", fetch=broker, local=local, clock=lambda: now.astimezone())
+    return TradeDayBars(tmp_path / "bars.db", fetch=broker, local=local, clock=lambda: now.replace(tzinfo=timezone(timedelta(hours=8))))
 
 
 def test_a_day_is_taken_from_this_machine_before_the_broker_and_kept(tmp_path):

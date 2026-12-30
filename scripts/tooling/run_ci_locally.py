@@ -12,6 +12,8 @@ The steps are read from .github/workflows/ci.yml each time, so this follows the 
     there as on CI -- checking only the locks' own versions let a test that imported starlette's TestClient (it
     needs httpx) pass here and fail on CI. node_modules is this checkout's own (`npm ci` is what made it);
   - every step runs even after one fails (CI stops at the first), so one local run lists every failure at once;
+  - every step runs in UTC (TZ), as GitHub's runner does: a test that took the machine's own zone for Taipei passed
+    here and failed only on CI. Python, Node and Electron's pages read it; the Rust runtimes never ask for the machine's zone;
   - every Electron process gets the CI machine (scripts/tooling/ci_machine.cjs through NODE_OPTIONS): reduced motion
     and a 1024x768 screen, as GitHub's runner has. Without it a UI test that depends on this machine's large screen or
     animation setting passes here and fails only on CI.
@@ -143,7 +145,7 @@ def is_app_checkout(root: Path) -> bool:
 def step_env(step: Step, python_bin: Path | None = None) -> dict[str, str]:
     """The environment a step runs in: the workflow's, the CI Python environment's python first on PATH, and every
     Electron process given the CI machine."""
-    env = {**os.environ, **step.env, "GITHUB_WORKSPACE": ROOT.as_posix(), "CI": "true"}
+    env = {**os.environ, **step.env, "GITHUB_WORKSPACE": ROOT.as_posix(), "CI": "true", "TZ": "UTC"}
     if python_bin is not None:
         env["PATH"] = str(python_bin) + os.pathsep + env.get("PATH", "")
         env["VIRTUAL_ENV"] = str(python_bin.parent)

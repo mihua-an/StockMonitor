@@ -5,7 +5,7 @@ from __future__ import annotations
 
 import json
 import tempfile
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest.mock import patch
 from urllib.parse import urlencode
@@ -22,6 +22,7 @@ from tests.support.paper_desk import make_desk
 
 FIXTURE = Path(__file__).resolve().parents[1] / "fixtures" / "account_page_answers.json"
 TODAY = "2026-11-03"
+TAIPEI = timezone(timedelta(hours=8))   # the machine's own zone would give CI (UTC) another answer
 NAMES = {"2330": "台積電", "2317": "鴻海", "2603": "長榮"}
 PREFIX = "/api/paper-wallet"
 
@@ -93,7 +94,7 @@ def answers() -> dict[str, dict]:
         ])
         router, book = APIRouter(), RuleBook(Path(folder) / "rules.json", lambda: datetime(2026, 11, 2, 8))
         _add_ledger_read_routes(router, PREFIX, ledger)
-        bars = TradeDayBars(Path(folder) / "bars.db", fetch=lambda *_asked: {}, local=lambda *_key: [], clock=lambda: datetime(2026, 11, 3, 15).astimezone())
+        bars = TradeDayBars(Path(folder) / "bars.db", fetch=lambda *_asked: {}, local=lambda *_key: [], clock=lambda: datetime(2026, 11, 3, 15, tzinfo=TAIPEI))
         for (market, code, day), (start, *closes) in PATHS.items():
             bars.save(market, code, day, [[start + 10 * step, close, close, close, close, 1] for step, close in enumerate(closes)], "test")
         _add_daytrade_review_routes(router, PREFIX, DaytradeReview(ledger, bars, industry=lambda code: INDUSTRIES[code], model_records=lambda _day, _codes: [], model_signature=lambda _day: None, rules=book))

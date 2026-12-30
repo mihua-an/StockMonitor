@@ -55,6 +55,7 @@ def test_every_step_gets_the_ci_machine():
     steps, _ = runner.load_steps()
     env = runner.step_env(next(step for step in steps if step.name == "Node contract tests"))
     assert f'--require "{runner.CI_MACHINE.as_posix()}"' in env["NODE_OPTIONS"]
+    assert env["TZ"] == "UTC", "GitHub's runner is not in Taipei"
     assert runner.CI_MACHINE.is_file()
 
 
