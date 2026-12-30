@@ -9,12 +9,21 @@ use market_runtime::remediation;
 use serde_json::{json, Value};
 use crate::contract::{SpecIdentity, PROTOCOL};
 use crate::cursor::DurableCursor;
+use crate::day_context::ContextSource;
 use crate::features::FeatureStore;
 use crate::queue::TaskQueue;
-use crate::{archive, baseline, cli, contract, daily_summary, dataset, engine, kbar_store, materialize, outbox, paper, persist, signals, timing, rules, verify};
+use crate::{archive, baseline, cli, contract, daily_summary, dataset, engine, kbar_store, materialize, outbox, pack_history, paper, persist, prediction_log, signals, timing, rules, verify};
 use market_runtime::calendar;
 use market_runtime::voided::Voided;
 use super::{shared::*, control_stdio::*, inference_runtime::*, checkpoint_service::*, stream_runtime::*};
+
+/// A US half day's sessions are shorter: a job that folds a US day splits it by the same calendar as Rust A (the built-in
+/// NYSE days, with OpenD's calendar when its caller names it).
+fn follow_us_half_days(us_trading_calendar: Option<std::path::PathBuf>) -> Result<(), String> {
+    let nyse = market_runtime::rollover::TradingCalendar::load_nyse(None).map_err(|e| format!("NYSE days unreadable: {e}"))?;
+    market_runtime::rollover::follow_us_half_days(market_runtime::rollover::FollowedUsCalendar::new(nyse, us_trading_calendar));
+    Ok(())
+}
 
 /// The offline modes: each answers on stdout (a JSON result line) and ends the process.
 pub fn run_job(mode: cli::Mode) {
@@ -36,16 +45,10 @@ pub fn run_job(mode: cli::Mode) {
                 println!("{}", json!({"ok": false, "status": "retryable", "error": format!("rules unreadable: {}", rule_problems.join("; "))}));
                 std::process::exit(1);
             }
-            // A US half day's sessions are shorter: the job splits by the same calendar as Rust A (the built-in NYSE
-            // days, with OpenD's calendar when Health names it).
             if let Some(path) = flags.get("--us-trading-calendar") {
-                match market_runtime::rollover::TradingCalendar::load_nyse(None) {
-                    Ok(nyse) => market_runtime::rollover::follow_us_half_days(
-                        market_runtime::rollover::FollowedUsCalendar::new(nyse, Some(path.into()))),
-                    Err(e) => {
-                        println!("{}", json!({"ok": false, "status": "retryable", "error": format!("NYSE days unreadable: {e}")}));
-                        std::process::exit(1);
-                    }
+                if let Err(error) = follow_us_half_days(Some(path.into())) {
+                    println!("{}", json!({"ok": false, "status": "retryable", "error": error}));
+                    std::process::exit(1);
                 }
             }
             // Progress lines go to stderr (materialize.rs); stdout carries only the result line.
@@ -59,6 +62,17 @@ pub fn run_job(mode: cli::Mode) {
                     println!("{}", json!({"ok": false, "status": "retryable", "error": error}));
                     std::process::exit(1);
                 }
+            }
+        }
+        // Offline: packed events beside the plain ones of dates stored before they were packed (pack_history.rs).
+        cli::Mode::PackHistory { options, us_trading_calendar } => {
+            let mut stderr = std::io::stderr();
+            let mut progress = dataset::Progress::new(&mut stderr, dataset::PROGRESS_INTERVAL);
+            let result = follow_us_half_days(us_trading_calendar).and_then(|_| pack_history::run(&options, &mut progress))
+                .unwrap_or_else(|error| json!({"ok": false, "error": error}));
+            println!("{result}");
+            if result["ok"] != json!(true) {
+                std::process::exit(1);
             }
         }
         // Offline: whether materialized partitions are still what their manifests describe (historical_store.py asks).
@@ -92,8 +106,8 @@ pub fn run_job(mode: cli::Mode) {
             }
         }
         // Offline: the daily summaries of sessions already in the historical store (daily_summary.rs).
-        cli::Mode::SummarizeHistory { historical_root, out_dir, source, dates } => {
-            let result = daily_summary::summarize_history(&historical_root, &out_dir, &source, &dates);
+        cli::Mode::SummarizeHistory { historical_root, out_dir, source, dates, rules } => {
+            let result = daily_summary::summarize_history(&historical_root, &out_dir, &source, &dates, &rules);
             println!("{result}");
             if result["ok"] != json!(true) {
                 std::process::exit(1);
@@ -115,8 +129,8 @@ pub fn run_job(mode: cli::Mode) {
         cli::Mode::GapReport { historical_root, source, market, trading_date, session, expected_codes } => {
             println!("{}", crate::history_gaps::report(&historical_root, &source, &market, &trading_date, &session, &expected_codes));
         }
-        cli::Mode::FeatureContext { source, dates, context } => {
-            let out: serde_json::Map<String, Value> = dates.iter().map(|d| (d.clone(), context.fingerprint(&source, d))).collect();
+        cli::Mode::FeatureContext { source, dates, codes, context } => {
+            let out: serde_json::Map<String, Value> = dates.iter().map(|d| (d.clone(), context.fingerprint(&source, d, &codes))).collect();
             println!("{}", json!({"ok": true, "dates": out}));
         }
         cli::Mode::Daemon(_) => unreachable!("the daemon is not a job"),
@@ -223,13 +237,16 @@ pub fn run_daemon(options: cli::DaemonOptions) {
         reload: AtomicBool::new(false), reschedule: AtomicBool::new(false), ready_said: AtomicBool::new(false), capture: Mutex::new(None),
         startup_only: Mutex::new(None), restart_required: Mutex::new(Vec::new()), config_state: Mutex::new(json!({"state": "ABSENT"})), checkpoint_failed_by_stage: Mutex::new(Default::default()), checkpoint_retry: Mutex::new(None),
         incompatible: Mutex::new(None), stop_deadline: Mutex::new(None),
-        archive: Mutex::new(archive::Archive::new(options.events_dir.clone())), baselines: baselines.clone(),
+        archive: Mutex::new(archive::Archive::new(options.events_dir.clone())), predictions: Mutex::new(prediction_log::PredictionLog::new(options.events_dir.clone())),
+        baselines: baselines.clone(),
     });
     remediation::init(SERVICE_ID, &shared.instance);
 
     // Restore the checkpoint (bumping the projection epoch: results published after it by the previous
     // incarnation must be superseded, never mistaken for older ones).
     let (rules_set, rule_problems) = rules::load(config_root.as_deref(), None);
+    // The features judge a large order by the same rules as the engine.
+    let context = ContextSource { rules: Arc::new(rules_set.clone()), ..options.context.clone() };
     let current_label = persist::label(&rules_set, calendar::Calendar::bundled(), &voided);
     let (loaded, source, problems) = persist::load(&data_dir, &current_label);
     if !problems.is_empty() {
@@ -243,7 +260,7 @@ pub fn run_daemon(options: cli::DaemonOptions) {
             detail: json!({"selected": source, "problems": problems, "cursor": cursor})});
     }
     let mut local = Local {
-        cursor: DurableCursor::default(), features: FeatureStore::with_context(options.context.clone()), pending_inference: Default::default(), engine: engine::Engine::new(calendar::Calendar::default(), rules_set.clone()),
+        cursor: DurableCursor::default(), features: FeatureStore::with_context(context.clone()), pending_inference: Default::default(), engine: engine::Engine::new(calendar::Calendar::default(), rules_set.clone()),
         // Without a checkpoint B cannot know the epoch A last accepted. Starting at 1 made A reject the whole rebuilt
         // projection as a stale epoch ("1 < 9") and keep serving what the previous incarnation said.
         // Wall-clock seconds are above any epoch a checkpointed restart (+1 each) could have reached.
@@ -276,7 +293,7 @@ pub fn run_daemon(options: cli::DaemonOptions) {
         engine.cal = calendar::Calendar::default();
         engine.rules = rules_set;
         local.engine = engine;
-        local.features = FeatureStore::from_image(body.features, options.context.clone());
+        local.features = FeatureStore::from_image(body.features, context);
         local.paper = paper::PaperDesk::restore(body.paper);
         local.cursor.cursor = body.cursor;
         local.cursor.head = body.cursor;

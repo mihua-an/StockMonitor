@@ -9,6 +9,7 @@ const PAGE_HOOKS = Object.freeze({
   layouts: { mount: "initLayoutsPage", load: (mod) => mod.layoutsPageStarted() },
   datacenter: { mount: "initDataCenterPage", load: (mod) => mod.loadDataCenterPage?.() },
   account: { mount: "initAccountLedgerPage", load: (mod) => mod.refreshAccountLedgerPage?.(true) },
+  simulator: { mount: "initSimulatorPage", load: (mod) => mod.showSimulatorPage() },
   settings: { mount: "initSettingsPage", load: (mod) => mod.refreshSettingsPage?.() },
 });
 

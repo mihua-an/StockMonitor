@@ -6,7 +6,7 @@
 /* ===== Frame: category nav on the left, one category at a time ===== */
 .settings-layout {
   display: grid;
-  grid-template-columns: 168px minmax(0, 1fr);
+  grid-template-columns: var(--settings-nav-width, 168px) minmax(0, 1fr);
   height: 100%;
   min-height: 0;
 }
@@ -16,7 +16,7 @@
   flex-direction: column;
   gap: 4px;
   min-height: 0;
-  padding: 10px;
+  padding: 10px var(--settings-nav-pad, 10px);
   overflow: hidden;
   border-right: 1px solid var(--blue-800x-19);
   background: var(--blue-900x-5);
@@ -92,6 +92,7 @@
 
 /* A title in a row of its own with the page's switches (帳務), not above the content. */
 .settings-page-title.is-inline {
+  white-space: nowrap;
   margin: 0;
 }
 
@@ -787,6 +788,10 @@
   background: var(--slate-800);
 }
 
+.settings-seg[hidden] {
+  display: none;
+}
+
 .settings-seg-btn {
   position: relative;
   z-index: 1;
@@ -863,10 +868,6 @@
   background: var(--pane-border);
 }
 
-.settings-tiles.is-3 {
-  grid-template-columns: repeat(3, minmax(0, 1fr));
-}
-
 .settings-tiles.is-5 {
   grid-template-columns: repeat(5, minmax(0, 1fr));
 }
@@ -926,36 +927,7 @@
   color: var(--slate-400);
 }
 
-.settings-tile-note {
-  margin-top: 3px;
-  font-size: 12px;
-  color: var(--slate-400);
-}
-
-/* A tile holding two values side by side (多 / 空). */
-.settings-tile-split {
-  display: grid;
-  grid-template-columns: 1fr 1fr;
-  gap: 12px;
-  margin-top: 4px;
-}
-
-/* A usage bar under a value (今日已用額度). */
-.settings-meter {
-  height: 6px;
-  margin-top: 8px;
-  border-radius: 3px;
-  background: var(--slate-800);
-  overflow: hidden;
-}
-
-.settings-meter-fill {
-  height: 100%;
-  border-radius: 3px;
-  background: var(--blue-400);
-}
-
-/* ===== Two columns of groups side by side (當沖分析's figures, 模型中心's two sides) ===== */
+/* ===== Two columns of groups side by side (損益分布's figures, 模型中心's two sides) ===== */
 .settings-columns {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
@@ -964,26 +936,6 @@
 
 .settings-columns > * {
   min-width: 0;
-}
-
-/* ===== An empty group: a line in the middle, optionally with a check mark above it ===== */
-.settings-empty {
-  padding: 36px 16px;
-  text-align: center;
-  color: var(--slate-400);
-  font-size: 14px;
-}
-
-.settings-empty-icon {
-  display: block;
-  width: 34px;
-  height: 34px;
-  margin: 0 auto 8px;
-  border-radius: 50%;
-  background: color-mix(in srgb, var(--status-ok) 18%, transparent);
-  color: var(--status-ok);
-  font-size: 18px;
-  line-height: 34px;
 }
 
 /* ===== Badge: a word in a capsule (買進 red, 賣出 green, 當沖 / 一般 plain) ===== */
@@ -998,16 +950,6 @@
   font-size: 12px;
   font-weight: 600;
   white-space: nowrap;
-}
-
-.settings-badge.is-buy {
-  background: color-mix(in srgb, var(--price-up-color) 16%, transparent);
-  color: var(--price-up-color);
-}
-
-.settings-badge.is-sell {
-  background: color-mix(in srgb, var(--price-down-color) 16%, transparent);
-  color: var(--price-down-color);
 }
 
 /* A state: green done, amber a gap or a retry, blue repaired, red a failure. */
@@ -1060,8 +1002,7 @@
   stroke-linejoin: round;
 }
 
-.settings-row-btn:hover:not(:disabled),
-.settings-row-btn.is-open {
+.settings-row-btn:hover:not(:disabled) {
   background: color-mix(in srgb, var(--blue-400) 20%, transparent);
   color: var(--blue-400);
 }

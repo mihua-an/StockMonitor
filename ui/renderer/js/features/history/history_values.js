@@ -31,15 +31,11 @@ export function historyReplayClockMinute(value) {
 
 export function historyTradeInterval(pair = historyState.activeTradeReview) {
   if (!pair) return null;
-  return buildTradeInterval({ entryTime: pair.entry_ref, exitTime: pair.exit_ref });
+  return buildTradeInterval({ entryTime: pair.entry.time, exitTime: pair.exit.time });
 }
 
-export function historyTradeEntryPrice(pair = historyState.activeTradeReview) {
-  if (!pair) return null;
-  const isShort = String(pair.direction || "") === "空";
-  const value = Number(isShort ? pair.sell_price : pair.buy_price);
-  return Number.isFinite(value) && value > 0 ? value : null;
-}
+/** The price the trade was entered at, null without a trade. */
+export const historyTradeEntryPrice = (pair = historyState.activeTradeReview) => pair?.entry.price ?? null;
 
 export function setActiveHistoryTradeReview(pair) {
   historyState.activeTradeReview = pair ? { ...pair } : null;
@@ -61,8 +57,8 @@ export function historyTradeReplayStatus(pair = activeHistoryTradeForCurrent()) 
 }
 
 /** Where the replay time `clock` ("HH:MM:SS") is against `pair`'s holding: inside it, before its entry or after its
- * exit (歷史回放's trade review and 帳務's 配對回放 alike). */
-export function tradeReplayStatus(pair, clock) {
+ * exit. */
+function tradeReplayStatus(pair, clock) {
   if (!pair) return { inside: false, before: false, after: false, currentMinute: null };
   const interval = historyTradeInterval(pair);
   const currentMinute = historyReplayClockMinute(clock);

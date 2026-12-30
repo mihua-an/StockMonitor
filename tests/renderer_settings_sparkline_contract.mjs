@@ -32,7 +32,7 @@ assert.equal(trend([null, 1]), "", "fewer than two samples draws nothing");
 const row = cpuTrendHtml(at([undefined, 1, 2, 3]));
 assert.match(row, /^<svg class="settings-spark"/);
 assert.equal(pens(row), "ML" + "L");
-assert.match(cpuTrendHtml([]), /muted/, "no line yet: the cell says so");
+assert.match(cpuTrendHtml([]), /muted">--</, "no line yet: the cell says so as every missing value does");
 assert.match(cpuTrendHtml(at([null, 1])), /muted/);
 
 // The page keeps only Health's trend points (core/monitoring_trend.js) and no line of its own.

@@ -39,13 +39,13 @@ const { createTradeForm } = require("../ui/main/trade_form");
   const settingsReads = [];
   const form = createTradeForm({ fetch: formSettings(fetch, savedFormConfig("https://docs.google.com/forms/d/e/test/viewform?entry.99=fixed", placeholders), settingsReads), urlFor: settingsUrlFor });
   const result = await form.submitGoogleFormTrade({
-    trade: { trade_date: "2026-09-04", market: "台股", action: "買進", code: "2330", trade_info: "1000@100", trade_time: "0912" },
+    trade: { trade_date: "2026-09-04", market: "台股", action: "買進", code: "2330", trade_info: "1000@100", trade_time: "09:12:33" },
   });
   assert.equal(result.ok, true);
   const submission = calls[1];
   assert.equal(submission.url, "https://docs.google.com/forms/d/e/test/formResponse");
   const params = new URLSearchParams(submission.options.body);
-  assert.equal(params.get("entry.6"), "09:12");
+  assert.equal(params.get("entry.6"), "09:12:33", "the form is sent the time as precise as it was entered");
   assert.equal(params.get("entry.99"), "fixed");
   // The ledger sync after a new trade is the trade window's own request (trade_window.js), not main's.
   assert.equal(form.syncActualAccountAfterTradeAdd, undefined);

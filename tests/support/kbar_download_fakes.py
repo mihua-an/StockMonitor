@@ -51,3 +51,9 @@ def store_import(root, payload):
         held["intraday"][day["date"]] = {"1": day["minutes"]}
     path.write_text(json.dumps({"schema": "kbar-code-v2", "sessions": {"DAY": held}}), encoding="utf-8")
     return {"ok": True, "imported": len(payload["days"]), "held": 0}
+
+
+def job_count(manager) -> int:
+    """How many download jobs the manager has recorded."""
+    with manager.jobs.connect() as conn:
+        return int(conn.execute("SELECT COUNT(*) FROM kbar_download_jobs").fetchone()[0])

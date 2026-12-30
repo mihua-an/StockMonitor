@@ -1,5 +1,5 @@
 // 技術分析's candles, as data. Today's come from Market Runtime as they are (the minute trend, Rust B's fixed K, the
-// session's OHLCV in `day`); the earlier local days come from history_api with the N-minute bars Rust B folded for each
+// date's daily bar in `day.daily_bar`: a US day's is its regular session's); the earlier local days come from history_api with the N-minute bars Rust B folded for each
 // (native/analysis_runtime/src/kbar_store.rs: cut on that day's own sessions, a US half day's included), or as daily
 // bars. No N-minute bar is made here: only the weekly and monthly candles are folded from the daily bars.
 import { numberOrNull as finite } from "../../core/numbers.js";
@@ -12,7 +12,8 @@ export function timeframeResolution(timeframe) {
   return Number.isFinite(Number(timeframe)) ? "minute" : "day";
 }
 
-function clock(minute) {
+/** A minute of the day as "HH:MM". */
+export function minuteClock(minute) {
   const m = Number(minute);
   return Number.isFinite(m) ? `${String(Math.floor(m / 60) % 24).padStart(2, "0")}:${String(m % 60).padStart(2, "0")}` : "--";
 }
@@ -21,7 +22,7 @@ const monthDay = (date) => date.slice(5).replace("-", "/");
 const fullDate = (date) => date.replaceAll("-", "/");
 
 function intradayBar(date, minute, ohlc, volume) {
-  return { key: `${date}|${minute}`, label: clock(minute), crosshairLabel: date ? `${monthDay(date)} ${clock(minute)}` : clock(minute),
+  return { key: `${date}|${minute}`, label: minuteClock(minute), crosshairLabel: date ? `${monthDay(date)} ${minuteClock(minute)}` : minuteClock(minute),
     minute: Number(minute), ...ohlc, volume };
 }
 
@@ -34,8 +35,9 @@ function ohlcOf(raw) {
 export function technicalBars(state = {}, timeframe = "5", date = "") {
   const key = String(timeframe);
   if (timeframeResolution(key) === "day") {
-    const ohlc = ohlcOf(state?.day);
-    return ohlc && date ? [{ trading_date: date, ...ohlc, volume: finite(state.day.volume) ?? 0 }] : [];
+    const daily = state?.day?.daily_bar;
+    const ohlc = ohlcOf(daily);
+    return ohlc && date ? [{ trading_date: date, ...ohlc, volume: finite(daily.volume) ?? 0 }] : [];
   }
   const toBar = (raw, minute, volume) => {
     const ohlc = ohlcOf(raw);

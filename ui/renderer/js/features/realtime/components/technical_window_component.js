@@ -117,10 +117,11 @@ export class TechnicalWindowComponent {
 
   #drawHeader() {
     const listed = this.items.find((item) => item.code === this.code);
-    const figures = this.code ? productQuoteFigures(this.#row(listed || { code: this.code, name: "" })) : null;
+    const row = this.code ? this.#row(listed || { code: this.code, name: "" }) : null;
+    const figures = row?.marketRead ? productQuoteFigures(row) : null;   // none until the session names a trading date
     const header = this.root.querySelector(".product-quote-header");
     const set = (role, text) => { const node = header.querySelector(`[data-role="${role}"]`); syncText(node, text); return node; };
-    set("product-name", this.code ? (figures?.name || this.code) : "--");
+    set("product-name", this.code ? (figures?.name || row.name || this.code) : "--");
     set("product-code", this.code || "----");
     const tone = quoteMoveClass(figures?.change ?? null);
     const price = set("product-price", figures?.priceText ?? "--");

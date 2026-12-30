@@ -13,8 +13,7 @@ assert.doesNotMatch(productList, /tbody tr\.active/, "product rows carry product
 assert.doesNotMatch(productList, /product-list-selected-row td \{\s*outline-color/, "no outline colour on a cell without an outline");
 
 const account = css("pages/account.css");
-assert.doesNotMatch(account, /\.account-market-switch\.is-invisible/, "base.css .is-invisible already hides it");
-assert.equal(count(account, /^\.account-daytrade-period-grid \{/gm), 1, "the period grid is one rule (outside its media query)");
+assert.equal(count(account, /^\.account-table > table > thead > tr > th \{/gm), 1, "a title cell is one rule (outside its media query)");
 
 assert.doesNotMatch(js("features/account/trade_editor_form.js"), /classList\.toggle\("disabled"/, "no class that no rule reads");
 assert.match(css("components/paper-order-popover.css"), /\.paper-order-popover-message\.error \{\s*color: var\(--status-error\);/,

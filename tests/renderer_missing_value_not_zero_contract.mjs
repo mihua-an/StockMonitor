@@ -1,25 +1,24 @@
 import assert from "node:assert/strict";
 
 // A missing figure (null, "", undefined) is shown as missing -- never as 0, $0, 0.00% or 0 MB.
-const { createAccountReadViewPresentation } = await import("../ui/renderer/js/features/account/read_views.js");
-const view = createAccountReadViewPresentation();
-for (const missing of [null, "", undefined]) {
-  assert.equal(view.money(missing), "--");
-  assert.equal(view.price(missing), "--");
-  assert.equal(view.signedMoney(missing), "--");
-  assert.equal(view.qty(missing), "--");
-  assert.equal(view.percent(missing), "-");
-  assert.equal(view.signedPercent(missing), "-");
-  assert.equal(view.ratio(missing), "-");
-  assert.equal(view.metricMoney(missing), "-");
+const view = await import("../ui/renderer/js/core/ledger_money.js");
+for (const missing of [null, "", undefined, "-", true]) {
+  for (const text of ["moneyText", "balanceText", "priceText", "qtyText", "percentText", "ratioText", "minutesText"]) assert.equal(view[text](missing), "--", text);
 }
-assert.equal(view.money(0), "0", "a real zero is still zero");
-assert.equal(view.signedMoney(1200), "1,200");
-// A trade price as struck: 美股 2..4 decimals, 台股 up to 2; money stays money().
-assert.equal(view.price(150.5, "美股"), "150.50");
-assert.equal(view.price(123.4567, "美股"), "123.4567");
-assert.equal(view.price(150.5, "台股"), "150.5");
-assert.equal(view.price(0, "美股"), "0.00", "a real zero price is not missing");
+assert.equal(view.moneyText(0), "0", "a real zero is still zero");
+assert.equal(view.moneyText(-1200), "1,200", "money has no sign: its colour says which way it went");
+assert.equal(view.moneyText(76.5, "美股"), "76.50");
+assert.equal(view.balanceText(-1200.4), "-1,200", "a balance below zero has nothing else to say so");
+assert.equal(view.balanceText(-0.4), "0", "never -0");
+assert.equal(view.qtyText(-1000), "-1,000", "a short's shares are its direction");
+assert.equal(view.percentText(-0.0129, 2), "1.29%");
+assert.equal(view.minutesText(213), "3 時 33 分");
+// A trade price as struck: 美股 2..4 decimals, 台股 2; money stays moneyText().
+assert.equal(view.priceText(150.5, "美股"), "150.50");
+assert.equal(view.priceText(123.4567, "美股"), "123.4567");
+assert.equal(view.priceText(150.5, "台股"), "150.50");
+assert.equal(view.priceText(100), "100.00");
+assert.equal(view.priceText(0, "美股"), "0.00", "a real zero price is not missing");
 
 const { bytesText } = await import("../ui/renderer/js/core/diagnostics_format.js");
 assert.equal(bytesText(null), null, "a missing size is null; the page says its blank");

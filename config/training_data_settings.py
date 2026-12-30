@@ -9,7 +9,8 @@ active revision at every run (service/analysis/online_training/job.py):
   10-22). The raw history has its own retention (``storage_retention``): the training data is derived from it, kept
   after the raw data is gone, and cannot be derived again once both are gone.
 * ``window_trading_days`` -- how many of the newest 完整 trading dates (every stock's ticks reconcile) one run trains
-  on; the incomplete dates the window reaches (since the first of them, or within the newest that many trading dates)
+  on; ``null`` = all of them, the default, at most MAX_WINDOW_TRADING_DAYS either way (``window_days``,
+  what a run reads). The incomplete dates the window reaches (since the first of them, or within the newest that many trading dates)
   are test data only (service/analysis/online_training/job.training_window).
 """
 from __future__ import annotations
@@ -19,7 +20,7 @@ from typing import Any
 
 MAX_RETENTION_DAYS = 3650
 MAX_WINDOW_TRADING_DAYS = 250
-DEFAULTS: dict[str, Any] = {"retention_days": None, "window_trading_days": 20}
+DEFAULTS: dict[str, Any] = {"retention_days": None, "window_trading_days": None}
 
 
 def _problem(code: str, message: str) -> dict[str, Any]:
@@ -40,9 +41,15 @@ def validate(values: dict[str, Any]) -> list[dict[str, Any]]:
     if "retention_days" not in values or (days is not None and not (_whole(days) and 1 <= days <= MAX_RETENTION_DAYS)):
         problems.append(_problem("RETENTION_DAYS", f"retention_days must be null (forever) or 1..{MAX_RETENTION_DAYS}"))
     window = values.get("window_trading_days")
-    if not (_whole(window) and 1 <= window <= MAX_WINDOW_TRADING_DAYS):
-        problems.append(_problem("WINDOW_TRADING_DAYS", f"window_trading_days must be 1..{MAX_WINDOW_TRADING_DAYS}"))
+    if "window_trading_days" not in values or (window is not None and not (_whole(window) and 1 <= window <= MAX_WINDOW_TRADING_DAYS)):
+        problems.append(_problem("WINDOW_TRADING_DAYS", f"window_trading_days must be null (all) or 1..{MAX_WINDOW_TRADING_DAYS}"))
     return problems
+
+
+def window_days(settings: dict[str, Any]) -> int:
+    """The most 完整 trading dates one run trains on under `settings` (``training_data``)."""
+    window = settings["window_trading_days"]
+    return MAX_WINDOW_TRADING_DAYS if window is None else int(window)
 
 
 def training_data(config_root: Path | None = None) -> dict[str, Any]:

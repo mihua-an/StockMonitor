@@ -1,0 +1,128 @@
+{
+ "about": "A stock's prints and books and what Rust B accumulates of them: minutes, price ladder and large orders. Both run it: native/analysis_runtime/src/accum.rs `shared_cases_accumulate_as_the_simulator_does` and tests/trade_simulator_tape_contract.mjs (交易模擬's tape.js).",
+ "steps": "[\"book\", clock, bids, asks] or [\"trade\", clock, price, volume, side as the source marks it, \"\" | \"auction\" | \"no_last_sale\"]; `large` names the steps (from 1) that are large orders.",
+ "cases": [
+  {
+   "name": "開盤與收盤的集合競價不分內外盤，也不是大單", "reference": 100,
+   "rule": {"rule_id": "lots", "match": {"source": "shioaji", "market": "STK"}, "threshold_type": "volume", "threshold": 100, "unit": "lot", "unit_size": 1000, "currency": "TWD"},
+   "steps": [
+    ["trade", "09:00:00", 100, 924, -1, "auction"],
+    ["book", "09:00:01", [[99.9, 20]], [[100, 30]]],
+    ["trade", "09:00:02", 100, 5, 1, ""],
+    ["trade", "09:00:03", 99.9, 7, -1, ""],
+    ["trade", "13:30:00", 101, 8052, 1, "auction"]
+   ],
+   "minutes": {"540": {"open": 100, "high": 100, "low": 99.9, "close": 99.9, "volume": 936, "buy": 5, "sell": 7, "unknown": 924},
+               "810": {"open": 101, "high": 101, "low": 101, "close": 101, "volume": 8052, "buy": 0, "sell": 0, "unknown": 8052}},
+   "ladder": [[99.9, 0, 7, 0], [100, 5, 0, 924], [101, 0, 0, 8052]],
+   "large": []
+  },
+  {
+   "name": "不算收盤價的成交只有量", "reference": 100,
+   "rule": {"rule_id": "lots", "match": {"source": "shioaji", "market": "STK"}, "threshold_type": "volume", "threshold": 100, "unit": "lot", "unit_size": 1000, "currency": "TWD"},
+   "steps": [
+    ["book", "09:01:00", [[99.9, 20]], [[100, 30]]],
+    ["trade", "09:01:01", 100, 5, 1, ""],
+    ["trade", "09:01:02", 120, 500, 1, "no_last_sale"],
+    ["trade", "09:01:03", 101, 2, -1, ""]
+   ],
+   "minutes": {"541": {"open": 100, "high": 101, "low": 100, "close": 101, "volume": 507, "buy": 5, "sell": 2, "unknown": 500}},
+   "ladder": [[100, 5, 0, 0], [101, 0, 2, 0]],
+   "large": []
+  },
+  {
+   "name": "延後收盤 13:33 的撮合是 13:30 那一分鐘的收盤", "reference": 73,
+   "rule": {"rule_id": "lots", "match": {"source": "shioaji", "market": "STK"}, "threshold_type": "volume", "threshold": 100, "unit": "lot", "unit_size": 1000, "currency": "TWD"},
+   "steps": [
+    ["book", "13:24:58", [[73, 4]], [[73.1, 6]]],
+    ["trade", "13:24:59", 73.1, 10, 1, ""],
+    ["trade", "13:33:00", 72.7, 2, -1, "auction"]
+   ],
+   "minutes": {"804": {"open": 73.1, "high": 73.1, "low": 73.1, "close": 73.1, "volume": 10, "buy": 10, "sell": 0, "unknown": 0},
+               "810": {"open": 72.7, "high": 72.7, "low": 72.7, "close": 72.7, "volume": 2, "buy": 0, "sell": 0, "unknown": 2}},
+   "ladder": [[72.7, 0, 0, 2], [73.1, 10, 0, 0]],
+   "large": []
+  },
+  {
+   "name": "連續攻擊累積到門檻，中間不算收盤價的成交不算在內", "reference": 100,
+   "rule": {"rule_id": "curve", "match": {"source": "shioaji", "market": "STK"}, "threshold_type": "amount_by_price",
+            "price_points": [{"price": 10, "amount": 500000}, {"price": 50, "amount": 750000}, {"price": 100, "amount": 1000000}, {"price": 2250, "amount": 11250000}],
+            "unit": "lot", "unit_size": 1000, "currency": "TWD", "episode_gap_ms": 500, "episode_max_ms": 3000, "member_min_fraction": 0.5},
+   "steps": [
+    ["book", "09:05:00", [[99.9, 500]], [[100, 500]]],
+    ["trade", "09:05:00.100", 100, 4, 1, ""],
+    ["trade", "09:05:00.200", 100, 6, 1, ""],
+    ["trade", "09:05:00.300", 100, 50, 1, "no_last_sale"],
+    ["trade", "09:05:00.400", 100, 6, 1, ""],
+    ["trade", "09:05:10", 99.9, 11, -1, ""],
+    ["trade", "09:05:20", 99.9, 9, -1, ""]
+   ],
+   "minutes": {"545": {"open": 100, "high": 100, "low": 99.9, "close": 99.9, "volume": 86, "buy": 16, "sell": 20, "unknown": 50}},
+   "ladder": [[99.9, 0, 20, 0], [100, 16, 0, 0]],
+   "large": [3, 5, 6]
+  },
+  {
+   "name": "來源沒標方向的，看當時的五檔", "reference": 50,
+   "rule": {"rule_id": "curve", "match": {"source": "shioaji", "market": "STK"}, "threshold_type": "amount_by_price",
+            "price_points": [{"price": 10, "amount": 500000}, {"price": 50, "amount": 750000}, {"price": 100, "amount": 1000000}, {"price": 2250, "amount": 11250000}],
+            "unit": "lot", "unit_size": 1000, "currency": "TWD", "episode_gap_ms": 500, "episode_max_ms": 3000, "member_min_fraction": 0.5},
+   "steps": [
+    ["book", "10:00:00", [[49.9, 5]], [[50.1, 5]]],
+    ["trade", "10:00:01", 50.1, 15, 0, ""],
+    ["trade", "10:00:02", 49.9, 2, 0, ""],
+    ["trade", "10:00:03", 50, 1, 0, ""]
+   ],
+   "minutes": {"600": {"open": 50.1, "high": 50.1, "low": 49.9, "close": 50, "volume": 18, "buy": 15, "sell": 2, "unknown": 1}},
+   "ladder": [[49.9, 0, 2, 0], [50, 0, 0, 1], [50.1, 15, 0, 0]],
+   "large": [2]
+  },
+  {
+   "name": "剛好等於成員門檻的成交也算在攻擊裡", "reference": 2250,
+   "rule": {"rule_id": "curve", "match": {"source": "shioaji", "market": "STK"}, "threshold_type": "amount_by_price",
+            "price_points": [{"price": 10, "amount": 500000}, {"price": 50, "amount": 750000}, {"price": 100, "amount": 1000000}, {"price": 2250, "amount": 11250000}],
+            "unit": "lot", "unit_size": 1000, "currency": "TWD", "episode_gap_ms": 500, "episode_max_ms": 3000, "member_min_fraction": 0.4},
+   "steps": [
+    ["book", "09:05:00", [[2245, 50]], [[2250, 50]]],
+    ["trade", "09:05:00.100", 2250, 2, 1, ""],
+    ["trade", "09:05:00.200", 2250, 2, 1, ""],
+    ["trade", "09:05:00.300", 2250, 2, 1, ""]
+   ],
+   "minutes": {"545": {"open": 2250, "high": 2250, "low": 2250, "close": 2250, "volume": 6, "buy": 6, "sell": 0, "unknown": 0}},
+   "ladder": [[2250, 6, 0, 0]],
+   "large": [2, 3, 4]
+  }
+ ],
+ "windows_about": "The rolling windows, the 1／3／5-minute bar and 量變 at a moment, in Taipei clocks: accum.rs `shared_windows_read_as_the_simulator_does` and the same JS test. A US case is 2026-09-30's morning in Taipei: New York is 12 hours behind, 夜盤 opens at 08:00 (20:00) and the next US date begins at 12:00; `references` are those of the two dates, `baseline` a minute's volume the day before. `steps`: [clock, price, volume]. `at`: { change: percent by window, k: percent by bar, compare: [the minute compared, percent] or null }.",
+ "windows": [
+  {
+   "name": "夜盤剛開盤不回頭拿盤後的價，過了紐約午夜接著算同一個夜盤", "market": "US", "references": [100, 110], "baseline": {"08:00": 8, "12:00": 4},
+   "steps": [["07:59:00", 105, 3], ["08:00:10", 106, 4], ["08:01:10", 108, 6], ["11:59:30", 109, 2], ["12:00:40", 111, 5]],
+   "at": {
+    "08:00:05": {"change": {"1": 5, "60": 5}, "k": {"1": 0, "5": 0}, "compare": null},
+    "08:00:30": {"change": {"1": 6, "3": 6, "60": 6}, "k": {"1": 0, "5": 0}, "compare": null},
+    "08:01:30": {"change": {"1": 8, "5": 8}, "k": {"1": 0, "3": 1.8867924528301887}, "compare": ["08:00", -50]},
+    "08:02:30": {"change": {"1": 1.8867924528301887, "3": 8}, "k": {"1": 0, "3": 1.8867924528301887}, "compare": ["08:01", null]},
+    "12:00:20": {"change": {"1": null, "60": null}, "k": {"1": null, "5": null}, "compare": null},
+    "12:00:50": {"change": {"1": 2.7777777777777777, "60": 2.7777777777777777}, "k": {"1": 0, "5": 0}, "compare": null},
+    "12:01:30": {"change": {"1": 1.8348623853211008, "3": 2.7777777777777777}, "k": {"1": 0, "3": 0}, "compare": ["12:00", 25]}
+   }
+  },
+  {
+   "name": "夜盤還沒成交過，過了紐約午夜從新日期的參考價算", "market": "US", "references": [100, 110], "baseline": {},
+   "steps": [["07:59:00", 105, 3], ["12:01:10", 121, 5]],
+   "at": {
+    "09:00:00": {"change": {"1": 5, "60": 5}, "k": {"1": 0}, "compare": ["08:59", null]},
+    "12:01:30": {"change": {"1": 10, "60": 10}, "k": {"1": 0}, "compare": ["12:00", null]}
+   }
+  },
+  {
+   "name": "收盤競價只有一筆，那一分鐘比自己；收盤後照舊", "market": "STK", "references": [100], "baseline": {"13:24": 6, "13:30": 100},
+   "steps": [["13:24:30", 100, 3], ["13:30:00", 101, 50]],
+   "at": {
+    "13:25:10": {"change": {"1": 0, "60": 0}, "k": {"1": 0}, "compare": ["13:24", -50]},
+    "13:30:20": {"change": {"1": 1, "60": 1}, "k": {"1": 0}, "compare": ["13:30", -50]},
+    "13:31:20": {"change": {"1": 1, "60": 1}, "k": {"1": 0}, "compare": ["13:30", -50]}
+   }
+  }
+ ]
+}

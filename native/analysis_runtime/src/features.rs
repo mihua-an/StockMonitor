@@ -29,6 +29,11 @@
 //! would have on time. What follows the tape as it goes -- the last price, the crossings, the running open and average
 //! -- stays with the newest event by exchange time.
 //!
+//! Large and small orders are the screens' (large_order.rs, under the flow rules in force, `ContextSource::rules`): a
+//! judged print is one or the other, by its amount against the price's cutoff or as part of an attack, and an attack
+//! that qualifies turns its earlier prints large. Figures over prints that could not be judged (no flow rule, no
+//! reference price) are missing.
+//!
 //! The `*_this_minute` columns are the minute in progress (the scope's newest, L + 1) up to the sample: a burst or a
 //! large print shows at once instead of when its minute completes. Their only time is the sample's own.
 //!
@@ -47,11 +52,14 @@ use serde_json::{json, Map, Value};
 
 use crate::accum::{close_span, open_span, span_state};
 use crate::day_context::{ContextSource, DayContext, History, BEHAVIOUR_COLUMNS};
+use crate::large_order::{self, BookTop, Episode, Print};
+use crate::rules::RuleSet;
 
 /// What this fold computes, for the training data made with it: a stored shard is reused only under the same value
-/// (service/analysis/online_training/dataset.py). Change it whenever the numbers of an existing column change while
-/// the column list, and so the FeatureSpec digest, stays the same.
-pub const FOLD_VERSION: &str = "single-fold-3";
+/// (service/analysis/online_training/dataset.py). Change it whenever the numbers of an existing column, or what a
+/// shard states about the partitions it read, change while the column list, and so the FeatureSpec digest, stays the
+/// same.
+pub const FOLD_VERSION: &str = "single-fold-5";
 /// The book per minute kept for the book_flow windows (the longest window plus its margin).
 const KEEP_BOOK_MINUTES: i32 = 64;
 const WARMUP_MINUTES: i32 = 5;
@@ -78,9 +86,6 @@ fn closing_book() -> i32 {
     stock_day().last_continuous() + 1
 }
 const STD_WINDOWS: [i32; 5] = [5, 10, 15, 30, 60];
-/// One print of at least this many lots is large (the user's single-print 大單 threshold), under SMALL_LOTS small.
-const LARGE_LOTS: f64 = 50.0;
-const SMALL_LOTS: f64 = 10.0;
 /// online-v3 numeric columns, in spec order (spec/feature_spec_online_v3.json): online-v2's (179 since the 11-08 removal), then the minute in
 /// progress and the stock's behaviour.
 pub const NUMERIC_COLUMNS: [&str; 195] = [
@@ -181,6 +186,8 @@ struct MinuteAgg {
     large_sell: f64,
     small_buy: f64,
     small_sell: f64,
+    /// Volume no flow rule could judge large or small.
+    unjudged: f64,
 }
 
 /// Today's continuous trading, folded over the whole session.
@@ -195,6 +202,7 @@ struct DayTotals {
     large_sell: f64,
     small_buy: f64,
     small_sell: f64,
+    unjudged: f64,
     large_trades: f64,
     high: Option<(f64, i32)>,
     low: Option<(f64, i32)>,
@@ -235,6 +243,25 @@ struct Bin {
     sell: f64,
     large_buy: f64,
     large_sell: f64,
+}
+
+/// A print judged large or small, as its volume sits in its minute, the day and its price level.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct JudgedPrint {
+    seq: u64,
+    minute: i32,
+    units: i64,
+    volume: f64,
+    side: i8,
+}
+
+/// The attack in progress (large_order.rs), its next number, and its prints judged small so far: they turn large if it
+/// qualifies.
+#[derive(Debug, Default, Clone, Serialize, Deserialize)]
+struct Attack {
+    episode: Episode,
+    next: u64,
+    small: Vec<JudgedPrint>,
 }
 
 /// Which side of a level the prints are on, and since which minute (the last time they crossed it).
@@ -290,6 +317,7 @@ pub struct KeyState {
     day_minutes: DayMinutes,
     /// Today's volume per price (price units).
     profile: BTreeMap<i64, Bin>,
+    attack: Attack,
     /// open, vwap, the comparison price (`comparison`).
     crosses: [Cross; 3],
     intraday_auction: bool,
@@ -351,12 +379,80 @@ impl KeyState {
         self.last_price_minute.is_none_or(|m| minute > m || (minute == m && ts >= self.last_price_ns))
     }
 
+    /// Large or small for one continuous print (already in its minute, the day and its price level), and large for the
+    /// earlier prints of an attack it qualifies.
+    fn judge(&mut self, rules: &RuleSet, key: &KeyId, event: &MarketEvent, minute: i32, units: i64, volume: f64, side: i8) {
+        let best = |levels: &[(i64, f64)]| levels.first().copied().unwrap_or_default();
+        let ((bid, bid_volume), (ask, ask_volume)) = (best(&self.bids), best(&self.asks));
+        let book = BookTop { ts: self.book_ns, bid, bid_volume, ask, ask_volume };
+        let (side, _) = rules.resolve_side(Some(&book), side, units, event.exchange_ts_ns);
+        let print = Print { price: units, volume, side, ts: event.exchange_ts_ns, minute, seq: event.durable_sequence };
+        // Attacks are numbered from 1: 0 is a print of none.
+        self.attack.next = self.attack.next.max(1);
+        let before = self.attack.episode.id;
+        let verdict = large_order::classify(rules.flow_rule(&key.source, &key.market, &key.code), self.reference.comparison_price(), Some(&book),
+                                            &mut self.attack.episode, &mut self.attack.next, &print);
+        if self.attack.episode.id != before {
+            self.attack.small.clear();
+        }
+        let Some(large) = verdict.large else {
+            self.minutes.entry(minute).or_default().unjudged += volume;
+            self.day.unjudged += volume;
+            return;
+        };
+        let judged = JudgedPrint { seq: event.durable_sequence, minute, units, volume, side };
+        self.add_judged(&judged, large, 1.0);
+        if !verdict.retro.is_empty() {
+            for earlier in std::mem::take(&mut self.attack.small) {
+                if verdict.retro.contains(&(earlier.minute, earlier.seq)) {
+                    self.add_judged(&earlier, false, -1.0);
+                    self.add_judged(&earlier, true, 1.0);
+                }
+            }
+        }
+        if !large && self.attack.episode.members.last() == Some(&(minute, judged.seq)) {
+            self.attack.small.push(judged);
+        }
+    }
+
+    /// A judged print's volume into (`sign` 1) or out of (-1) its class.
+    fn add_judged(&mut self, print: &JudgedPrint, large: bool, sign: f64) {
+        let (buy, sell) = match print.side {
+            1 => (sign * print.volume, 0.0),
+            -1 => (0.0, sign * print.volume),
+            _ => (0.0, 0.0),
+        };
+        let agg = self.minutes.entry(print.minute).or_default();
+        let day = &mut self.day;
+        if !large {
+            agg.small_buy += buy;
+            agg.small_sell += sell;
+            day.small_buy += buy;
+            day.small_sell += sell;
+            return;
+        }
+        agg.large_buy += buy;
+        agg.large_sell += sell;
+        day.large_buy += buy;
+        day.large_sell += sell;
+        day.large_trades += sign;
+        day.last_large_minute = Some(day.last_large_minute.map_or(print.minute, |m| m.max(print.minute)));
+        let bin = self.profile.entry(print.units).or_default();
+        bin.large_buy += buy;
+        bin.large_sell += sell;
+        // A minute already in the day statistics changed: they are folded again from the minutes.
+        if self.day_minutes.upto.is_some_and(|upto| print.minute <= upto) {
+            self.day_minutes = DayMinutes::default();
+        }
+    }
+
     /// The closing state of a stock as its daily summary keeps it (daily_summary.rs): the day over every regular print
     /// and, per clock minute of continuous trading, `[volume, amount, close, high, low, large_buy, large_sell, open]`.
     pub fn stock_day(&self) -> Value {
         let session = &self.session;
         let minutes: Map<String, Value> = self.minutes.iter().map(|(m, a)| {
-            (m.to_string(), json!([a.volume, a.amount, a.close, a.high, a.low, a.large_buy, a.large_sell, a.open]))
+            let large = |volume: f64| (a.unjudged == 0.0).then_some(volume);
+            (m.to_string(), json!([a.volume, a.amount, a.close, a.high, a.low, large(a.large_buy), large(a.large_sell), a.open]))
         }).collect();
         json!({"open": session.open.map(|o| o.0), "high": session.high, "low": session.low, "close": session.close.map(|c| c.0),
                "prev_close": self.reference.prev_close.map(price), "limit_up": self.reference.limit_up.map(price),
@@ -508,6 +604,12 @@ impl FeatureStore {
         &self.context
     }
 
+    /// The flow rules from here on. What is folded already was judged under the old ones: the caller clears it and folds
+    /// the day again (runtime `check_rules`).
+    pub fn set_rules(&mut self, rules: RuleSet) {
+        self.context.rules = Arc::new(rules);
+    }
+
     /// Drops every key (and its scope / reference entries) `gone` names: Market Runtime's session rollover and clears.
     /// Returns the keys dropped, so queued inference for them can be cancelled.
     pub fn forget(&mut self, gone: impl Fn(&KeyId) -> bool) -> Vec<KeyId> {
@@ -606,7 +708,7 @@ impl FeatureStore {
             return (Folded::StaleGeneration, retired);
         }
         let scope = self.scopes.entry(key.scope()).or_default();
-        let effect = apply(event, state, scope);
+        let effect = apply(event, &key, &self.context.rules, state, scope);
         if effect != Effect::None {
             state.watermark = event.durable_sequence;
             state.cutoff_ns = state.cutoff_ns.max(event.exchange_ts_ns);
@@ -664,7 +766,7 @@ impl FeatureStore {
         if !state.admit(event.generation) {
             return false;
         }
-        if apply(event, state, scope) == Effect::None {
+        if apply(event, key, &self.context.rules, state, scope) == Effect::None {
             return false;
         }
         state.watermark = event.durable_sequence;
@@ -698,7 +800,7 @@ impl FeatureStore {
             return Folded::StaleGeneration;
         }
         let scope = self.live_scopes.get_mut(&scope_id).expect("inserted above");
-        if apply(event, state, scope) == Effect::None {
+        if apply(event, &key, &self.context.rules, state, scope) == Effect::None {
             return Folded::NoFeatureEffect;
         }
         state.cutoff_ns = state.cutoff_ns.max(event.exchange_ts_ns);
@@ -817,7 +919,7 @@ fn positive(units: i64) -> Option<f64> {
     (units > 0).then(|| price(units))
 }
 
-fn apply(event: &MarketEvent, state: &mut KeyState, scope: &mut ScopeState) -> Effect {
+fn apply(event: &MarketEvent, key: &KeyId, rules: &RuleSet, state: &mut KeyState, scope: &mut ScopeState) -> Effect {
     let ts = event.exchange_ts_ns;
     let (minute, units, volume, side, kind) = match &event.payload {
         Payload::OrderBook { bids, asks, simtrade } => {
@@ -931,8 +1033,6 @@ fn apply(event: &MarketEvent, state: &mut KeyState, scope: &mut ScopeState) -> E
         agg.volume += volume;
     }
     if kind == "trade" {
-        let large = volume >= LARGE_LOTS;
-        let small = volume < SMALL_LOTS;
         let amount = match &event.payload { Payload::Trade { amount, .. } => *amount, _ => 0.0 };
         agg.amount += amount;
         agg.trades += 1;
@@ -943,30 +1043,12 @@ fn apply(event: &MarketEvent, state: &mut KeyState, scope: &mut ScopeState) -> E
         };
         agg.buy += buy;
         agg.sell += sell;
-        if large {
-            agg.large_buy += buy;
-            agg.large_sell += sell;
-        }
-        if small {
-            agg.small_buy += buy;
-            agg.small_sell += sell;
-        }
         let day = &mut state.day;
         day.volume += volume;
         day.amount += amount;
         day.trades += 1.0;
         day.buy += buy;
         day.sell += sell;
-        if large {
-            day.large_buy += buy;
-            day.large_sell += sell;
-            day.large_trades += 1.0;
-            day.last_large_minute = Some(day.last_large_minute.map_or(minute, |m| m.max(minute)));
-        }
-        if small {
-            day.small_buy += buy;
-            day.small_sell += sell;
-        }
         if day.high.is_none_or(|(h, _)| p > h) {
             day.high = Some((p, minute));
         }
@@ -977,10 +1059,7 @@ fn apply(event: &MarketEvent, state: &mut KeyState, scope: &mut ScopeState) -> E
         bin.volume += volume;
         bin.buy += buy;
         bin.sell += sell;
-        if large {
-            bin.large_buy += buy;
-            bin.large_sell += sell;
-        }
+        state.judge(rules, key, event, minute, units, volume, side);
         if newest {
             let levels = [state.open, state.average, state.comparison()];
             for (cross, level) in state.crosses.iter_mut().zip(levels) {
@@ -1085,6 +1164,11 @@ fn opt(value: Option<f64>) -> f64 {
     value.unwrap_or(f64::NAN)
 }
 
+/// A large / small figure over prints of which `unjudged` volume could not be judged: missing with any.
+fn judged(unjudged: f64, value: f64) -> f64 {
+    if unjudged > 0.0 { f64::NAN } else { value }
+}
+
 /// Sums of minutes L-n+1..L.
 #[derive(Default)]
 struct Sums {
@@ -1096,6 +1180,7 @@ struct Sums {
     large_sell: f64,
     small_buy: f64,
     small_sell: f64,
+    unjudged: f64,
     high: Option<f64>,
     low: Option<f64>,
 }
@@ -1116,6 +1201,7 @@ fn sums(state: &KeyState, scope: &ScopeState, last: i32, n: i32) -> Option<Sums>
                 s.large_sell += agg.large_sell;
                 s.small_buy += agg.small_buy;
                 s.small_sell += agg.small_sell;
+                s.unjudged += agg.unjudged;
                 (agg.high, agg.low)
             }
             None => (close_at(state, scope, m), close_at(state, scope, m)),
@@ -1288,7 +1374,7 @@ fn evaluate(state: &KeyState, scope: &ScopeState, refs: &Refs) -> FeatureSnapsho
         if levels.iter().all(|l| l.0 <= 0) {
             return f64::NAN;
         }
-        ratio(levels.iter().filter(|l| l.0 > 0).map(|l| state.profile.get(&l.0).map_or(0.0, f)).sum(), day.volume)
+        judged(day.unjudged, ratio(levels.iter().filter(|l| l.0 > 0).map(|l| state.profile.get(&l.0).map_or(0.0, f)).sum(), day.volume))
     };
     row.push("bid5_large_sell_share", large_at(&state.bids, |b| b.large_sell));
     row.push("ask5_large_buy_share", large_at(&state.asks, |b| b.large_buy));
@@ -1339,20 +1425,19 @@ fn evaluate(state: &KeyState, scope: &ScopeState, refs: &Refs) -> FeatureSnapsho
     }
 
     // 大單／小單
-    let net = |buy: f64, sell: f64, volume: f64| ratio(buy - sell, volume);
-    let large_net: Vec<f64> = windows.iter().map(|w| w.as_ref().map_or(f64::NAN, |w| net(w.large_buy, w.large_sell, w.volume)))
-        .chain([net(day.large_buy, day.large_sell, day.volume)]).collect();
-    let small_net: Vec<f64> = windows.iter().map(|w| w.as_ref().map_or(f64::NAN, |w| net(w.small_buy, w.small_sell, w.volume)))
-        .chain([net(day.small_buy, day.small_sell, day.volume)]).collect();
+    let large_net: Vec<f64> = windows.iter().map(|w| w.as_ref().map_or(f64::NAN, |w| judged(w.unjudged, ratio(w.large_buy - w.large_sell, w.volume))))
+        .chain([judged(day.unjudged, ratio(day.large_buy - day.large_sell, day.volume))]).collect();
+    let small_net: Vec<f64> = windows.iter().map(|w| w.as_ref().map_or(f64::NAN, |w| judged(w.unjudged, ratio(w.small_buy - w.small_sell, w.volume))))
+        .chain([judged(day.unjudged, ratio(day.small_buy - day.small_sell, day.volume))]).collect();
     row.windows("large_net", large_net.iter().copied());
-    row.windows("large_share", windows.iter().map(|w| w.as_ref().map_or(f64::NAN, |w| ratio(w.large_buy + w.large_sell, w.volume)))
-        .chain([ratio(day.large_buy + day.large_sell, day.volume)]));
+    row.windows("large_share", windows.iter().map(|w| w.as_ref().map_or(f64::NAN, |w| judged(w.unjudged, ratio(w.large_buy + w.large_sell, w.volume))))
+        .chain([judged(day.unjudged, ratio(day.large_buy + day.large_sell, day.volume))]));
     row.windows("small_net", small_net.iter().copied());
     row.windows("flow_divergence", large_net.iter().zip(&small_net).map(|(l, s)| l - s));
-    row.push("large_net_positive_minute_ratio", ratio(day_minutes.large_positive, session_minutes));
-    row.push("large_buy_ratio_today", ratio(day.large_buy, day.large_buy + day.large_sell));
-    row.push("large_trades_today", day.large_trades);
-    row.push("minutes_since_large", since(day.last_large_minute));
+    row.push("large_net_positive_minute_ratio", judged(day.unjudged, ratio(day_minutes.large_positive, session_minutes)));
+    row.push("large_buy_ratio_today", judged(day.unjudged, ratio(day.large_buy, day.large_buy + day.large_sell)));
+    row.push("large_trades_today", judged(day.unjudged, day.large_trades));
+    row.push("minutes_since_large", judged(day.unjudged, since(day.last_large_minute)));
 
     // 五檔
     let bids: Vec<(f64, f64)> = state.bids.iter().filter(|l| l.0 > 0).map(|l| (price(l.0), l.1)).collect();
@@ -1454,7 +1539,7 @@ fn evaluate(state: &KeyState, scope: &ScopeState, refs: &Refs) -> FeatureSnapsho
     });
     row.push("vol_this_minute", this_minute.as_ref().map_or(f64::NAN, |m| m.volume));
     row.push("buy_ratio_this_minute", this_minute.as_ref().map_or(f64::NAN, |m| ratio(m.buy, m.buy + m.sell)));
-    row.push("large_net_this_minute", this_minute.as_ref().map_or(f64::NAN, |m| ratio(m.large_buy - m.large_sell, m.volume)));
+    row.push("large_net_this_minute", this_minute.as_ref().map_or(f64::NAN, |m| judged(m.unjudged, ratio(m.large_buy - m.large_sell, m.volume))));
 
     // 個股性格
     let behaviour = history.map_or([f64::NAN; BEHAVIOUR_COLUMNS.len()], |h| h.behaviour);
@@ -1486,6 +1571,9 @@ fn index_returns(index: Option<(&KeyState, &ScopeState)>, last: Option<i32>) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::accum::tests::{book_at, curve_rules, reference_at, trade_at};
+    use crate::accum::{Instrument, InstrumentId};
+    use crate::large_order::LARGE_BY_EPISODE;
     use serde_json::json;
 
     #[test]
@@ -1505,6 +1593,16 @@ mod tests {
         json!({"kind": "trade", "price": price, "volume": volume, "total_volume": 1, "side": side,
                "trade_id": "", "minute": minute, "open": 1_000_000, "high": 1_050_000,
                "low": 950_000, "average": 1_000_000, "total_amount": 0.0, "amount": price as f64 / PRICE_SCALE as f64 * volume as f64 * 1000.0})
+    }
+
+    fn store(rules: RuleSet) -> FeatureStore {
+        FeatureStore::with_context(ContextSource { rules: Arc::new(rules), ..ContextSource::default() })
+    }
+
+    /// Large from 50 lots, each print alone.
+    fn fifty_lots() -> FeatureStore {
+        let rule = serde_json::from_value(json!({"rule_id": "50", "threshold_type": "volume", "threshold": 50.0})).unwrap();
+        store(RuleSet { flow: vec![rule], side_inference: "quote_rule".into(), ..RuleSet::default() })
     }
 
     fn key(code: &str) -> KeyId {
@@ -1528,9 +1626,9 @@ mod tests {
             e
         };
         let (mut state, mut scope) = (KeyState::default(), ScopeState::default());
-        apply(&quote(1, 600, 30, 201_000_000), &mut state, &mut scope);
-        apply(&quote(2, 599, 55, 200_000_000), &mut state, &mut scope);
-        apply(&quote(3, 600, 10, 200_500_000), &mut state, &mut scope);
+        for quote in [quote(1, 600, 30, 201_000_000), quote(2, 599, 55, 200_000_000), quote(3, 600, 10, 200_500_000)] {
+            apply(&quote, &index_key(), &RuleSet::default(), &mut state, &mut scope);
+        }
         assert_eq!(state.minutes[&600].close, Some(price(201_000_000)), "the live 10:00:30 quote stays the close");
         assert_eq!(state.minutes[&600].low, Some(price(200_500_000)));
         assert_eq!(state.last_price, Some(price(201_000_000)));
@@ -1678,10 +1776,10 @@ mod tests {
     #[test]
     fn an_older_book_never_replaces_a_newer_one() {
         let (mut state, mut scope) = (KeyState::default(), ScopeState::default());
-        assert_eq!(apply(&book(1, 100, 1_000_000), &mut state, &mut scope), Effect::Book);
-        assert_eq!(apply(&book(2, 99, 990_000), &mut state, &mut scope), Effect::None, "older: no change, nothing to infer");
+        assert_eq!(apply(&book(1, 100, 1_000_000), &key("A"), &RuleSet::default(), &mut state, &mut scope), Effect::Book);
+        assert_eq!(apply(&book(2, 99, 990_000), &key("A"), &RuleSet::default(), &mut state, &mut scope), Effect::None, "older: no change, nothing to infer");
         assert_eq!(state.bids[0].0, 1_000_000);
-        assert_eq!(apply(&book(3, 100, 1_010_000), &mut state, &mut scope), Effect::Book);
+        assert_eq!(apply(&book(3, 100, 1_010_000), &key("A"), &RuleSet::default(), &mut state, &mut scope), Effect::Book);
         assert_eq!(state.bids[0].0, 1_010_000, "the same exchange time keeps durable order");
     }
 
@@ -1767,18 +1865,106 @@ mod tests {
 
     #[test]
     fn large_and_small_prints_and_the_price_profile() {
-        let mut s = FeatureStore::default();
+        let mut s = fifty_lots();
         s.fold(&event(1, "A", "2026-09-29", 1, trade(1_000_000, 540, 60, 1)));    // large outer
         s.fold(&event(2, "A", "2026-09-29", 1, trade(1_010_000, 540, 5, -1)));    // small inner
-        s.fold(&event(3, "A", "2026-09-29", 1, trade(1_010_000, 541, 20, 1)));    // medium outer
+        s.fold(&event(3, "A", "2026-09-29", 1, trade(1_010_000, 541, 20, 1)));    // small outer
         s.fold(&event(4, "A", "2026-09-29", 1, trade(1_000_000, 542, 1, 1)));
         let v = s.snapshot(&key("A")).unwrap().values;
         assert_eq!(v[col("large_trades_today")], 1.0);
         assert!((v[col("large_net_today")] - 60.0 / 86.0).abs() < 1e-12);
-        assert!((v[col("small_net_today")] - (1.0 - 5.0) / 86.0).abs() < 1e-12);
+        assert!((v[col("small_net_today")] - (21.0 - 5.0) / 86.0).abs() < 1e-12);
         assert!((v[col("above_volume_share")] - 25.0 / 86.0).abs() < 1e-12, "101 traded above the last price 100");
         assert_eq!(v[col("dist_max_volume_price")], 0.0, "100 has the most volume");
         assert_eq!(v[col("minutes_since_large")], 1.0, "L = 541, the large print in 540");
+    }
+
+    /// The threshold is the user's amount curve, not a number of lots: 10 lots of a 100 元 share are large, 40 lots of a
+    /// 10 元 share are not (docs/decisions.md 大單門檻).
+    #[test]
+    fn a_large_print_is_the_amount_curves_not_fifty_lots() {
+        for (reference, lots, large) in [(1_000_000, 10, 1.0), (1_000_000, 9, 0.0), (100_000, 50, 1.0), (100_000, 40, 0.0), (22_500_000, 5, 1.0)] {
+            let mut s = store(curve_rules());
+            s.fold(&reference_at(1, reference));
+            s.fold(&trade_at(2, 540, 1, reference, lots as f64, 1));
+            let v = s.snapshot(&KeyId { code: "2330".into(), ..key("") }).unwrap().values;
+            assert_eq!((v[col("large_trades_today")], v[col("large_net_today")], v[col("small_net_today")]), (large, large, 1.0 - large),
+                       "{lots} lots at {reference}");
+        }
+    }
+
+    /// Without a flow rule, or before the reference price its cutoff is measured from, no print is large or small: the
+    /// figures are missing, never zero.
+    #[test]
+    fn prints_that_cannot_be_judged_leave_the_large_and_small_columns_missing() {
+        let mut no_reference = store(curve_rules());
+        no_reference.fold(&trade_at(1, 540, 1, 1_000_000, 60.0, 1));
+        let mut no_rule = store(RuleSet::default());
+        no_rule.fold(&reference_at(1, 1_000_000));
+        no_rule.fold(&trade_at(2, 540, 1, 1_000_000, 60.0, 1));
+        for s in [no_reference, no_rule] {
+            let v = s.snapshot(&KeyId { code: "2330".into(), ..key("") }).unwrap().values;
+            for name in ["large_net_today", "large_share_today", "small_net_today", "flow_divergence_today", "large_trades_today",
+                         "minutes_since_large", "large_buy_ratio_today", "large_net_positive_minute_ratio", "large_net_this_minute"] {
+                assert!(v[col(name)].is_nan(), "{name}");
+            }
+            assert_eq!((v[col("vol_today")], v[col("buy_ratio_today")]), (60.0, 1.0), "the other columns do not need a rule");
+        }
+    }
+
+    /// The features' large and small volume, minute by minute and side by side, are the screens' (accum.rs): the same
+    /// prints, books, attacks and re-marked earlier prints, in an unlisted stock's fork and across a checkpoint too.
+    #[test]
+    fn the_large_and_small_volume_of_every_minute_is_the_screens() {
+        let (cal, rules) = (Calendar::default(), curve_rules());
+        let mut screen = Instrument::new(InstrumentId { source: "shioaji".into(), market: "STK".into(), code: "2330".into(),
+                                                        trading_date: "2026-09-29".into(), session: "DAY".into() });
+        let mut stored = store(rules.clone());
+        let mut live = store(rules.clone());
+        // A deterministic tape: 4 prints a second around a moving book, sides given, given as 0 or left to the book.
+        let mut random = 7u64;
+        let mut next = |n: u64| { random = random.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407); (random >> 33) % n };
+        let mut mid = 1_000_000i64;
+        let mut events = vec![reference_at(1, mid)];
+        for i in 0..6_000i64 {
+            let (minute, second) = (540 + (i / 240) as i32, (i / 4 % 60) as i32);
+            let mut event = if i % 5 == 0 {
+                mid += (next(3) as i64 - 1) * 500;
+                book_at(0, minute, second, (mid - 500, 10), (mid + 500, 10))
+            } else {
+                let side = [1, 1, -1, 0][next(4) as usize];
+                trade_at(0, minute, second, mid + (next(3) as i64 - 1) * 500, [1.0, 2.0, 3.0, 5.0, 6.0, 9.0, 12.0, 60.0][next(8) as usize], side)
+            };
+            event.durable_sequence = i as u64 + 2;
+            event.exchange_ts_ns += i % 4 * 250_000_000;
+            events.push(event);
+        }
+        for (i, event) in events.iter().enumerate() {
+            screen.apply(&cal, &rules, event);
+            stored.fold(event);
+            live.fold_live_only(event);
+            if i == 3_000 {
+                let image = serde_json::from_str(&serde_json::to_string(&stored.image()).unwrap()).unwrap();
+                stored = FeatureStore::from_image(image, stored.context().clone());
+            }
+        }
+        let id = KeyId { code: "2330".into(), ..key("") };
+        let (mut large, mut small, mut attacks) = (0.0, 0.0, 0);
+        for state in [&stored.keys[&id], &live.live_keys[&id]] {
+            for (m, minute) in &screen.minutes {
+                let agg = &state.minutes[m];
+                assert_eq!((agg.large_buy, agg.large_sell, agg.small_buy, agg.small_sell, agg.unjudged),
+                           (minute.flow.large.buy, minute.flow.large.sell, minute.flow.small.buy, minute.flow.small.sell, 0.0), "minute {m}");
+                large += agg.large_buy + agg.large_sell;
+                small += agg.small_buy + agg.small_sell;
+                attacks += minute.ticks.iter().filter(|t| t.large_reason == LARGE_BY_EPISODE).count();
+            }
+            let at_prices = state.profile.values().fold((0.0, 0.0), |s, b| (s.0 + b.large_buy, s.1 + b.large_sell));
+            assert_eq!(at_prices, (state.day.large_buy, state.day.large_sell));
+            let count: u64 = screen.minutes.values().map(|m| m.flow.large.count).sum();
+            assert_eq!(state.day.large_trades, count as f64);
+        }
+        assert!(large > 0.0 && small > 0.0 && attacks > 100, "the tape has large and small prints and qualified attacks: {large} {small} {attacks}");
     }
 
     fn timed(seq: u64, code: &str, generation: u64, minute: i32, second: i64, payload: Value) -> MarketEvent {
@@ -1803,7 +1989,7 @@ mod tests {
     /// A reconnect is a new broker connection, not a new day: the key keeps what the session traded.
     #[test]
     fn a_reconnect_keeps_the_days_totals_and_only_an_older_connection_is_refused() {
-        let mut s = FeatureStore::default();
+        let mut s = fifty_lots();
         s.fold(&event(0, "A", "2026-09-29", 1, json!({"kind": "reference", "prev_close": 800_000})));
         s.fold(&timed(1, "A", 1, 540, 1, trade(1_000_000, 540, 60, 1)));
         s.fold(&timed(2, "A", 2, 541, 1, trade(1_000_000, 541, 10, -1)));
@@ -1845,7 +2031,7 @@ mod tests {
     /// take it, more than KEEP_BOOK_MINUTES late or not; the last price and what follows the tape do not move.
     #[test]
     fn a_print_filled_hours_late_enters_the_day_and_its_minute_but_is_not_the_newest() {
-        let mut s = FeatureStore::default();
+        let mut s = fifty_lots();
         for m in [540, 541, 800] {
             s.fold(&timed(m as u64, "A", 5, m, 1, trade(1_000_000, m, 2, 1)));
         }
@@ -1898,11 +2084,11 @@ mod tests {
     #[test]
     fn the_day_statistics_of_a_late_arrival_equal_those_of_the_same_prints_on_time() {
         let prints: Vec<(i32, i64, i64)> = (540..640).map(|m| (m, 1_000_000 + (i64::from(m) * 7) % 13 * 1_000, if m % 5 == 0 { 60 } else { 2 })).collect();
-        let mut on_time = FeatureStore::default();
+        let mut on_time = fifty_lots();
         for (i, (m, p, v)) in prints.iter().enumerate() {
             on_time.fold(&timed(i as u64, "A", 1, *m, 1, trade(*p, *m, *v, 1)));
         }
-        let mut late = FeatureStore::default();
+        let mut late = fifty_lots();
         let (held, sent): (Vec<_>, Vec<_>) = prints.iter().partition(|(m, ..)| (560..570).contains(m));
         for (i, (m, p, v)) in sent.iter().enumerate() {
             late.fold(&timed(i as u64, "A", 1, *m, 1, trade(*p, *m, *v, 1)));
@@ -1931,7 +2117,7 @@ mod tests {
     /// The daily summary is the closing state: the call auctions in the day's bar and volume, not in a minute.
     #[test]
     fn a_stocks_closing_state_is_its_day() {
-        let mut s = FeatureStore::default();
+        let mut s = fifty_lots();
         s.fold(&event(0, "A", "2026-09-29", 1, json!({"kind": "reference", "prev_close": 1_000_000, "limit_up": 1_100_000, "limit_down": 900_000})));
         let mut open = trade(990_000, 540, 5, 1);
         open["auction"] = json!(true);

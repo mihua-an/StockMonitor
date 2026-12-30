@@ -12,7 +12,7 @@ registration leaves no half-written model directory behind, and a retry is not b
 
 ``champions.json`` is the one record of which model is live: each slot's entry carries the run's last decision for it
 (run, candidate, the champion it found, rule, time, ``promoted``). A candidate that went live is the entry's model; one
-that must not (``promoted`` false with its ``reason``, e.g. a winner below the constant baseline) leaves the slot on
+that must not (``promoted`` false with its ``reason``, promotion.py) leaves the slot on
 the model it already had -- or, with ``model_id`` null, on none when it had none or when the model it had is bound to
 another FeatureSpec than the run's (``retired``: the run trains what B computes now, so that model can never be
 served again). A run's decisions are one operation
@@ -31,12 +31,13 @@ from __future__ import annotations
 import hashlib
 import json
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, Iterable
 
 from service.analysis.inference.contract import (
     ContractError, load_horizon_authority, prediction_key, validate_model_manifest,
 )
-from service.analysis.online_training.cleanup import STAGING_MARK, discard_dead_staging, published_dir
+from service.analysis.online_training.cleanup import STAGING_MARK, discard_dead_staging, is_staging, published_dir, remove_tree
+from service.analysis.online_training.promotion import explain
 from service.platform.atomic_files import write_json_atomic
 from service.platform.model_storage_layout import process_model_layout
 import logging
@@ -47,6 +48,20 @@ _failure_log = logging.getLogger(__name__)
 MODEL_FILE = "model.onnx"
 MANIFEST_FILE = "manifest.json"
 RUN_FILE = "run.json"
+LIVE_RECORD_FILE = "live_by_date.json"
+VALIDATION_DAYS_FILE = "validation_by_date.json"
+KEEP_VALIDATION_DAYS = 20
+# An artifact's hash by its path, size and time: checked for every slot on every read of the model center.
+_artifact_digests: dict[Path, tuple[tuple[int, int], str]] = {}
+
+
+def _artifact_digest(path: Path) -> str:
+    stat = path.stat()
+    signature = (stat.st_size, stat.st_mtime_ns)
+    held = _artifact_digests.get(path)
+    if held is None or held[0] != signature:
+        held = _artifact_digests[path] = (signature, hashlib.sha256(path.read_bytes()).hexdigest())
+    return held[1]
 CHAMPIONS_IO_ERROR, CHAMPIONS_DAMAGED = "CHAMPIONS_IO_ERROR", "CHAMPIONS_DAMAGED"
 
 
@@ -70,13 +85,9 @@ def _no_model(entry: dict[str, Any]) -> bool:
 
 def _held_reason(promotion: dict[str, Any]) -> str:
     """Why a run's winner did not go live."""
-    baseline = promotion.get("baseline") or {}
-    if promotion.get("reason") == "BELOW_BASELINE" and baseline:
-        text = (f"run {promotion.get('run_id')}: {promotion.get('candidate')} validation log loss "
-                f"{baseline.get('winner_validation_log_loss'):.4f} is not below the constant baseline "
-                f"{(baseline.get('log_loss') or {}).get('validation'):.4f}")
-    else:
-        text = f"run {promotion.get('run_id')} did not put {promotion.get('candidate')} live: {promotion.get('reason')}"
+    decision = promotion.get("decision")
+    text = (f"run {promotion.get('run_id')} did not put {promotion.get('candidate')} live: "
+            f"{explain(decision) if decision else promotion.get('reason')}")
     retired = promotion.get("retired")
     if isinstance(retired, dict):
         text += f"; the slot's model {retired.get('model_id')} was not kept: {retired.get('reason')}"
@@ -89,8 +100,8 @@ def _spec_digest(manifest: dict[str, Any] | None) -> str | None:
 
 def _absent(entry: dict[str, Any] | None, unreadable: ChampionsUnreadable | None) -> dict[str, str] | None:
     """{state, reason} when the champions record names no model for the slot, else None (it names one): never had
-    one (``NONE``), a run's winner that did not go live on a slot with none to keep (its reason, e.g.
-    ``BELOW_BASELINE``), or an unreadable champions file -- which is not "no model"."""
+    one (``NONE``), a run's winner that did not go live on a slot with none to keep (its reason, promotion.py),
+    or an unreadable champions file -- which is not "no model"."""
     if not entry:
         if unreadable:
             return {"state": unreadable.kind, "reason": f"champions file unreadable: {unreadable}"}
@@ -119,6 +130,54 @@ class OnlineModelRegistry:
     def read_run(self, model_id: str) -> Any:
         """The run report registered with `model_id`; raises OSError / ValueError for the caller."""
         return json.loads((self.model_dir(model_id) / RUN_FILE).read_text(encoding="utf-8"))
+
+    def live_record(self) -> dict[str, dict[str, Any]]:
+        """trading date -> slot -> how the model live on that date did on it (trainer.py `score_live`): {model_id,
+        samples, positives, called, hits}. {} before the first; an unreadable file is recorded and holds nothing."""
+        return self._by_date(LIVE_RECORD_FILE, "reading how the live models did")
+
+    def _by_date(self, name: str, action: str) -> dict[str, dict[str, Any]]:
+        try:
+            record = json.loads((self.root / name).read_text(encoding="utf-8"))
+        except FileNotFoundError:  # not an error: nothing has been recorded yet
+            return {}
+        except (OSError, ValueError) as exc:
+            record_failure(_failure_log, action, exc)
+            return {}
+        return record if isinstance(record, dict) else {}
+
+    def note_live(self, scored: dict[str, dict[str, Any]]) -> None:
+        """Add `scored` (as `live_record` answers) to the record; a date and slot scored before keeps what it has."""
+        record = self.live_record()
+        for date, slots in scored.items():
+            record[date] = {**slots, **record.get(date, {})}
+        write_json_atomic(self.root / LIVE_RECORD_FILE, dict(sorted(record.items())), indent=1)
+
+    def validation_days(self) -> dict[str, dict[str, Any]]:
+        """complete date -> slot -> what the go-live decision knows of it (promotion.py): {method, trained_dates, losses}.
+        {} before the first; an unreadable file is recorded and holds nothing, so the run measures the dates again."""
+        return self._by_date(VALIDATION_DAYS_FILE, "reading the validation days' losses")
+
+    def note_validation_day(self, date: str, slot: str, entry: dict[str, Any]) -> None:
+        """Record one judged date of a slot over what it had; the newest KEEP_VALIDATION_DAYS dates are kept."""
+        record = self.validation_days()
+        record[date] = {**record.get(date, {}), slot: entry}
+        write_json_atomic(self.root / VALIDATION_DAYS_FILE, dict(sorted(record.items())[-KEEP_VALIDATION_DAYS:]), indent=1)
+
+    def prune_models(self, kept_runs: Iterable[dict[str, Any]]) -> list[str]:
+        """Remove every registered model that is neither live nor named by a run report still kept (`kept_runs`): a run
+        adds one a slot, and nothing reads the others. An unreadable champions file removes nothing."""
+        try:
+            keep = {str(entry.get("model_id")) for entry in self.champions().values()}
+        except ChampionsUnreadable:  # not an error: champions() recorded it; which models are live is not known
+            return []
+        keep |= {str(slot.get("model_id")) for run in kept_runs for slot in (run.get("slots") or {}).values()}
+        removed = []
+        for directory in sorted((self.root / "models").glob("*")):
+            if directory.is_dir() and not is_staging(directory) and directory.name not in keep \
+                    and remove_tree(directory, "a training model no report names"):
+                removed.append(directory.name)
+        return removed
 
     def register(self, model_id: str, *, artifact: bytes, manifest: dict[str, Any], run: dict[str, Any]) -> Path:
         directory = self.model_dir(model_id)
@@ -236,12 +295,17 @@ class OnlineModelRegistry:
             return None, f"artifact format {manifest['artifact'].get('format')!r} is not onnx"
         artifact = directory / str(manifest["artifact"].get("path") or "")
         try:
-            digest = hashlib.sha256(artifact.read_bytes()).hexdigest()
+            digest = _artifact_digest(artifact)
         except OSError:  # not an error: answered as the model's stated refusal reason, which the caller reports
             return None, "artifact missing"
         if digest != manifest["artifact"].get("sha256"):
             return None, "artifact does not match the manifest hash"
         return manifest, "ok"
+
+    def artifact_sha256(self, model_id: str, minutes: int, direction: str) -> str | None:
+        """The registered model's artifact hash, verified against the file; None when the model is not usable for the slot."""
+        manifest, _reason = self._checked(model_id, minutes, direction)
+        return None if manifest is None else manifest["artifact"]["sha256"]
 
     def _worker_digest(self) -> str | None:
         try:
@@ -253,7 +317,7 @@ class OnlineModelRegistry:
     def slot_model(self, minutes: int, direction: str) -> dict[str, Any]:
         """What the inference config says about one slot: ``{"manifest", "manifest_dir"}`` of its champion, or
         ``{"no_model": {"state", "reason"}}`` -- the registry's own answer for why there is none (``NONE``, a run's
-        ``BELOW_BASELINE``, an unreadable champions file, ``MODEL_UNUSABLE``), which Rust B reports as given."""
+        reason for not going live, an unreadable champions file, ``MODEL_UNUSABLE``), which Rust B reports as given."""
         try:
             champions, unreadable = self.champions(), None
         except ChampionsUnreadable as exc:  # not an error: champions() recorded it; the slot reports it below

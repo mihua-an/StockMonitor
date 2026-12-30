@@ -99,6 +99,10 @@ def _book_side(prices, raw_volumes, fields, field: str) -> list[dict]:
     return levels
 
 _TAIPEI = ZoneInfo("Asia/Taipei")
+# Where the TXF reference comes from: what the trading date's quotes state.
+TXF_REFERENCE_SOURCE = "shioaji.quote.close_minus_price_chg"
+
+
 class ShioajiThinCallbackAdapter(ProviderThinCallbackAdapter):
     """Provider callback owner for Shioaji.
 
@@ -139,6 +143,8 @@ class ShioajiThinCallbackAdapter(ProviderThinCallbackAdapter):
         # section or two callback threads could publish reordered identifiers.
         self._event_admission_lock = threading.Lock()
         self._event_sequences: dict[str, int] = {}
+        # A 試撮 TXF quote was written to the log and no real one has come since (_stated_txf_reference).
+        self._txf_auction_noted = False
 
     @staticmethod
     def _stock_stream(event: Any, lane: str) -> tuple[str, str, str]:
@@ -444,14 +450,22 @@ class ShioajiThinCallbackAdapter(ProviderThinCallbackAdapter):
         field): Market Runtime writes it as the session reference of the quote's partition when that partition does
         not hold it yet. A 試撮 quote states none."""
         o = self.owner
-        if bool(o._value(quote, "simtrade", False)):
-            return {}
         close = o._number(o._value(quote, "close"))
         change = o._number(o._value(quote, "price_chg"))
+        if bool(o._value(quote, "simtrade", False)):
+            if not self._txf_auction_noted:
+                # Whether a 試撮 quote's own figures state the session's reference is not known: written once per
+                # auction, beside the first real quote's line, so the two can be compared (BACKLOG 台指期夜盤試撮).
+                self._txf_auction_noted = True
+                logger.info("[SHIOAJI] TXF 試撮 quote: close %s, price_chg %s", close, change)
+            return {}
         if close is None or change is None or not float(close) > 0:
             return {}
+        if self._txf_auction_noted:
+            self._txf_auction_noted = False
+            logger.info("[SHIOAJI] TXF first quote after 試撮: close %s, price_chg %s", close, change)
         return {"stated_reference_price": price_to_units(round(float(close) - float(change), 4), scale=scale),
-                "reference_source": "shioaji.quote.close_minus_price_chg"}
+                "reference_source": TXF_REFERENCE_SOURCE}
 
     def on_futures_quote(self, exchange: Any, quote: Any) -> None:
         """Push one TXFR1 Quote into the authoritative Rust lane."""

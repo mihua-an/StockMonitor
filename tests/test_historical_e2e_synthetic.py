@@ -28,6 +28,7 @@ from service.market.shared import materialization_ledger as ml
 from service.market.shioaji.session_evidence_gate import ShioajiSessionEvidenceGate
 from tests.market_runtime_evidence_fake import FakeMarketRuntimeEvidence
 from tests import synthetic_runtime as rt
+from tests.historical_fixtures import stored_events
 
 BINARY = rt.MATERIALIZER_EXE  # its --materialize mode
 DATE = "2026-09-08"
@@ -38,7 +39,7 @@ rt.require_binaries(BINARY)
 
 def _stored(store, market, code, date, kind, session=""):
     """The payloads of one kind the materializer stored in the partition(s), in durable order."""
-    return [e["payload"] for e in store.iter_events(market, code, date, session) if (e.get("payload") or {}).get("kind") == kind]
+    return [e["payload"] for e in stored_events(store, market, code, date, session) if (e.get("payload") or {}).get("kind") == kind]
 
 
 def _tape_side(trade):
@@ -222,7 +223,8 @@ def test_the_data_center_reads_rust_bs_date_index_and_gets_the_manifests_numbers
     for market in ("STK", "IDX"):
         for manifest in store.list_partitions(market, DATE):
             expected["products"] += 1
-            expected["bytes"] += int(manifest["events_bytes"])
+            [partition] = store.partitions(market, manifest["logical_code"], DATE)
+            expected["bytes"] += sum(file.stat().st_size for file in partition.iterdir())
             for lane, report in manifest["lane_report"].items():
                 if lane in kinds:
                     expected["rows"][kinds[lane]] = expected["rows"].get(kinds[lane], 0) + int(report["events"])

@@ -153,7 +153,10 @@ pub(crate) fn cmd_hello(stream: &mut FrameWriter, hub: &Hub, session: &mut Sessi
     let mut gaps = Vec::new();
     let restarted = {
         let mut core = lock(&hub.core);
-        let restarted = core.evidence.hello(&source, instance, now);
+        let restarted = {
+            let Core { engine, evidence, .. } = &mut *core;
+            evidence.hello(&source, instance, &|id| engine.is_every_last_trading_day(id), now)
+        };
         core.late_joins.set_fills_gaps(&source, fills_gaps);
         if fills_gaps {
             for id in &restarted {
@@ -236,7 +239,8 @@ pub(crate) fn cmd_loss(stream: &mut FrameWriter, hub: &Hub, session: &Session, p
         let mut next = lock(&hub.lane.sequencer);
         let mut core = lock(&hub.core);
         let calendar = hub.calendar();
-        let records = core.evidence.loss_records(&source, report, &|date: &str| calendar.is_trading_day(date), &template);
+        let records = core.evidence.loss_records(&source, report, &|date: &str| calendar.is_trading_day(date),
+                                                 &|id, code| core.engine.is_last_trading_day(id, code), &template);
         drop(calendar);
         let written: Vec<PartitionId> = records.iter().map(|r| PartitionId { source: r.provider.clone(), market: r.market.clone(),
             trading_date: r.trading_date.clone(), session: r.session.clone() }).collect();
@@ -280,8 +284,8 @@ pub(crate) fn cmd_loss(stream: &mut FrameWriter, hub: &Hub, session: &Session, p
 pub(crate) fn answered_gaps(hub: &Hub, source: &str) -> Vec<Value> {
     let mut core = lock(&hub.core);
     let mut gaps = core.late_joins.take(source);
-    let Core { outage_gaps, evidence, .. } = &mut *core;
-    outage_gaps.due(evidence, now_ns() as i64);
+    let Core { engine, outage_gaps, evidence, .. } = &mut *core;
+    outage_gaps.due(evidence, &|id, code| engine.is_last_trading_day(id, code), now_ns() as i64);
     gaps.extend(outage_gaps.take(source));
     // Kept on their fills: a provider that stops before reporting one leaves it to its successor (Ledger::unfilled_gaps).
     for gap in &gaps {

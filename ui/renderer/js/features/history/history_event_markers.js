@@ -3,10 +3,10 @@
 import { pickedHistoryDate } from "./picked_date.js";
 import { eventFeedKey } from "../../core/event_feed_format.js";
 import { eventMarkerColor, eventMarkerLabel, eventMarkerPlacement, eventMarkerPriority } from "../../core/event_markers.js";
+import { priceText } from "../../core/ledger_money.js";
 import { marketPalette } from "../../core/market_palette.js";
 import { historyState } from "./history_state.js";
 import { activeHistoryTradeForCurrent, getHistoryReplayCutoffTime, historyReplayClockMinute, historyTradeEntryPrice, historyTradeInterval, normalizeHistoryClockText } from "./history_values.js";
-import { historyTradePriceText } from "./presentation.js";
 
 // The day's recorded tape ordered by its clock, built once per tape (and per code when asked): what the replay time
 // shows is a prefix of it, found by a binary search. Each seek and each played second filtered the whole day's tape
@@ -156,12 +156,12 @@ export function buildHistoryTradeEntryMarkers() {
     .filter((item) => String(item?.realized_date || "").slice(0, 10) === selectedDate)
     .filter((item) => String(item?.code || "") === selectedCode)
     .filter((item) => {
-      const entryMinute = historyReplayClockMinute(item?.entry_ref);
+      const entryMinute = historyReplayClockMinute(item.entry.time);
       return !Number.isFinite(cutoffMinute) || !Number.isFinite(entryMinute) || entryMinute <= cutoffMinute + 1e-9;
     })
     .forEach((item) => {
       const direction = String(item?.direction || "").trim();
-      const entryTime = normalizeHistoryClockText(item?.entry_ref);
+      const entryTime = normalizeHistoryClockText(item.entry.time);
       const entryPrice = historyTradeEntryPrice(item);
       if (!entryTime || !Number.isFinite(entryPrice)) return;
 
@@ -182,13 +182,13 @@ export function buildHistoryTradeEntryMarkers() {
 }
 
 /** A trade's entry on the replay trend: 多 below the line in the up colour, 空 above it in the down colour, ahead of
- * every intraday event (歷史回放's trades of the day and 帳務's 配對回放). */
-export function tradeEntryMarker({ id, direction, time, price, selected = false, index = 0 }) {
+ * every intraday event. */
+function tradeEntryMarker({ id, direction, time, price, selected = false, index = 0 }) {
   const isShort = direction === "空";
   return {
     time,
     price,
-    label: `${isShort ? "空" : "多"}:${historyTradePriceText(price)}`,
+    label: `${isShort ? "空" : "多"}:${priceText(price)}`,
     color: isShort ? marketPalette().down : marketPalette().up,
     selected,
     // 進場點是覆盤核心資訊，優先級高於一般盤中事件。

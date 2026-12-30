@@ -684,12 +684,15 @@ export function applyColumnSchema(table, columns, options = {}) {
 
 export function renderColumnHeaderHtml(columns, options = {}) {
   const list = visibleColumns(columns);
+  const sort = normalizeSortState(options.sortState);
   const schemaId = escapeHtml(options.schemaId || columns?.schemaId || "columns");
   const cells = list.map((column, index) => {
     const classes = ["canonical-title-cell", column.sortable ? "canonical-title-sortable" : "", column.className || ""].filter(Boolean).join(" ");
     const min = column.minWidth ? `min-width:${column.minWidth}px;` : "";
     const max = column.maxWidth ? `max-width:${column.maxWidth}px;` : "";
-    const mark = column.sortable ? '<span class="canonical-sort-mark" aria-hidden="true"></span>' : "";
+    const sorted = column.sortable && sort.direction && sort.columnId === String(column.sortKey || column.id || "") ? sort.direction : "";
+    const mark = column.sortable ? `<span class="canonical-sort-mark" aria-hidden="true">${{ asc: "▲", desc: "▼" }[sorted] || ""}</span>` : "";
+    const order = column.sortable ? ` tabindex="0" aria-sort="${{ asc: "ascending", desc: "descending" }[sorted] || "none"}"` : "";
     const action = column.action
       ? `<button type="button" class="canonical-title-action${column.action.className ? ` ${escapeHtml(column.action.className)}` : ""}" data-title-action="${escapeHtml(column.action.id || column.id || "action")}" aria-label="${escapeHtml(column.action.ariaLabel || column.action.label || column.action.title || column.title || "操作")}">${escapeHtml(column.action.label || column.action.title || "操作")}</button>`
       : "";
@@ -698,7 +701,7 @@ export function renderColumnHeaderHtml(columns, options = {}) {
       ? `<span class="canonical-column-boundary${column.divider ? " has-divider" : ""}${column.resizable ? " is-resizable" : ""}" data-column-boundary="${escapeHtml(column.id)}|${escapeHtml(list[index + 1].id)}" data-column-divider="${column.divider ? 1 : 0}" data-column-resizable="${column.resizable ? 1 : 0}"></span>`
       : "";
     const named = shownTitle(column) !== column.title ? ` aria-label="${escapeHtml(column.title)}"` : "";
-    return `<th scope="col" class="${escapeHtml(classes)}" data-column-id="${escapeHtml(column.id)}" data-column-align="${escapeHtml(column.align)}" data-column-divider="${column.divider ? 1 : 0}" data-column-sortable="${column.sortable ? 1 : 0}" data-column-resizable="${column.resizable ? 1 : 0}"${named} style="text-align:${escapeHtml(column.align)};${min}${max}"><span class="canonical-title-label">${escapeHtml(shownTitle(column))}${titleIconHtml(column)}</span>${mark}${action}${boundary}</th>`;
+    return `<th scope="col" class="${escapeHtml(classes)}" data-column-id="${escapeHtml(column.id)}" data-column-align="${escapeHtml(column.align)}" data-column-divider="${column.divider ? 1 : 0}" data-column-sortable="${column.sortable ? 1 : 0}" data-column-resizable="${column.resizable ? 1 : 0}"${named}${order} style="text-align:${escapeHtml(column.align)};${min}${max}"><span class="canonical-title-label">${escapeHtml(shownTitle(column))}${titleIconHtml(column)}</span>${mark}${action}${boundary}</th>`;
   }).join("");
   return `<thead data-column-schema="${schemaId}"><tr data-canonical-title-row="1">${cells}</tr></thead>`;
 }

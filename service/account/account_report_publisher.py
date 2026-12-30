@@ -80,7 +80,7 @@ class AccountReportPublisher:
 
     def build_mobile_entries(self, today: date | None = None) -> dict[str, Any]:
         """The package the phone reads, computed from the ledger now (the same answer a publish would send)."""
-        data = mobile_api.MobileData.from_ledger(self.ledger, self.ledger.security_master_path)
+        data = mobile_api.MobileData.from_ledger(self.ledger)
         return mobile_api.build_bundle(data, today or date.today())
 
     def _snapshot(self) -> tuple[dict[str, Any], str]:

@@ -8,9 +8,10 @@ import { realtimeContext } from "../core/dashboard_context.js";
 import { dashboardWorkspace, destroyDashboardPage, mountDashboardPage, mountedDashboardComponent, resizeDashboardPage, selectDashboardComponent } from "../core/dashboard_runtime.js";
 import { PaperOrderPopover } from "../features/realtime/components/paper_order_popover.js";
 import { createPaperOrderEntry } from "../features/realtime/paper_order_entry.js";
+import { createStockBooks } from "../features/realtime/stock_books.js";
 import { runUiTask } from "../core/ui_task.js";
 import { sourceEnabled } from "../core/source_settings.js";
-import { sendRealtimeClientMetric, setRealtimeFocusSymbol, subscribeRealtimeAnalysisState, subscribeRealtimeSession, subscribeRealtimeView } from "../market_data/realtime.js";
+import { replaceRealtimeWorkspace, sendRealtimeClientMetric, setRealtimeFocusSymbol, subscribeRealtimeAnalysisState, subscribeRealtimeSession, subscribeRealtimeView } from "../market_data/realtime.js";
 import { disposeProductPageTabs } from "../features/realtime/product_list.js";
 import { paperHoldings } from "../features/realtime/ledger_holdings.js";
 import { realtimeRenderScheduler } from "../features/realtime/realtime_render_scheduler.js";
@@ -20,9 +21,9 @@ import { paperOrdersStore } from "../core/paper_orders_store.js";
 import { industryIndexStore } from "../features/realtime/industry_index_store.js";
 import { activeTrendTarget, liveMarketDataGateway, livePageMounted, marketPanelUiState, realtimePageVisible, requestAnimationFrame, selectedStockCode, selectionIntentStore, setLivePageMounted, setMountingPresentation, setRealtimePageShown, viewResources } from "../features/realtime/live_page_state.js";
 import { connectCanonicalViewOwner, loadTxfTrendSnapshot, reconcileCanonicalViews, stockViewWarmOrSubscribed } from "../features/realtime/canonical_view_owner.js";
-import { applyOptimisticTradePageCount, bindOrderbookAdaptiveLayout, buildTrendOverlaySeries, ensureTaiexOverlayData, ensureTrendOverlayData, liveTradePager, loadLiveTickPage, ownEventMarkerToggle, realtimeOrderbookController, registerLiveViewModelResolvers, technicalAnalysisService } from "../features/realtime/live_view_models.js";
+import { applyOptimisticTradePageCount, bindOrderbookAdaptiveLayout, buildTrendOverlaySeries, ensureTaiexOverlayData, ensureTrendOverlayData, liveTradePager, loadLiveTickPage, ownEventMarkerToggle, realtimeOrderbookController, registerLiveViewModelResolvers, stockOrderbookViewModel, technicalAnalysisService } from "../features/realtime/live_view_models.js";
 import { activateDashboardComponent, applyWatchPageToRealtime, bindProductCompleteRowScroll, bindProductSelectionExtras, bindProductSides, bindSearchFocus, bindWatchPageSources, disposeSelectionBindings, loadWatchPages, publishSelectedSymbol, bindProductColumnSettings, setTrendViewMode, shioajiProductQuoteSearch, syncSelectedSymbolAdapter, toggleOddLotShown } from "../features/realtime/selection_controller.js";
-import { activeTxfSession, setActiveTxfSession, startFreshnessBannerWatch, stockCanonicalViewSpec } from "../features/realtime/session_state.js";
+import { activeTxfSession, equityDateListeners, setActiveTxfSession, startFreshnessBannerWatch, stockCanonicalViewSpec } from "../features/realtime/session_state.js";
 import { bindStockFuturesSessionControl, bindTxfSessionControl, startRealtimeSessionSync, syncRealtimeSessionOwnershipFromStatus } from "../features/realtime/session_controller.js";
 import { invalidateLiveTrendComponents, renderTaiexAsPrimary, renderTxfAsPrimary } from "../features/realtime/live_redraw.js";
 import { startupUnitReporter } from "../features/realtime/startup_diagnostics.js";
@@ -51,6 +52,8 @@ function livePanes() {
 const componentMetricsBinder = createComponentMetricsBinder({ viewResources, sendRealtimeClientMetric });
 // The 模擬下單 popover a 買賣報價 price opens when no 模擬帳務 is on the page; it lives while the page does.
 let paperOrderPopover = null;
+const stockBooks = createStockBooks({ gateway: liveMarketDataGateway, viewSpec: stockCanonicalViewSpec, dateListeners: equityDateListeners,
+  build: stockOrderbookViewModel, keepBooks: replaceRealtimeWorkspace });
 
 // A new trade on the detail target's view advances its trade pager's page count.
 connectCanonicalViewOwner({ onTradeAppended: applyOptimisticTradePageCount });
@@ -97,9 +100,11 @@ function configureLiveDashboardContext() {
   // 買賣報價's 零股／整張: the book and 成交明細 switch between the detail stock and its 盤中零股.
   realtimeContext.services.oddLot = { toggle: toggleOddLotShown };
   realtimeContext.services.dashboard = { onComponentActivate: activateDashboardComponent };
+  // The books of the stocks an order panel is open on.
+  realtimeContext.services.stockBooks = stockBooks;
   // A 買賣報價 price clicked: a 模擬 order at it, in 模擬帳務 when it is on the page, else in the popover.
   paperOrderPopover?.destroy();
-  paperOrderPopover = new PaperOrderPopover({ store: paperOrdersStore, paperHoldings, dataSource: realtimeContext.dataSource });
+  paperOrderPopover = new PaperOrderPopover({ store: paperOrdersStore, paperHoldings, stockBooks });
   realtimeContext.services.paperOrderEntry = createPaperOrderEntry({
     selectComponent: (id) => selectDashboardComponent("realtime", id),
     mountedComponent: (id) => mountedDashboardComponent("realtime", id),

@@ -27,7 +27,7 @@ as ``source_status`` market events on the wall clock, it created sessions that n
 from __future__ import annotations
 
 from collections import Counter
-from dataclasses import asdict, dataclass, field
+from dataclasses import dataclass, field
 import json
 import logging
 import queue
@@ -38,14 +38,18 @@ from pathlib import Path
 from threading import Lock
 from typing import Any, Callable, Iterable, Mapping, Protocol, runtime_checkable
 
-from service.market.shared.adapter_control import AdapterControlConnection, ReplaceSubscriptions, ReportSubscriptions
+from service.market.shared.adapter_control import (
+    AdapterControlConnection, ReplaceSubscriptions, ReportSubscriptions, keepalive_evidence,
+)
 from service.market.shared.dataflow_health import DataFlowStage, dataflow_health_ledger
 from service.platform import remediation
 from service.platform.failure_record import record_failure
 
 LIVE_EVENT_SCHEMA = "market-event-v2"
 LIVE_EVENT_TYPES = frozenset({"quote", "trade", "orderbook", "minute_bar", "reference"})
-BATCH_MAX = 256
+# Each batch waits for its answer, so a small one spends the sender's time waiting for the interpreter while callbacks
+# decode. Market Runtime takes up to 4096 per command (COMMAND_BATCH_MAX, native/market_runtime/src/server/commands.rs).
+BATCH_MAX = 2048
 RETRY_FULL_SECONDS = 0.2
 _log = logging.getLogger(__name__)
 MISSING_TIME_LOG_SECONDS = 60.0
@@ -146,15 +150,18 @@ class RustLiveEvent:
     def as_dict(self) -> dict[str, Any]:
         """The ingest envelope. It names no partition (trading date, session, minute): Market Runtime names every one
         from the exchange time and refuses an envelope that carries one."""
-        payload = asdict(self)
-        if not payload["describes_trading_date"]:
-            del payload["describes_trading_date"]
-        payload["schema"] = LIVE_EVENT_SCHEMA
-        payload["flags"] = dict(self.flags or {})
-        if not payload["event_id"]:
-            payload["event_id"] = f"{self.source}:{self.market}:{self.code}:{self.generation}:{self.event_type}:{self.sequence}"
-        if not payload["time_quality"]:
-            payload["time_quality"] = "exchange" if self.exchange_ts_ns > 0 else "missing"
+        # The event's own data and flags, not copies: the envelope is only read, to be encoded. dataclasses.asdict would
+        # copy every price level of a book, the dearest step of sending an event.
+        payload = {
+            "source": self.source, "market": self.market, "code": self.code, "generation": self.generation,
+            "sequence": self.sequence, "event_type": self.event_type, "exchange_ts_ns": self.exchange_ts_ns,
+            "arrival_ns": self.arrival_ns, "data": self.data, "schema": LIVE_EVENT_SCHEMA,
+            "event_id": self.event_id or f"{self.source}:{self.market}:{self.code}:{self.generation}:{self.event_type}:{self.sequence}",
+            "time_quality": self.time_quality or ("exchange" if self.exchange_ts_ns > 0 else "missing"),
+            "flags": self.flags or {},
+        }
+        if self.describes_trading_date:
+            payload["describes_trading_date"] = self.describes_trading_date
         return payload
 
 
@@ -356,6 +363,11 @@ class RustDaemonEventSink:
         """What was stored of each code's gap (``ingest.backfill``), answered once Market Runtime wrote the records."""
         return self.evidence_command("ingest.backfill", {"reports": reports})
 
+    @property
+    def instance(self) -> str:
+        """The provider process this sink's events come from, as said to Market Runtime (``ingest.hello``)."""
+        return self._instance
+
     def set_max_subscriptions(self, max_subscriptions: int, *, stream_budget: Mapping[str, Any] | None = None) -> None:
         """The provider can carry a different number of instruments (or streams) now: told to Market Runtime on the
         control connection (a provider that registered no adapter has no plan to resize)."""
@@ -416,10 +428,6 @@ class RustDaemonEventSink:
     def native_available(self) -> bool:
         return True
 
-    @property
-    def using_reference(self) -> bool:
-        return False
-
     def health(self) -> dict[str, Any]:
         running = bool(self._thread and self._thread.is_alive())
         return {"state": "RUNNING" if running else "STOPPED", "running": running, "native_available": True,
@@ -472,13 +480,16 @@ class RustDaemonEventSink:
         """An event this provider could not deliver though it keeps running (its queue was full): reported to Market
         Runtime, which writes the gap into the event's partition. A market Market Runtime never stores has no
         partition to mark; a reference read from the broker is published again by its publisher."""
+        self.report_dropped(event.source, event.market, event.code, exchange_time_ns(event))
+
+    def report_dropped(self, source: str, market: str, code: str, exchange_ts_ns: int) -> None:
+        """One event of ``code`` was lost on its way here (see _lost)."""
         from service.market.shared.session_identity_contract import never_stored
 
-        ts = exchange_time_ns(event)
-        if ts <= 0 or never_stored(event.source, event.market):
+        if exchange_ts_ns <= 0 or never_stored(source, market):
             return
         with self._lock:
-            self._add_loss(event.market, event.code, LOSS_DROPPED, "ingest", ts, ts, 1)
+            self._add_loss(market, code, LOSS_DROPPED, "ingest", exchange_ts_ns, exchange_ts_ns, 1)
 
     def report_outage(self, instruments: Iterable[tuple[str, str]], from_ns: int, to_ns: int, *, connection: str) -> None:
         """A broker connection of this process delivered nothing from ``from_ns`` to ``to_ns`` for ``instruments``
@@ -933,6 +944,7 @@ class RustDaemonEventSink:
                 self._stop.wait(0.2)
                 continue
             opened = False
+            websocket = None
             try:
                 with connect(url, additional_headers=self._auth_headers(), proxy=None, open_timeout=2.0, close_timeout=0.1,
                              max_size=64 * 1024 * 1024) as websocket:
@@ -1042,7 +1054,8 @@ class RustDaemonEventSink:
                         component="rust_event_sink", mechanism_id="provider.ingest_reconnect",
                         trigger_reason=self._transport_trigger(exc, opened),
                         identity={"source": self._source or self._adapter_source or None},
-                        detail={"pending": len(pending), "queued": self._queue.qsize(), "error": self._last_error})
+                        detail={"pending": len(pending), "queued": self._queue.qsize(), "error": self._last_error,
+                                **keepalive_evidence(exc, websocket)})
                 attempts += 1
                 self._stop.wait(delay)
                 delay = min(2.0, delay * 2.0)

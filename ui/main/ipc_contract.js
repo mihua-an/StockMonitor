@@ -66,7 +66,7 @@ function viewDescriptorErrors(v) {
   const errors = [];
   if (v.version !== VIEW_DESCRIPTOR_VERSION) errors.push("unsupported_version");
   if (!DETACHED_COMPONENT_IDS.includes(v.componentId)) errors.push("component_not_allowed");
-  if (!["live", "replay"].includes(v.contextMode)) errors.push("invalid_context_mode");
+  if (!["live", "replay", "simulator"].includes(v.contextMode)) errors.push("invalid_context_mode");
   if (!string(v.contextId) || !v.contextId.trim()) errors.push("context_id_required");
   if (!["follow", "pinned"].includes(v.symbolMode)) errors.push("invalid_symbol_mode");
   if (!(v.symbol === undefined || v.symbol === "" || symbol(v.symbol))) errors.push("invalid_symbol");

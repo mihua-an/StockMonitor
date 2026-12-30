@@ -17,7 +17,7 @@ export function industryIndexViewSpec(current, tradingDate) {
 
 function emptyText(current, hasPoints) {
   if (current?.status === "unmapped") return "無對應產業指數";
-  if (current?.status === "failed") return "讀取產業指數失敗";
+  if (current?.status === "failed") return `讀取產業指數失敗：${current.reason}`;
   if (current?.status !== "index") return "請在「Shioaji產業指數」選擇產業指數";
   return hasPoints ? "" : "尚無產業指數走勢資料";
 }

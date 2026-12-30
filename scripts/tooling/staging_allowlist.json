@@ -16,7 +16,7 @@
     {
       "id": "python_entry_points",
       "label": "Python launcher entry points (backend gateway + market/futu daemons)",
-      "paths": ["main.py", "backend/shioaji/run_shioaji_daemon.py", "backend/futu/run_futu_daemon.py"],
+      "paths": ["main.py", "backend/shioaji/run_shioaji_daemon.py", "backend/futu/run_futu_daemon.py", "backend/futu/run_ingest_shard.py"],
       "status": "required_present"
     },
     {

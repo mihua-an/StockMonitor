@@ -44,11 +44,17 @@ async function main() {
   stuck.kill = () => assert.fail("kill() before the tree kill would leave taskkill /T nothing to walk");
   const taskkills = [];
   const runner = createMaterializerJobRunner({ binaryPath: path.join(root, "native", "analysis_runtime", "target", "release", "analysis_runtime.exe"), projectRoot: root, dataRoot: path.join(root, "data"), fs, path,
-    spawnImpl: () => stuck, pollSeconds: 3600, logger: { error() {}, warn() {} }, jobTimeoutMs: 30,
+    spawnImpl: () => stuck, pollSeconds: 3600, logger: { error() {}, warn() {} }, jobStallMs: 30,
     platform: "win32", execFileImpl: (file, args, _opts, done_) => { taskkills.push([file, ...args]); setImmediate(() => { stuck.exit(1); done_(null); }); } });
   mock.timers.enable({ apis: ["setTimeout", "setInterval"] });
   runner.start();
-  mock.timers.tick(30);  // timed out: the tree is ended now
+  // Working jobs are never ended, however long they take: each line that moved restarts the wait.
+  const line = (phase, done) => stuck.stderr.emit("data", Buffer.from(`${JSON.stringify({ progress: { phase, done, total: 9 } })}\n`));
+  for (let done_ = 0; done_ < 9; done_ += 1) { mock.timers.tick(29); line("read", done_); }
+  assert.deepStrictEqual(taskkills, [], "261 ms of work with a 30 ms stall bound");
+  // The same count again is a heartbeat, not progress.
+  mock.timers.tick(20); line("read", 8);
+  mock.timers.tick(10);  // stalled: the tree is ended now
   assert.deepStrictEqual(taskkills[0], ["taskkill.exe", "/PID", "4242", "/T", "/F"], "the whole tree, forced, with its parent alive");
   assert.strictEqual(runner.probe().in_flight, 1, "a timed-out job is still in flight while its process runs");
   assert.ok(!fs.existsSync(done) || fs.readdirSync(done).length === 0, "no result before the process has exited");
@@ -56,7 +62,7 @@ async function main() {
   mock.timers.reset();
   assert.strictEqual(runner.probe().in_flight, 0);
   const result = JSON.parse(fs.readFileSync(path.join(done, "stuck.json"), "utf8"));
-  assert.match(result.error, /timed out/);
+  assert.match(result.error, /no progress for 30ms \(read 8\/9\)/);
   runner.stop();
 
   // 2. A chatty child: only the tails are kept, and the result line still parses.
@@ -77,9 +83,7 @@ async function main() {
   // Stderr is read line by line (its progress lines go to progress.json); the rest and an endless line are tails.
   assert.ok(/tail\(stdout \+ chunk/.test(source) && /tail\(`\$\{stderr\}\$\{line\}\\n`, STDERR_TAIL_CHARS\)/.test(source)
     && /tail\(stderr \+ stderrPartial, STDERR_TAIL_CHARS\)/.test(source), "both streams are kept as tails");
-  // A whole-session job over 14 GB of WAL took 149 s and a 120 s bound killed it five times; the default
-  // is the ledger's running lease (15 min).
-  assert.ok(/const DEFAULT_TIMEOUT_MS = 15 \* 60 \* 1000;/.test(source), "default job timeout is 15 minutes");
+  assert.ok(/const DEFAULT_STALL_MS = 15 \* 60 \* 1000;/.test(source), "15 minutes without progress is a stall");
 
   fs.rmSync(root, { recursive: true, force: true });
   console.log("health_materializer_timeout_contract: ok");

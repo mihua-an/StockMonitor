@@ -1,6 +1,6 @@
-"""當沖分析 is computed by the ledger only (AccountAnalyticsService.get_daytrade_analysis, `<ledger>/daytrade-analysis`):
+"""損益分布 is computed by the ledger only (AccountAnalyticsService.get_daytrade_analysis, `<ledger>/daytrade-analysis`):
 the summary, mini report, periods, weekdays, hold / entry bands with their descriptions, the matrix and the rankings
-of one mode, every group naming its pairs by id. The renderer only selects and formats them."""
+of one scope, every group naming its pairs by id. The renderer only selects and formats them."""
 from __future__ import annotations
 
 import pytest
@@ -29,8 +29,8 @@ def ledger(tmp_path):
 
 
 def test_the_overview_slice_groups_every_daytrade_by_id(ledger):
-    slice_ = ledger.get_daytrade_analysis("台股", "overview")
-    assert slice_["available"] and slice_["label"] == "當沖"
+    slice_ = ledger.get_daytrade_analysis("台股")
+    assert slice_["available"]
     pairs = {pair["direction"]: pair for pair in slice_["pairs"]}
     long, short = pairs["多"], pairs["空"]
     assert [pair["id"] for pair in slice_["pairs"]] == [short["id"], long["id"]], "newest first"
@@ -44,7 +44,7 @@ def test_the_overview_slice_groups_every_daytrade_by_id(ledger):
 
     # The bands are described by the answer; the renderer keeps no table of its own.
     assert slice_["bands"] == band_descriptions()
-    assert slice_["matrix"]["columns"] == [band["short_label"] for band in band_descriptions()["hold"]]
+    assert slice_["matrix"]["columns"] == [band["label"] for band in band_descriptions()["hold"]]
     hold = {item["label"]: item["pair_ids"] for item in slice_["hold_time"] if item["pair_ids"]}
     entry = {item["label"]: item["pair_ids"] for item in slice_["entry_time"] if item["pair_ids"]}
     assert hold == {"10~20分": [long["id"]], "1~2h": [short["id"]]}
@@ -57,7 +57,6 @@ def test_the_overview_slice_groups_every_daytrade_by_id(ledger):
     assert weekdays == {"週一": [], "週二": [], "週三": [], "週四": [long["id"]], "週五": [short["id"]]}
     assert [(item["label"], item["pair_ids"]) for item in slice_["periods"]["week"]] == [("2026/10/W2", [short["id"], long["id"]])]
     assert [item["label"] for item in slice_["periods"]["month"]] == ["2026/10"]
-    assert (slice_["top_wins"], slice_["top_losses"]) == ([long["id"]], [short["id"]])
 
     mini = slice_["mini_report"]
     assert (mini["avg_hold"], mini["biggest_win_hold"], mini["biggest_loss_hold"]) == (45.0, 15, 75)
@@ -65,16 +64,16 @@ def test_the_overview_slice_groups_every_daytrade_by_id(ledger):
 
 
 def test_a_direction_mode_is_that_side_only(ledger):
-    long = ledger.get_daytrade_analysis("台股", "long")
-    assert long["label"] == "多單" and [pair["direction"] for pair in long["pairs"]] == ["多"]
-    assert long["summary"]["short_count"] == 0 and long["summary"]["short_profit"] is None and long["top_losses"] == []
-    short = ledger.get_daytrade_analysis("台股", "short")
-    assert short["label"] == "空單" and [pair["direction"] for pair in short["pairs"]] == ["空"]
+    long = ledger.get_daytrade_analysis("台股", {"scope": "long"})
+    assert [pair["direction"] for pair in long["pairs"]] == ["多"]
+    assert long["summary"]["short_count"] == 0 and long["summary"]["short_profit"] is None
+    short = ledger.get_daytrade_analysis("台股", {"scope": "short"})
+    assert [pair["direction"] for pair in short["pairs"]] == ["空"]
     assert short["summary"]["win_rate"] == 0.0 and short["mini_report"]["required_payoff_ratio"] is None
 
 
 def test_a_market_without_daytrades_has_an_empty_slice(ledger):
-    slice_ = ledger.get_daytrade_analysis("美股", "overview")
+    slice_ = ledger.get_daytrade_analysis("美股")
     assert slice_["pairs"] == [] and slice_["summary"]["total_count"] == 0 and slice_["summary"]["win_rate"] is None
     assert all(item["pair_ids"] == [] for item in slice_["hold_time"] + slice_["entry_time"] + slice_["weekdays"])
     assert slice_["mini_report"]["payoff_ratio"] is None

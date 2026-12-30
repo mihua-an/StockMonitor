@@ -3,8 +3,13 @@
 // hold is simply not there. A minute timeframe reaches back as far as its own retention (`horizons`) and no further.
 import { historyDayBars, markDayStart, periodBars, timeframeResolution } from "./technical_series.js";
 
-// One download's reach: the page reads what it wrote back in one go.
-const DOWNLOAD_PAGE_DAYS = 20;
+// The largest pages history_api answers (technical_history.py MINUTE_MAX_DAYS, DAY_MAX_BARS): what a download wrote is
+// read back with them.
+const MINUTE_READ_DAYS = 20;
+const DAY_READ_BARS = 1000;
+const byDate = (a, b) => a.trading_date.localeCompare(b.trading_date);
+/** `held` and the rows just read, oldest first, one per date: the store's row replaces a held one. */
+const join = (held, read) => [...new Map([...held, ...read].map((row) => [row.trading_date, row])).values()].sort(byDate);
 const emptyLane = () => ({ before: "", done: false, failed: false, loading: false });
 
 export class TechnicalHistory {
@@ -26,6 +31,18 @@ export class TechnicalHistory {
     this.built = new Map(); // timeframe -> candles of the pages held
   }
 
+  /** A day the live view showed to its end, kept until a page brings the stored one. */
+  hold({ trading_date, frames, daily }) {
+    this.days = join(this.days, [{ trading_date, frames }]);
+    if (daily) this.daily = join(this.daily, [daily]);
+    this.#changed();
+  }
+
+  #changed() {
+    this.built.clear();
+    this.version += 1;
+  }
+
   /** Asks for the next older page of what `timeframe` reads, once at a time. True when a page added something. */
   async loadOlder(timeframe) {
     const resolution = timeframeResolution(timeframe);
@@ -37,24 +54,21 @@ export class TechnicalHistory {
     try {
       page = await this.load({ code: this.code, resolution, before: lane.before || this.date });
     } catch (error) {
-      if (generation === this.generation) { lane.failed = true; lane.loading = false; }
+      lane.failed = true; lane.loading = false;
       console.warn(`[technical analysis: reading the ${resolution} history of ${this.code}] failed`, error);
       return false;
     }
-    if (generation !== this.generation) return false;
+    // A download read back meanwhile replaced the lane: this page was read before it, and is asked for again.
+    if (generation !== this.generation || lane !== this.lanes[resolution]) return false;
     lane.loading = false;
     lane.before = page?.next_before || "";
     lane.done = !lane.before;
     if (page?.horizons) this.horizons = page.horizons;
     const added = resolution === "minute" ? (page?.days || []) : (page?.bars || []);
     if (!added.length) return false;
-    if (resolution === "minute") {
-      this.days = [...added, ...this.days];
-    } else {
-      this.daily = [...added, ...this.daily];
-    }
-    this.built.clear();
-    this.version += 1;
+    if (resolution === "minute") this.days = join(this.days, added);
+    else this.daily = join(this.daily, added);
+    this.#changed();
     return true;
   }
 
@@ -79,28 +93,36 @@ export class TechnicalHistory {
     return this.days.filter((day) => day.trading_date >= horizon && Array.isArray(day.frames?.[String(timeframe)]));
   }
 
-  /** Reads back both lanes through `endDate` (a download just wrote them), joined to what is held by date. */
-  async mergeThrough(endDate) {
-    const generation = this.generation;
-    const next = new Date(`${endDate}T00:00:00Z`);
-    next.setUTCDate(next.getUTCDate() + 1);
-    const before = next.toISOString().slice(0, 10);
-    const [minute, day] = await Promise.all([this.load({ code: this.code, resolution: "minute", before, limit: DOWNLOAD_PAGE_DAYS }),
-      this.load({ code: this.code, resolution: "day", before, limit: DOWNLOAD_PAGE_DAYS })]);
+  /**
+   * Reads back what a download just wrote: minute days from `startDate` on ("" when it brought daily bars only), and the
+   * daily bars. A minute lane not read to its end takes only the dates it has passed; the older ones come with its own
+   * next pages.
+   */
+  async mergeDownload(startDate) {
+    const { generation, lanes: { minute } } = this;
+    const from = !startDate ? "" : minute.done || startDate > minute.before ? startDate : minute.before;
+    const readsMinutes = Boolean(startDate) && (minute.done || Boolean(minute.before));
+    const [days, page] = await Promise.all([readsMinutes ? this.#minuteDaysFrom(from) : [],
+      this.load({ code: this.code, resolution: "day", before: this.date, limit: DAY_READ_BARS })]);
     if (generation !== this.generation) return false;
-    const join = (held, page) => {
-      const dates = new Set(held.map((row) => row.trading_date));
-      const fresh = (page || []).filter((row) => !dates.has(row.trading_date));
-      return [fresh, [...fresh, ...held].sort((a, b) => a.trading_date.localeCompare(b.trading_date))];
-    };
-    const [newDays, days] = join(this.days, minute?.days);
-    const [newBars, daily] = join(this.daily, day?.bars);
-    if (minute?.horizons) this.horizons = minute.horizons;
-    this.days = days; this.daily = daily;
-    if (!newDays.length && !newBars.length) return false;
-    this.built.clear();
-    this.version += 1;
-    return true;
+    this.lanes = { minute: { ...this.lanes.minute, loading: false, failed: false },
+      day: { ...emptyLane(), before: page?.next_before || "", done: !page?.next_before } };
+    const held = this.days.length + this.daily.length;
+    this.days = join(this.days, days);
+    this.daily = join(this.daily, page?.bars || []);
+    this.#changed();
+    return this.days.length + this.daily.length > held;
+  }
+
+  async #minuteDaysFrom(startDate) {
+    const days = [];
+    for (let before = this.date; before && before > startDate;) {
+      const page = await this.load({ code: this.code, resolution: "minute", before, limit: MINUTE_READ_DAYS });
+      if (page?.horizons) this.horizons = page.horizons;
+      days.push(...(page?.days || []).filter((day) => day.trading_date >= startDate));
+      before = page?.next_before || "";
+    }
+    return days;
   }
 
   /** The history candles of a minute timeframe: one array per version of the pages. */

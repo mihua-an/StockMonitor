@@ -47,6 +47,7 @@ logger = logging.getLogger(__name__)
 class FutuDaemon:
     def __init__(self, runtime: FutuRuntime, *, managed_by_health: bool = False) -> None:
         self.runtime = runtime
+        runtime.on_ingest_failed = self.ingest_failed
         # Under Health the provider keeps maintaining the background list with or without an attached client: only
         # Health decides its lifecycle (docs/system-architecture/00 section 3), so the idle timeout does not apply.
         self.managed_by_health = managed_by_health
@@ -73,6 +74,12 @@ class FutuDaemon:
         except Exception as exc:
             logger.error(f"[FUTU DAEMON] server exit callback failed: {exc}")
 
+    def ingest_failed(self, reason: str) -> None:
+        """An ingest shard ended with the events it held. The provider ends with it: Health starts a new one, whose hello
+        makes Market Runtime record every partition's restart gap, counted from its last stored print."""
+        logger.error("[FUTU DAEMON] ending: %s", reason)
+        self.request_server_exit()
+
     def health(self) -> dict[str, Any]:
         lifecycle = self.lifecycle.status()
         service = self.runtime.status()
@@ -91,6 +98,8 @@ class FutuDaemon:
                 "identity": MOOMOO_DAEMON_IDENTITY,
             "daemon_instance_id": self.instance_id,
             "daemon_pid": os.getpid(),
+            # The provider's other processes (ingest shards): its CPU and memory are theirs too.
+            "worker_pids": [shard["pid"] for shard in sink.get("shards") or [] if shard.get("pid")],
             "protocol_version": MOOMOO_DAEMON_PROTOCOL_VERSION,
             "daemon_runtime_version": MOOMOO_DAEMON_RUNTIME_VERSION,
             "host": MOOMOO_DAEMON_HOST,

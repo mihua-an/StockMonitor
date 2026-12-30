@@ -159,7 +159,10 @@ class MonitoringCollector {
       state, stateReason: probe.reason || entry.stateReason?.() || null, observedAt: new Date(this.now()).toISOString() });
     // The child's output log is part of what this service can be audited by: its sink health travels with it.
     const logSink = entry.host?.logSinkHealth?.() ?? null;
-    return logSink ? { ...descriptor, log_sink: logSink } : descriptor;
+    // The other processes of the service (the Futu provider's ingest shards), as it reports them.
+    const workers = (probe.alive && Array.isArray(probe.payload?.worker_pids) ? probe.payload.worker_pids : [])
+      .filter((pid) => Number.isInteger(pid) && pid > 0);
+    return { ...descriptor, ...(workers.length ? { worker_pids: workers } : {}), ...(logSink ? { log_sink: logSink } : {}) };
   }
 
   // A service that stays down fails every cycle: its streak is logged at the first failure, again only after a success.
@@ -206,9 +209,9 @@ class MonitoringCollector {
     if (detail) this.storage?.refreshIfDue();
     const sampledResources = Boolean((detail || background) && this.resources);
     if (sampledResources) {
-      const pids = described.map((d) => d.pid).filter(Boolean);
+      const pids = described.flatMap((d) => (d.pid ? [d.pid, ...(d.worker_pids || [])] : []));
       pids.push(process.pid, ...appPids, ...jobs.flatMap(([, jobPids]) => jobPids));
-      resources = await this.resources.sample(pids);
+      resources = withWorkers(await this.resources.sample(pids), described);
       this.lastResourceAt = this.now();
     }
     const seenPids = new Set();
@@ -266,6 +269,20 @@ class MonitoringCollector {
   }
 }
 
+// A service of several processes is one service: its figures are its own process's with its workers' added.
+function withWorkers(sampled, described) {
+  const resources = new Map(sampled);
+  for (const d of described) {
+    const own = sampled.get(d.pid);
+    if (own?.availability !== "OK") continue;
+    const workers = (d.worker_pids || []).map((pid) => sampled.get(pid)).filter((res) => res?.availability === "OK");
+    if (!workers.length) continue;
+    const sum = (field) => [own, ...workers].reduce((total, res) => total + (res[field] || 0), 0);
+    resources.set(d.pid, { ...own, cpu_percent: sum("cpu_percent"), memory_bytes: sum("memory_bytes") });
+  }
+  return resources;
+}
+
 // 系統 CPU and 記憶體 (user 10-20, 10-22): every StockMonitor process, counted once per PID, as one list of parts --
 // each service PID (services sharing a PID are one part), Health's own, Electron's processes together as "app", and the
 // jobs Health is running (training, materializer) one part per job name, its processes together -- each with its CPU
@@ -295,4 +312,4 @@ function appProcesses(resources, described, appPids, jobs, cores) {
     memory_bytes: sampled.reduce((sum, p) => sum + p.bytes, 0), parts: sampled };
 }
 
-module.exports = { MonitoringCollector, PUBLISH_MS, TREND_MS };
+module.exports = { MonitoringCollector };

@@ -15,16 +15,18 @@ export function tradeInfoToFillRows(text) {
     .filter((fill) => fill.qty || fill.price);
 }
 
-/** HH:MM out of four digits, H:MM, or a stored HH:MM:SS (the form keeps minutes); "" stays "". */
+const TIME_FORMAT_MESSAGE = "交易時間請輸入 4 個數字（時分），或 6 個數字（時分秒），例如 0931 或 093125";
+
+/** HH:MM or HH:MM:SS, as precise as it was entered: four or six digits, H:MM or H:MM:SS; "" stays "". */
 export function normalizeTradeTimeText(value) {
   const text = String(value || "").trim();
   if (!text) return "";
-  const colonMatch = /^(\d{1,2}):(\d{2})/.exec(text);
-  const digits = colonMatch ? `${String(colonMatch[1]).padStart(2, "0")}${colonMatch[2]}` : text.replace(/\D/g, "");
-  if (digits.length !== 4) throw new Error("交易時間請輸入 4 個數字，例如 2211");
-  const hour = Number(digits.slice(0, 2)), minute = Number(digits.slice(2, 4));
-  if (hour < 0 || hour > 23 || minute < 0 || minute > 59) throw new Error("交易時間不是有效時間，例如最晚為 23:59");
-  return `${digits.slice(0, 2)}:${digits.slice(2, 4)}`;
+  const colonMatch = /^(\d{1,2}):(\d{2})(?::(\d{2}))?$/.exec(text);
+  const digits = colonMatch ? `${colonMatch[1].padStart(2, "0")}${colonMatch[2]}${colonMatch[3] ?? ""}` : text;
+  if (!/^(?:\d{4}|\d{6})$/.test(digits)) throw new Error(TIME_FORMAT_MESSAGE);
+  const parts = digits.match(/../g);
+  if (Number(parts[0]) > 23 || Number(parts[1]) > 59 || Number(parts[2] ?? 0) > 59) throw new Error("交易時間不是有效時間，例如最晚為 23:59:59");
+  return parts.join(":");
 }
 
 /** A YYYY-MM-DD that is a real date. */
@@ -87,7 +89,7 @@ export function tradeEditorMarkup({ idPrefix, variant = "modal" }) {
           <div id="${id("FillRows")}" class="account-trade-fill-rows"></div>
         </div>
 
-        <label class="finance-field account-trade-time-field"><span>交易時間（台灣時間）</span><input id="${id("Time")}" class="search" type="text" inputmode="numeric" maxlength="5" placeholder="HHMM" autocomplete="off" /></label>
+        <label class="finance-field account-trade-time-field"><span>交易時間（台灣時間）</span><input id="${id("Time")}" class="search" type="text" inputmode="numeric" maxlength="8" placeholder="HHMM 或 HHMMSS" autocomplete="off" /></label>
         ${windowed ? `<div id="${id("Message")}" class="trade-window-global-message muted"></div>` : ""}
       </div>
 
@@ -253,8 +255,8 @@ export class TradeEditor {
   #formatTimeInput() {
     const input = this.el("Time");
     if (!input) return;
-    const digits = String(input.value || "").replace(/\D/g, "").slice(0, 4);
-    input.value = digits.length === 4 ? `${digits.slice(0, 2)}:${digits.slice(2, 4)}` : digits;
+    const digits = String(input.value || "").replace(/\D/g, "").slice(0, 6);
+    input.value = digits.length >= 4 ? digits.match(/..?/g).join(":") : digits;
   }
 
   // ---- modes

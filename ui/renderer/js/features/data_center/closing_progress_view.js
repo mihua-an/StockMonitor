@@ -13,7 +13,7 @@ const NAME = { "STK:DAY": "股票", "IDX:DAY": "指數", "FUT:DAY": "期貨日�
 const CLOSE_NAME = { "FUT:DAY": "期貨日盤", "STK:DAY": "台股", "FUT:NIGHT": "期貨夜盤", "US:FULL": "美股", "HK:FULL": "港股" };
 const STEP_NAMES = ["收盤", "封存", "整理", "完成"];
 // The job's phases (native/analysis_runtime/src/materialize.rs). Only Shioaji STK and IDX write a daily summary.
-const PHASES = ["scan", "read", "write", "summary"];
+const PHASES = ["read", "write", "summary"];
 const SUMMARIZED = new Set(["STK", "IDX"]);
 const FINISHED = new Set(["succeeded", "no_input", "failed_terminal"]);
 // Which step each stage stands on (closing_progress.py _stage).
@@ -79,7 +79,7 @@ export function renderClosingBar(payload) {
   return payload?.stage === "materializing" ? progressBar(closingPercent(payload)) : "";
 }
 
-const COMPLETENESS = { complete: "完整", gap_detected: "有缺口" };
+const COMPLETENESS = { complete: "完整", repaired: "已修復", gap_detected: "有缺口" };
 
 /** 「N 筆」: the market events written -- the WAL's accepted, plus what a fill added from the broker's history. */
 export function eventsText(events, backfilled) {
@@ -102,18 +102,36 @@ export function renderClosingNext(payload, now = Date.now()) {
 
 const STATE_TEXT = { failed: "失敗" };
 
-/** 上次物化: the closes that ended, newest first, one of each kind -- 歷史資料, the result (失敗 / 有缺口 / 完整) and 完成時間 on
- * one figure each. */
+// A result's word and the badge it is drawn in: what is missing first (days_view.js says a date's the same way).
+function closeResult(row) {
+  const named = (ids) => (ids || []).map((id) => escapeHtml(NAME[id] || id)).join("、");
+  if (row.stage === "failed") return { text: STATE_TEXT.failed, tone: "fail" };
+  if (row.gaps?.length) return { text: `有缺口：${named(row.gaps)}`, tone: "warn" };
+  return row.repaired?.length ? { text: COMPLETENESS.repaired, tone: "info" } : { text: COMPLETENESS.complete, tone: "pass" };
+}
+
+/** 上次物化: the closes that ended, newest first, one of each kind, and every earlier one that failed -- 歷史資料, the result
+ * (失敗 / 有缺口 / 已修復 / 完整) and 完成時間 on one figure each. A failed one has no data: why it failed, and when it gave up. */
 export function renderClosingLast(payload) {
   const rows = payload?.history || [];
   if (!rows.length) return figure("上次物化", "還沒有物化紀錄");
   return rows.map((row) => {
-    const gaps = (row.gaps || []).map((id) => escapeHtml(NAME[id] || id));
     const ended = ms(row.ended_at) === null ? "--" : `${localDay(row.ended_at)} ${escapeHtml(hhmm(row.ended_at))}`;
-    const state = row.stage === "failed" ? STATE_TEXT.failed : gaps.length ? `有缺口：${gaps.join("、")}` : "完整";
-    return `<div class="settings-item" data-morph-key="${escapeHtml(`${row.id}:${row.trading_date}`)}"><small>${closeName(row.id)} ${shortDate(row.trading_date)}</small>`
-      + `<b>${int(row.codes)} 檔 · ${eventsText(row.events, row.backfilled)} <span class="settings-badge is-${row.stage === "failed" ? "fail" : gaps.length ? "warn" : "pass"}">${state}</span> ${ended}</b></div>`;
+    const { text, tone } = closeResult(row);
+    // Why it failed can be long: a line of its own under the row.
+    const errors = row.errors || [], key = escapeHtml(`${row.id}:${row.trading_date}`);
+    const held = errors.length ? `試了 ${int(Math.max(...errors.map((e) => numberOrNull(e.attempts) || 0)))} 次` : `${int(row.codes)} 檔 · ${eventsText(row.events, row.backfilled)}`;
+    const why = errors.length ? `<div class="settings-item-sub" data-morph-key="${key}:why">${errors.map((e) => `原因：${escapeHtml(e.error || "沒有原因")}`).join("<br>")}</div>` : "";
+    return `<div class="settings-item" data-morph-key="${key}"><small>${closeName(row.id)} ${shortDate(row.trading_date)}</small>`
+      + `<b>${held} <span class="settings-badge is-${tone}">${text}</span> ${ended}</b></div>${why}`;
   }).join("");
+}
+
+// The codes a session was subscribed to and got nothing of: they have no history, and only this line says so.
+function noDataText(codes) {
+  const names = codes || [];
+  if (!names.length) return "";
+  return ` · 沒有收到行情 ${names.slice(0, 5).map(escapeHtml).join("、")}${names.length > 5 ? ` 等 ${int(names.length)} 檔` : ""}`;
 }
 
 function jobRow(s, now) {
@@ -124,15 +142,15 @@ function jobRow(s, now) {
   const attempt = numberOrNull(s.attempts) > 1 ? `（第 ${int(s.attempts)} 次）` : "";
   if (s.state === "running" || s.state === "pending" || s.state === "intent_pending") {
     const running = job?.status === "running";
-    const below = running ? phasePip(SUMMARIZED.has(s.market) ? PHASES : PHASES.slice(0, 3), job.phase, job.phases?.[job.phase],
+    const below = running ? phasePip(SUMMARIZED.has(s.market) ? PHASES : PHASES.slice(0, 2), job.phase, job.phases?.[job.phase],
       numberOrNull(s.remaining_s)) : "";
     return logRow(key, "now", "●", clockTime(start), `${name} WAL ${compactCount(s.accepted)} 筆 → 歷史資料${attempt}`,
       running ? span(job.started_at, new Date(now).toISOString()) : "", below);
   }
   if (s.state === "succeeded" || s.state === "no_input") {
     const r = s.result || {};
-    const text = s.state === "no_input" ? `${name} 沒有資料`
-      : `${name} ${int(r.codes)} 檔 · ${eventsText(r.events, r.backfilled)} · ${COMPLETENESS[r.completeness] || escapeHtml(r.completeness || "--")}${attempt}`;
+    const text = s.state === "no_input" ? `${name} 沒有資料${noDataText(r.no_market_data)}`
+      : `${name} ${int(r.codes)} 檔 · ${eventsText(r.events, r.backfilled)} · ${COMPLETENESS[r.completeness] || escapeHtml(r.completeness || "--")}${noDataText(r.no_market_data)}${attempt}`;
     return logRow(key, "done", "✓", clockTime(start), text, span(start, job?.ended_at || r.completed_at || epochIso(s.updated_at)));
   }
   const error = escapeHtml(s.last_error || job?.error || "");

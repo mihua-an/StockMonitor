@@ -25,7 +25,7 @@
   --row-active-bg: #123557;
   --ledger-paper: #d9a514;
   --ledger-paper-bg: rgba(217, 165, 20, .12);
-  --row-expanded-bg: rgba(37, 99, 235, .12);
+  --row-expanded-bg: #123557;
   --control-selected-bg: #0f5f9a;
   --control-selected-fg: #ffffff;
   --z-lookup-card: 200;
@@ -167,12 +167,9 @@
   --blue-900x-5: #0b1220;
   --blue-900x-7: #0b1520;
   --blue-900x-8: #0c1d31;
-  --blue-900x-a42: rgba(8, 17, 31, 0.42);
-  --blue-900x-a48: rgba(8, 19, 33, 0.48);
   --blue-900x-a72: rgba(8, 23, 38, 0.72);
   --blue-900x-a88: rgba(8, 17, 31, 0.88);
   --blue-900x-a90: rgba(11, 21, 32, 0.9);
-  --blue-950: #172554;
   --blue-950x-4: #060b12;
   --blue-950x-5: #06101b;
   --blue-950x-a62: rgba(2, 10, 22, 0.62);
@@ -189,7 +186,6 @@
   --gray-400: #9ca3af;
   --gray-700: #374151;
   --gray-800: #1f2937;
-  --gray-800-a72: rgba(31, 41, 55, 0.72);
   --gray-900: #111827;
   --orange-300x: #f2b95c;
   --orange-300x-a13: rgba(242, 185, 92, 0.13);
@@ -209,7 +205,6 @@
   --sky-400-a08: rgba(56, 189, 248, 0.08);
   --sky-400-a14: rgba(56, 189, 248, 0.14);
   --sky-400-a18: rgba(56, 189, 248, 0.18);
-  --sky-400-a20: rgba(56, 189, 248, 0.2);
   --sky-400-a22: rgba(56, 189, 248, 0.22);
   --sky-400-a85: rgba(56, 189, 248, 0.85);
   --sky-400x: #6f9db2;
@@ -242,8 +237,6 @@
   --slate-300: #cbd5e1;
   --slate-400: #94a3b8;
   --slate-400-a10: rgba(148, 163, 184, 0.1);
-  --slate-400-a14: rgba(148, 163, 184, 0.14);
-  --slate-400-a18: rgba(148, 163, 184, 0.18);
   --slate-400-a35: rgba(148, 163, 184, 0.35);
   --slate-400x: #7f90a4;
   --slate-400x-2: #8394a8;
@@ -258,14 +251,10 @@
   --slate-600-a68: rgba(71, 85, 105, 0.68);
   --slate-600x: #56677a;
   --slate-700: #334155;
-  --slate-700-a50: rgba(51, 65, 85, 0.5);
-  --slate-700-a55: rgba(51, 65, 85, 0.55);
-  --slate-700-a62: rgba(51, 65, 85, 0.62);
   --slate-700-a72: rgba(51, 65, 85, 0.72);
   --slate-800: #1e293b;
   --slate-900: #0f172a;
   --slate-900-a48: rgba(15, 23, 42, 0.48);
-  --slate-900-a58: rgba(15, 23, 42, 0.58);
   --slate-950-a76: rgba(2, 6, 23, 0.76);
   --violet-100x: #e9d5ff;
   --violet-300x: #a855f7;

@@ -13,7 +13,7 @@
 // line goes to `onSessionEnding`, and Health runs its full shutdown (docs/system-architecture/04 section 2.1).
 
 const { probeTcpPort } = require("../../service/platform/js/daemon_connection");
-const { TRIGGERS, killChildAndRecord, childExited } = require("../../service/platform/js/forced_termination");
+const { TRIGGERS, killChildAndRecord, childExited, watchChildEnd } = require("../../service/platform/js/forced_termination");
 const { createLogSink } = require("./log_sink");
 const { spawnedStorageUser } = require("../startup/storage_users");
 const net = require("net");
@@ -27,13 +27,13 @@ const { dataChildPath } = require("../../config/js/system_contract.js");
 
 // A listens at once and, while it scans and replays its WAL, answers `health` with status "recovering" and its
 // progress. A fixed start timeout cannot tell a long recovery from a hang: at 90 s it killed a full
-// replay that needed ~2 min and restarted it from zero, forever. So the wait follows the progress instead, within the
-// limits Electron's waits share (config/js/startup_budget.js).
+// replay that needed ~2 min and restarted it from zero, forever, and a 20-minute total cap did the same to the
+// whole-WAL replay a checkpoint change needs (12-17: 515M events, ~1.7 h). So the wait follows the progress: only a
+// replay that stops advancing fails (config/js/startup_budget.js holds the limits Electron's waits share).
 const {
   MARKET_RUNTIME_FIRST_ANSWER_MS: FIRST_ANSWER_TIMEOUT_MS,
   MARKET_RUNTIME_SCAN_LIMIT_MS: SCAN_LIMIT_MS,
   MARKET_RUNTIME_RECOVERY_STALL_MS: RECOVERY_STALL_MS,
-  MARKET_RUNTIME_RECOVERY_LIMIT_MS: RECOVERY_LIMIT_MS,
 } = require("../../config/js/startup_budget.js");
 const STOP_TIMEOUT_MS = 10000;
 
@@ -71,7 +71,7 @@ class MarketRuntimeHost {
     this.spawn = spawnImpl;
     this.env = env;
     this.timing = { firstAnswerMs: FIRST_ANSWER_TIMEOUT_MS, scanLimitMs: SCAN_LIMIT_MS, stallMs: RECOVERY_STALL_MS,
-      limitMs: RECOVERY_LIMIT_MS, pollMs: 250, ...timing };
+      pollMs: 250, ...timing };
     this.child = null;
     this.instanceId = null;
     this.lastExit = null;
@@ -150,7 +150,7 @@ class MarketRuntimeHost {
       // As the process reports them: absent stays absent, never defaulted.
       config_revision: health?.config_revision, bound_host: health?.host, bound_port: health?.port,
       status: health?.status || null, runtime_epoch: health?.runtime_epoch ?? null, durable_stream_id: health?.durable_stream_id || null,
-      port: this.endpoint.port, health,
+      port: this.endpoint.port, health, exit_code: this.lastExit?.code ?? null,
     };
   }
 
@@ -165,10 +165,10 @@ class MarketRuntimeHost {
 
   /**
    * Wait until A serves. While it answers "recovering" the wait lasts as long as it advances: the scan gets
-   * SCAN_LIMIT_MS, the replay fails only after RECOVERY_STALL_MS without progress, and nothing past RECOVERY_LIMIT_MS.
+   * SCAN_LIMIT_MS, and the replay, however long, fails only after RECOVERY_STALL_MS without progress.
    */
   async waitServing(child, report) {
-    const { firstAnswerMs, scanLimitMs, stallMs, limitMs, pollMs } = this.timing;
+    const { firstAnswerMs, scanLimitMs, stallMs, pollMs } = this.timing;
     const started = Date.now();
     let answered = false, lastMark = null, lastProgressAt = started, lastReport = "";
     // The start fails only once the child it spawned has exited (or is known not to have, and is then kept from a
@@ -198,7 +198,6 @@ class MarketRuntimeHost {
         if (mark !== lastMark) { lastMark = mark; lastProgressAt = now; }
         const text = MarketRuntimeHost.recoveryText(health);
         if (text && text !== lastReport) { lastReport = text; try { report?.(text); } catch (error) { console.warn("[reporting market_runtime recovery progress] failed", error); } }
-        if (now - started > limitMs) throw await fail(`market_runtime still recovering after ${Math.round(limitMs / 60000)} min (${text})`);
         if (r.phase === "replaying" && now - lastProgressAt > stallMs) throw await fail(`market_runtime recovery stalled (${text})`);
         if (r.phase !== "replaying" && now - started > scanLimitMs) throw await fail(`market_runtime WAL scan did not finish in ${Math.round(scanLimitMs / 60000)} min`);
       } else if (!answered && now - started > firstAnswerMs) {
@@ -255,19 +254,11 @@ class MarketRuntimeHost {
     child.stderr?.on("data", (chunk) => log.write(chunk));
     this.child = child;
     spawnedStorageUser("market_runtime", child.pid);
-    // A failed spawn (missing executable, bad cwd) emits "error", never "exit": unhandled it was an uncaught
-    // exception in Health, and exitCode stayed null so the start waited out its whole timeout.
-    child.once("error", (error) => {
-      child.spawnError = error;
-      this.lastExit = { code: null, signal: null, error: String(error?.message || error), at: new Date().toISOString() };
+    this.lastExit = null;
+    watchChildEnd(child, { label: "[HEALTH] market_runtime", logger: this.logger, onEnd: (end) => {
+      this.lastExit = end;
       if (this.child === child) this.child = null;
-      this.logger.error(`[HEALTH] market_runtime could not be started: ${error?.message || error}`);
-    });
-    child.once("exit", (code, signal) => {
-      this.lastExit = { code, signal, at: new Date().toISOString() };
-      if (this.child === child) this.child = null;
-      if (code) this.logger.error(`[HEALTH] market_runtime exited code=${code}`);
-    });
+    } });
     let health;
     try {
       health = await this.waitServing(child, report);
@@ -330,10 +321,14 @@ class MarketRuntimeHost {
       await new Promise((resolve) => setTimeout(resolve, 100));
     }
     if (this.child) {
-      this.logger.error(`[HEALTH] market_runtime durable shutdown exceeded ${STOP_TIMEOUT_MS} ms; terminating owned pid ${this.child.pid}`);
-      await killChildAndRecord(this.child, this.remediation, { component: "market_runtime_host", serviceId: "market_runtime",
+      const child = this.child;
+      this.logger.error(`[HEALTH] market_runtime durable shutdown exceeded ${STOP_TIMEOUT_MS} ms; terminating owned pid ${child.pid}`);
+      const ended = await killChildAndRecord(child, this.remediation, { component: "market_runtime_host", serviceId: "market_runtime",
         instanceId: probe.instance_id ?? null, trigger: TRIGGERS.STOP_GRACE_EXCEEDED, reason, graceMs: STOP_TIMEOUT_MS });
-      return { ok: false, reason, forced: true, error: "durable shutdown did not finish in time; the WAL tail is recovered on next start" };
+      if (!ended) this.unexited = child;
+      return { ok: false, reason, forced: true, exited: ended,
+        error: ended ? "durable shutdown did not finish in time; the WAL tail is recovered on next start"
+          : `pid ${child.pid} did not exit after it was terminated; no replacement is started beside it` };
     }
     return { ok: false, reason, error: "listener still open and not owned" };
   }

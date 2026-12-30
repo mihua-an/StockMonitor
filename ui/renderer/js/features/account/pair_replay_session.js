@@ -4,27 +4,16 @@
 // Runtime has opened it; how a frame is drawn is pair_replay_view.js's (installPairReplayPresenter).
 import { apiGet } from "../../core/api.js";
 import { createDashboardContext } from "../../core/dashboard_context.js";
+import { withReason } from "../../core/user_action.js";
 import { EngineReplay, isPermanentReplayOpenError, nsToTaipeiClock } from "../history/engine_replay.js";
 import { readRuntimeIndexDay } from "../history/market_session.js";
 import { normalizeHistoryClockText } from "../history/history_values.js";
 import { endOfSecondNs, taipeiSecondOfDay } from "../history/timeline.js";
-import { account, actualAccountReplayState } from "./account_state.js";
-import { pairReplayAvailableIn, replayEntryRef } from "./pair_replay_model.js";
-import { displayQuote } from "../../core/auction_price.js";
+import { account, accountHooks, actualAccountReplayState } from "./account_state.js";
+import { pairReplayAvailableIn } from "./pair_replay_model.js";
 
 function notInstalled(what, installer) {
   return () => { throw new Error(`pair replay ${what} is not installed (${installer})`); };
-}
-
-// The page's views own where an open replay is drawn: pages/account.js installs its view router.
-export const replayHooks = {
-  renderOrigin: notInstalled("origin renderer", "installPairReplayOrigin"),
-};
-
-/** pages/account.js: the function that redraws the view an open replay belongs to. */
-export function installPairReplayOrigin(renderOrigin) {
-  if (typeof renderOrigin !== "function") throw new TypeError("installPairReplayOrigin needs a function");
-  replayHooks.renderOrigin = renderOrigin;
 }
 
 // How the replay is drawn: pair_replay_view.js installs it when it loads. renderFrame draws the cards at the replay
@@ -107,12 +96,6 @@ export function pairReplayStatus() {
   return engine.active ? engine.status : null;
 }
 
-// An index's levels from Market Runtime's view of the day (a day not stored yet): its trend's minute closes.
-function indexFromRuntime(day) {
-  const points = (Array.isArray(day?.trend) ? day.trend : []).map((point) => ({ time: point?.time, price: point?.price ?? point?.close }));
-  return { points, prevClose: displayQuote(day?.summary || {}).reference };
-}
-
 /**
  * The day's 加權 and the stock's 產業指數 for 走勢資訊: the stored day (/api/history/pair-indexes); an index the store
  * has no levels of is read from Market Runtime's view of the day, which holds it until the next pre-open. An index with
@@ -121,20 +104,22 @@ function indexFromRuntime(day) {
 async function loadIndexes(pair) {
   const date = String(pair.realized_date).slice(0, 10);
   let stored = null;
+  let failure = null;
   try {
     stored = await apiGet(`/api/history/pair-indexes?date=${encodeURIComponent(date)}&code=${encodeURIComponent(pair.code)}`);
   } catch (error) {
+    failure = error;
     console.warn("[pair replay: reading the day's 加權 and 產業指數] failed", error);
   }
   const one = async (part, missingNote) => {
     if (!part?.code) return { name: part?.name || "", points: [], prevClose: null, note: part ? "這檔股票沒有對應的產業指數" : missingNote };
     let found = { points: Array.isArray(part.points) ? part.points : [], prevClose: part.prev_close ?? null };
-    if (!found.points.length) found = indexFromRuntime(await readRuntimeIndexDay(date, part.code));
+    if (!found.points.length) found = await readRuntimeIndexDay(date, part.code);
     return { name: part.name, ...found, note: found.points.length ? "" : `這天沒有存到${part.name}的報價` };
   };
   const [market, industry] = await Promise.all([
-    one(stored?.market, "加權的報價讀取失敗"),
-    one(stored?.industry, "產業指數的報價讀取失敗"),
+    one(stored?.market, withReason("加權的報價讀取失敗", failure ?? stored?.error)),
+    one(stored?.industry, withReason("產業指數的報價讀取失敗", failure ?? stored?.error)),
   ]);
   if (state.pair !== pair) return;
   state.indexes = { market, industry };
@@ -196,7 +181,7 @@ async function movePairReplay(second) {
 
 /** The second of the day the pair's entry is at (回到進場), or null. */
 export function pairEntrySecond(pair = state.pair) {
-  const clock = normalizeHistoryClockText(replayEntryRef(pair));
+  const clock = normalizeHistoryClockText(pair?.entry.time);
   if (!clock) return null;
   const [h, m, s] = clock.split(":").map(Number);
   return h * 3600 + m * 60 + s;
@@ -221,13 +206,13 @@ export function closePairReplay() {
   void engine.close();
 }
 
-/** Opens `pair`'s replay (from `origin`) at its entry; the same pair from the same origin again closes it. */
-export function openPairReplay(pair, origin = "pairs") {
+/** Opens `pair`'s replay at its entry; the same pair again closes it. */
+export function openPairReplay(pair) {
   if (!pairReplayAvailable(pair)) return;
   const pairId = String(pair.id);
-  if (state.pairId === pairId && state.origin === origin) {
+  if (state.pairId === pairId) {
     closePairReplay();
-    replayHooks.renderOrigin();
+    accountHooks.redraw();
     // 同一筆再次點擊代表「關閉」。不要再做任何捲動，否則舊 DOM Row 已被重建，
     // 會造成反覆開/關時畫面一次比一次往下漂。
     return false;
@@ -235,9 +220,8 @@ export function openPairReplay(pair, origin = "pairs") {
   closePairReplay();
   state.pairId = pairId;
   state.pair = pair;
-  state.origin = origin;
-  state.clock = normalizeHistoryClockText(replayEntryRef(pair));
-  replayHooks.renderOrigin();
+  state.clock = normalizeHistoryClockText(pair?.entry.time);
+  accountHooks.redraw();
   void open(pair, state.clock);
   void loadIndexes(pair);
   return true;

@@ -36,12 +36,12 @@ if str(ROOT) not in sys.path:
 
 SPEC_FILE = ROOT / "native" / "analysis_runtime" / "spec" / "feature_spec_online_v3.json"
 POLL_SECONDS = 10
-TERMINAL = {"SUCCEEDED", "FAILED", "INTERRUPTED", "NOT_READY", "SKIPPED_DISABLED", "SKIPPED_NOT_TRADING_DAY",
+TERMINAL = {"SUCCEEDED", "FAILED", "TIMED_OUT", "INTERRUPTED", "NOT_READY", "SKIPPED_DISABLED", "SKIPPED_NOT_TRADING_DAY",
             "SKIPPED_ALREADY_TRAINED", "NOT_STARTED"}
 
 
 def check() -> dict[str, Any]:
-    from config.training_data_settings import training_data
+    from config.training_data_settings import training_data, window_days
     from service.analysis.inference.contract import load_horizon_authority
     from service.analysis.online_training import job as training_job
     from service.analysis.online_training.dataset import (OnlineDatasetBuilder, RustFeatureExporter, _raw_dates,
@@ -68,7 +68,7 @@ def check() -> dict[str, Any]:
             how = "export from raw history" if entries else "LOST: no raw history, only an older spec's shard"
         rows.append({"date": date, "raw": date in raw, "how": how})
     trainable = [r["date"] for r in rows if not r["how"].startswith("LOST")]
-    window = int(training_data()["window_trading_days"])
+    window = window_days(training_data())
     view = None
     try:
         from api.training_application import job_view

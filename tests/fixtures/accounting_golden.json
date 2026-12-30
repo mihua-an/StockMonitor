@@ -155,8 +155,18 @@
       "invested_amount": 100000,
       "buy_ref": "10:00",
       "sell_ref": "09:00",
-      "entry_ref": "09:00",
-      "exit_ref": "10:00",
+      "entry": {
+        "buy": false,
+        "day": "2026-08-04",
+        "time": "09:00",
+        "price": 100
+      },
+      "exit": {
+        "buy": true,
+        "day": "2026-08-04",
+        "time": "10:00",
+        "price": 95
+      },
       "entry_minute": 540,
       "entry_band": "09:00~09:10",
       "hold_period": 60,
@@ -168,7 +178,11 @@
         "fee_rounding": "ceil",
         "sell_tax_rate": "0.0015",
         "tax_rounding": "floor"
-      }
+      },
+      "buy_time": "10:00",
+      "sell_time": "09:00",
+      "buy_trade_id": "SHORT2",
+      "sell_trade_id": "SHORT1"
     },
     {
       "id": 4,
@@ -192,8 +206,18 @@
       "invested_amount": 301.26,
       "buy_ref": "2026-08-03",
       "sell_ref": "2026-08-04",
-      "entry_ref": "2026-08-03",
-      "exit_ref": "2026-08-04",
+      "entry": {
+        "buy": true,
+        "day": "2026-08-03",
+        "time": "21:00",
+        "price": 100.42
+      },
+      "exit": {
+        "buy": false,
+        "day": "2026-08-04",
+        "time": "21:00",
+        "price": 103.55666666666667
+      },
       "entry_minute": null,
       "entry_band": null,
       "hold_period": 1,
@@ -205,7 +229,11 @@
         "fee_rounding": "cent",
         "sell_tax_rate": "0.0000206",
         "tax_rounding": "cent"
-      }
+      },
+      "buy_time": "21:00",
+      "sell_time": "21:00",
+      "buy_trade_id": "US1",
+      "sell_trade_id": "US2"
     },
     {
       "id": 3,
@@ -229,8 +257,18 @@
       "invested_amount": 100130,
       "buy_ref": "09:00",
       "sell_ref": "09:30",
-      "entry_ref": "09:00",
-      "exit_ref": "09:30",
+      "entry": {
+        "buy": true,
+        "day": "2026-08-03",
+        "time": "09:00",
+        "price": 100.13
+      },
+      "exit": {
+        "buy": false,
+        "day": "2026-08-03",
+        "time": "09:30",
+        "price": 101.19
+      },
       "entry_minute": 540,
       "entry_band": "09:00~09:10",
       "hold_period": 30,
@@ -242,7 +280,11 @@
         "fee_rounding": "ceil",
         "sell_tax_rate": "0.001",
         "tax_rounding": "floor"
-      }
+      },
+      "buy_time": "09:00",
+      "sell_time": "09:30",
+      "buy_trade_id": "ETF1",
+      "sell_trade_id": "ETF2"
     },
     {
       "id": 2,
@@ -266,8 +308,18 @@
       "invested_amount": 50166,
       "buy_ref": "2026-08-01",
       "sell_ref": "2026-08-02",
-      "entry_ref": "2026-08-01",
-      "exit_ref": "2026-08-02",
+      "entry": {
+        "buy": true,
+        "day": "2026-08-01",
+        "time": "09:00",
+        "price": 100.332
+      },
+      "exit": {
+        "buy": false,
+        "day": "2026-08-02",
+        "time": "10:00",
+        "price": 110
+      },
       "entry_minute": null,
       "entry_band": null,
       "hold_period": 1,
@@ -279,7 +331,11 @@
         "fee_rounding": "ceil",
         "sell_tax_rate": "0.003",
         "tax_rounding": "floor"
-      }
+      },
+      "buy_time": "09:00",
+      "sell_time": "10:00",
+      "buy_trade_id": "TW1",
+      "sell_trade_id": "TW3"
     },
     {
       "id": 1,
@@ -303,8 +359,18 @@
       "invested_amount": 102000,
       "buy_ref": "09:00",
       "sell_ref": "10:00",
-      "entry_ref": "09:00",
-      "exit_ref": "10:00",
+      "entry": {
+        "buy": true,
+        "day": "2026-08-02",
+        "time": "09:00",
+        "price": 102
+      },
+      "exit": {
+        "buy": false,
+        "day": "2026-08-02",
+        "time": "10:00",
+        "price": 110
+      },
       "entry_minute": 540,
       "entry_band": "09:00~09:10",
       "hold_period": 60,
@@ -316,7 +382,11 @@
         "fee_rounding": "ceil",
         "sell_tax_rate": "0.0015",
         "tax_rounding": "floor"
-      }
+      },
+      "buy_time": "09:00",
+      "sell_time": "10:00",
+      "buy_trade_id": "TW2",
+      "sell_trade_id": "TW3"
     }
   ]
 }

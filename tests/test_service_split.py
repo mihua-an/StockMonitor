@@ -87,6 +87,9 @@ def test_settings_api_saves_revisions_with_conflicts_and_previews_network_impact
         auth = {"Authorization": f"Bearer {CLIENT}"}
         flow = client.get("/api/config/flow_rules", headers=auth).json()
         assert flow["active"]["source"] == "defaults", "the defaults become revision 1"
+        attack = flow["choices"]["defaults"]
+        assert attack == {key: flow["active"]["values"]["rules"][0][key] for key in attack} and len(attack) == 3, \
+            "設定 → 大單 takes the attack settings of a rule it adds from here"
         bad = client.post("/api/config/network/validate", headers=auth, json={"values": {"services": {"realtime_api": {"port": 8007}}}}).json()
         assert bad["ok"] is False and bad["problems"][0]["code"] == "PORT_RESERVED"
         preview = client.post("/api/config/network/validate", headers=auth,

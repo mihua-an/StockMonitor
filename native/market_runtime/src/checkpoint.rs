@@ -16,10 +16,11 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
 /// v6: the quote in the image says whether its newest price was fetched from history (state::Quote::price_backfilled).
+/// v7: the reference in the image holds its futures contract's last trading day (state::Reference::last_trading_day).
 /// An older checkpoint is not read: recovery replays the WAL (an older format is rebuilt, never converted). The version
 /// moves with every change to what the image holds -- a field an older image never had would otherwise be restored as
 /// "unknown" and written back that way by every later checkpoint.
-pub const CHECKPOINT_SCHEMA: &str = "market-runtime-checkpoint-v6";
+pub const CHECKPOINT_SCHEMA: &str = "market-runtime-checkpoint-v7";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CheckpointBody {

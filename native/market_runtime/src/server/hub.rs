@@ -176,7 +176,8 @@ pub(crate) struct Core {
 #[derive(Clone)]
 pub(crate) enum OutKind {
     /// `replay`: the replay this delta belongs to (None = the live market). A view only ever takes deltas of its own.
-    Delta { key: StateKey, sequence: u64, replay: Option<Arc<str>> },
+    /// `channels`: what it changes (View::wants); its message's bytes are `wire::delta`'s.
+    Delta { key: StateKey, sequence: u64, channels: Arc<[&'static str]>, replay: Option<Arc<str>> },
     Durable { from: u64, to: u64 },
     Adapter,
     /// A replay was rebuilt (seek): every view of it is re-snapshotted by its own session.
@@ -239,7 +240,7 @@ pub(crate) struct Counters {
     pub(crate) rejected_no_session: AtomicU64,
     /// Events of a session its owner sealed (PARTITION_CLOSED): a late or re-sent event, never stored.
     pub(crate) rejected_closed_partition: AtomicU64,
-    /// Prints the broker re-sent (state::PrintRepeat::Resent: the 14:30 copy of the closing print, a reconnect's copy
+    /// Prints the source re-sent (state::PrintRepeat::Resent: OpenD's old prints pushed again, the 14:30 copy of the closing print, a reconnect's copy
     /// of the last print), applied to the live state for their sequence and gap evidence but never written to the
     /// WAL (user 10-20).
     pub(crate) dropped_resent_print: AtomicU64,

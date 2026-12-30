@@ -62,7 +62,12 @@ pub fn resumable(built_under: &str, current: &str) -> bool {
 /// checkpoint holds 64 minutes and was reset by each reconnect.
 /// `key-coverage-v11`: the feature fold's keys hold their book's exchange time and their subscription's coverage; a
 /// v10 checkpoint holds neither.
-pub const STATE_LAYOUT: &str = "key-coverage-v11";
+/// `last-trading-day-v12`: an instrument's reference holds its futures contract's last trading day, whose shorter DAY
+/// session decides which minutes are kept; a v11 checkpoint holds none.
+/// `auction-large-order-v13`: the paper desk's books hold where the stock's day stands (paper::Phase) and the day's Reference;
+/// a v12 checkpoint's hold one 試撮 flag and the two limit prices. The feature fold's large and small sums are the flow
+/// rules' judgement of each print, with the attack in progress; a v12 checkpoint's are the 50 / 10 lot counts.
+pub const STATE_LAYOUT: &str = "auction-large-order-v13";
 
 /// What a restored engine must have been built under to be resumed as-is.
 pub fn config_label(engine: &Engine, voided: &Voided) -> String {

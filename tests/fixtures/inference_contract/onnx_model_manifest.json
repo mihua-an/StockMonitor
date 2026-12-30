@@ -4,7 +4,7 @@
   "model_version": "2026.09.29-1",
   "artifact": {
     "path": "onnx_model.onnx",
-    "sha256": "8850eef40f738df6d825c97c30ae2e06e11728ca512c1a3b11255ff2ca8e390f",
+    "sha256": "c6f10e96d817d4d63aac1e4e069f4bbec49c52f4aaedadd2b96dc6750cf9f8c5",
     "format": "onnx",
     "opset": {
       "": 17,
@@ -18,8 +18,8 @@
   },
   "feature_spec": {
     "spec_id": "online-v3",
-    "schema_digest": "45883645ae4a7c3f90427f616535323690a914ef0a8adacf67cfa932c7c5ec1b",
-    "feature_version": "online-v3.1",
+    "schema_digest": "01a36a5547a7eb1d216c28016147f67f77ddab89da4f4962a61aa3fda5f4bd1d",
+    "feature_version": "online-v3.2",
     "preprocessing_version": "prep-online-v3.1"
   },
   "io": {

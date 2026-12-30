@@ -70,6 +70,9 @@ def write_store(root: Path, *, dates=DATES, codes=CODES, minutes=range(540, 601)
         (path.parent / "manifest.json").write_text(json.dumps(
             {"schema": "historical-materialization-v1", "event_count": len(events), "content_hash_fnv1a64": fnv1a64(data),
              "completeness": "complete"}), encoding="utf-8")
+        # The date's index, which the store's manager writes after every publish (historical_totals.rs): here only that
+        # the date has a committed partition is read of it.
+        (path.parents[2] / "totals.json").write_text("{}", encoding="utf-8")
     return root
 
 

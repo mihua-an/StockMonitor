@@ -26,22 +26,28 @@
 //! continuous trading (call auctions excluded) `[volume, amount, close, high, low, large_buy, large_sell, open]` -- what
 //! the day features compare against (5 / 22 / 88-day averages, the same time of day on earlier days), what each stock's
 //! behaviour columns are measured on (day_context.rs). large_buy / large_sell
-//! are the outer / inner volume of single prints of at least 50 lots; open is the minute's first continuous print by
-//! exchange time. Per index (IDX), open / high / low / close, prev_close and per minute the cumulative amount at its last
+//! are the outer / inner volume of the large orders (large_order.rs, the screens' and the features' judgement, at the
+//! day's own reference price; null in a minute with a print that could not be judged), `large_rule` the identity of the
+//! rule they were judged under: a session judged under another one is not measured with them. open is the minute's first
+//! continuous print by exchange time. Per index (IDX), open / high / low / close, prev_close and per minute the cumulative amount at its last
 //! quote (the market's turnover at that time of day).
 
 use std::collections::BTreeSet;
 use std::fs::File;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use market_runtime::event::MarketEvent;
 use market_runtime::fsutil::atomic_write;
 use market_runtime::historical_store::PartitionKey;
 use serde_json::{json, Map, Value};
 
+use crate::day_context::ContextSource;
 use crate::features::{FeatureStore, KeyId, KeyState};
+use crate::large_order;
+use crate::rules::RuleSet;
 
-pub const SUMMARY_SCHEMA: &str = "daily-summary-v3";
+pub const SUMMARY_SCHEMA: &str = "daily-summary-v4";
 pub const VERDICT_SCHEMA: &str = "daily-summary-verdict-v1";
 /// The publisher's lock: whoever holds it is the only one writing summaries or verdict files.
 pub const LOCK_FILE: &str = ".publisher.lock";
@@ -62,15 +68,19 @@ pub fn summarized(source: &str, market: &str) -> bool {
 
 /// One code's entry from its events (durable order, as materialized): the closing state of the one fold over them, its
 /// partition's completeness and the volume gaps its fold found (prints the exchange's cumulative total proves were never
-/// delivered; None = not known).
-pub fn code_entry(market: &str, events: &[MarketEvent], completeness: &str, volume_gaps: Option<u64>) -> Value {
-    let mut store = FeatureStore::default();
+/// delivered; None = not known). `rules`: the flow rules in force, which say which prints are large orders.
+pub fn code_entry(market: &str, events: &[MarketEvent], completeness: &str, volume_gaps: Option<u64>, rules: &RuleSet) -> Value {
+    let mut store = FeatureStore::with_context(ContextSource { rules: Arc::new(rules.clone()), ..ContextSource::default() });
     for event in events {
         store.fold(event);
     }
     let empty = KeyState::default();
-    let state = events.iter().find_map(KeyId::of).and_then(|key| store.closing_state(&key).cloned()).unwrap_or(empty);
+    let key = events.iter().find_map(KeyId::of);
+    let state = key.as_ref().and_then(|key| store.closing_state(key).cloned()).unwrap_or(empty);
     let mut entry = if market.eq_ignore_ascii_case("IDX") { state.index_day() } else { state.stock_day() };
+    if let Some(key) = key.filter(|_| !market.eq_ignore_ascii_case("IDX")) {
+        entry["large_rule"] = json!(large_order::identity(rules, &key.source, &key.market, &key.code));
+    }
     entry["completeness"] = json!(completeness);
     entry["volume_gaps"] = json!(volume_gaps);
     entry
@@ -81,23 +91,45 @@ pub fn code_entry(market: &str, events: &[MarketEvent], completeness: &str, volu
 /// (no volume gap, the opening print checked against zero) and every stock's partition is `complete` -- a `repaired`
 /// one had its prints filled from the broker's history but its book (BidAsk) of the gap is lost for good (user
 /// 11-06). Only such a day is trained on; any other is test data only (service/analysis/online_training/job.py).
-pub fn session_doc(source: &str, market: &str, trading_date: &str, session: &str, codes: Map<String, Value>) -> Value {
+///
+/// `no_market_data`: the codes the session was subscribed to and holds no data of, with the completeness each had
+/// (materialize.rs `Unseen`). They are no entries -- a day of theirs is not a day without trades -- but one that lost
+/// input (a connection outage) still keeps the day from being `tick_complete`.
+pub fn session_doc(source: &str, market: &str, trading_date: &str, session: &str, codes: Map<String, Value>,
+                   no_market_data: Map<String, Value>) -> Value {
     let mut doc = json!({"schema": SUMMARY_SCHEMA, "source": source.to_lowercase(), "market": market.to_uppercase(),
                          "trading_date": trading_date, "session": session.to_uppercase()});
     if market.eq_ignore_ascii_case("STK") {
         doc["tick_complete"] = json!(!codes.is_empty()
-            && codes.values().all(|c| c["volume_gaps"].as_u64() == Some(0) && c["completeness"] == "complete"));
+            && codes.values().all(|c| c["volume_gaps"].as_u64() == Some(0) && c["completeness"] == "complete")
+            && no_market_data.values().all(|c| c == "complete"));
+    }
+    if !no_market_data.is_empty() {
+        doc["no_market_data"] = Value::Object(no_market_data);
     }
     doc["codes"] = Value::Object(codes);
     doc
 }
 
+/// `summary`, folded from the session's stored partitions, with the codes `current` (the session's summary so far) names as
+/// having no data: the store cannot tell of them. One that has an entry by now (filled) is no longer among them.
+fn with_no_market_data_of(current: &Value, summary: &Value) -> Value {
+    let entries = summary["codes"].as_object().cloned().unwrap_or_default();
+    let names = current["no_market_data"].as_object().into_iter().flatten()
+        .filter(|(code, _)| !entries.contains_key(*code)).map(|(code, state)| (code.clone(), state.clone())).collect();
+    let text = |name: &str| summary[name].as_str().unwrap_or_default();
+    session_doc(text("source"), text("market"), text("trading_date"), text("session"), entries, names)
+}
+
+#[cfg(test)]
+use tests::large_from_50_lots;
+
 #[cfg(test)]
 fn summarize<'a>(source: &str, market: &str, trading_date: &str, session: &str,
                  codes: impl IntoIterator<Item = (String, &'a [MarketEvent], &'a str, Option<u64>)>) -> Value {
     let codes = codes.into_iter()
-        .map(|(code, events, completeness, gaps)| (code.to_uppercase(), code_entry(market, events, completeness, gaps))).collect();
-    session_doc(source, market, trading_date, session, codes)
+        .map(|(code, events, completeness, gaps)| (code.to_uppercase(), code_entry(market, events, completeness, gaps, &large_from_50_lots()))).collect();
+    session_doc(source, market, trading_date, session, codes, Map::new())
 }
 
 /// A stock session's verdict file next to its summary, `session=...verdict.json`: the day's `tick_complete` alone, so
@@ -175,6 +207,18 @@ impl Publisher {
         write(&self.dir, summary)
     }
 
+    /// A materialization from the store (its gaps filled): the session's summary again, the codes without data kept.
+    pub fn publish_refolded(&self, summary: Value) -> Result<PathBuf, String> {
+        let _lock = self.lock()?;
+        let path = path_of(&self.dir, &summary);
+        let current: Value = match std::fs::read(&path) {
+            Ok(bytes) => serde_json::from_slice(&bytes).map_err(|e| format!("{}: not JSON: {e}", path.display()))?,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Value::Null, // not an error: the session has no summary yet
+            Err(e) => return Err(format!("{}: {e}", path.display())),
+        };
+        write(&self.dir, &with_no_market_data_of(&current, &summary))
+    }
+
     /// A rebuild from the historical store: replaces the session's summary only when the store held exactly its codes.
     /// Err says why it did not (nothing changed).
     pub fn publish_rebuilt(&self, summary: &Value) -> Result<PathBuf, String> {
@@ -201,7 +245,7 @@ impl Publisher {
             }
             return Err(format!("{}: {}; only the session's materialization can replace it", path.display(), why.join("; ")));
         }
-        write(&self.dir, summary)
+        write(&self.dir, &with_no_market_data_of(&current, summary))
     }
 
     /// Every stock session summary without its verdict file gets one (a summary written before the file existed).
@@ -259,19 +303,18 @@ fn write_missing_verdicts(dir: &Path) -> usize {
 }
 
 /// One committed partition's entry, only from a partition that is still the content its manifest describes
-/// (verify::committed_events): Err says why not.
-fn partition_entry(market: &str, dir: &Path) -> Result<Value, String> {
-    let events = crate::verify::committed_events(dir)?;
-    let manifest: Value = std::fs::read(dir.join("manifest.json")).map_err(|e| e.to_string())
-        .and_then(|raw| serde_json::from_slice(&raw).map_err(|e| e.to_string()))?;
-    Ok(code_entry(market, &events, manifest["completeness"].as_str().unwrap_or("unknown"), manifest["volume_gaps"].as_u64()))
+/// (verify::committed_partition): Err says why not.
+fn partition_entry(market: &str, dir: &Path, rules: &RuleSet) -> Result<Value, String> {
+    let (events, committed) = crate::verify::committed_partition(dir)?;
+    let manifest = committed.manifest;
+    Ok(code_entry(market, &events, manifest["completeness"].as_str().unwrap_or("unknown"), manifest["volume_gaps"].as_u64(), rules))
 }
 
 /// `--summarize-history`: the summaries of sessions already in the historical store, rebuilt from their committed
-/// partitions (events.jsonl as materialized) and handed to the publisher, which replaces a session's summary only
+/// partitions (their events as materialized) and handed to the publisher, which replaces a session's summary only
 /// with one of the same codes. A session with any partition that fails verification is a problem and is not
 /// published: an entry made from what could be read would replace a good summary.
-pub fn summarize_history(historical_root: &Path, out_dir: &Path, source: &str, dates: &[String]) -> Value {
+pub fn summarize_history(historical_root: &Path, out_dir: &Path, source: &str, dates: &[String], rules: &RuleSet) -> Value {
     let publisher = Publisher::new(out_dir);
     let mut written = Vec::new();
     let mut problems = Vec::new();
@@ -298,7 +341,7 @@ pub fn summarize_history(historical_root: &Path, out_dir: &Path, source: &str, d
                 };
                 let mut damaged = false;
                 for dir in dirs.into_iter().filter(|d| !market_runtime::historical_store::is_hidden(d)) {
-                    match partition_entry(market, &dir) {
+                    match partition_entry(market, &dir, rules) {
                         Ok(entry) => {
                             codes.insert(dir.file_name().map(|n| n.to_string_lossy().to_uppercase()).unwrap_or_default(), entry);
                         }
@@ -311,7 +354,7 @@ pub fn summarize_history(historical_root: &Path, out_dir: &Path, source: &str, d
                 if damaged || codes.is_empty() {
                     continue;
                 }
-                let summary = session_doc(source, market, date, &session_name, codes);
+                let summary = session_doc(source, market, date, &session_name, codes, Map::new());
                 match publisher.publish_rebuilt(&summary) {
                     Ok(path) => written.push(json!(path.to_string_lossy())),
                     Err(error) => problems.push(json!({"session": day.join(&name).to_string_lossy(), "error": error})),
@@ -327,6 +370,11 @@ mod tests {
     use super::*;
 
     const PRICE_SCALE: f64 = 10_000.0;
+
+    pub fn large_from_50_lots() -> RuleSet {
+        let rule = serde_json::from_value(json!({"rule_id": "50", "threshold_type": "volume", "threshold": 50.0})).unwrap();
+        RuleSet { flow: vec![rule], side_inference: "none".into(), ..RuleSet::default() }
+    }
 
     fn event(seq: u64, code: &str, market: &str, payload: Value) -> MarketEvent {
         serde_json::from_value(json!({
@@ -412,14 +460,31 @@ mod tests {
             event(3, "2330", "STK", trade(1_010_000, 60.0, 540, json!({}))),
             event(4, "2330", "STK", trade(990_000, 1.0, 541, json!({}))),
         ];
-        let mut live = FeatureStore::default();
+        let mut live = FeatureStore::with_context(ContextSource { rules: Arc::new(large_from_50_lots()), ..ContextSource::default() });
         for e in &events {
             live.fold(e);
         }
         let mut closing = live.closing_state(&KeyId::of(&events[0]).unwrap()).unwrap().stock_day();
         closing["completeness"] = json!("complete");
         closing["volume_gaps"] = json!(0);
-        assert_eq!(code_entry("STK", &events, "complete", Some(0)), closing);
+        closing["large_rule"] = json!(large_order::identity(&large_from_50_lots(), "shioaji", "STK", "2330"));
+        assert_eq!(code_entry("STK", &events, "complete", Some(0), &large_from_50_lots()), closing);
+    }
+
+    /// The summary's large volume is the screens': the amount curve at that day's own reference price, and its rule
+    /// named. A stock of 100 元 has 10-lot large orders; at 10 元 the same 10 lots are small.
+    #[test]
+    fn the_summarys_large_volume_is_judged_by_the_curve_at_the_days_reference_price() {
+        let curve = crate::accum::tests::curve_rules();
+        let entry = |reference: i64, rules: &RuleSet| code_entry("STK", &[
+            event(1, "2330", "STK", json!({"kind": "reference", "prev_close": reference})),
+            event(2, "2330", "STK", trade(reference, 10.0, 545, json!({}))),
+        ], "complete", Some(0), rules);
+        assert_eq!(entry(1_000_000, &curve)["minutes"]["545"][5], json!(10.0));
+        assert_eq!(entry(100_000, &curve)["minutes"]["545"][5], json!(0.0));
+        assert!(entry(1_000_000, &RuleSet::default())["minutes"]["545"][5].is_null(), "no rule: unknown, not none");
+        assert_eq!(entry(1_000_000, &curve)["large_rule"], entry(100_000, &curve)["large_rule"]);
+        assert_ne!(entry(1_000_000, &curve)["large_rule"], entry(1_000_000, &large_from_50_lots())["large_rule"]);
     }
 
     /// A reconnect (a higher generation) and the 13:40 reference keep the day, a gap's fill (generation 0) enters it by

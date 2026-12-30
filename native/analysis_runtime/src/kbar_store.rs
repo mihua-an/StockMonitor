@@ -19,10 +19,10 @@ use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::path::{Path, PathBuf};
 
-use market_runtime::calendar::{CalKey, Calendar};
+use market_runtime::calendar::{CalKey, Calendar, Segment};
 use market_runtime::config_store::{read_active_revision, RevisionRead};
 use market_runtime::contract::{fixed_kbar_minutes, kbar_retention_months};
-use market_runtime::event::{days_from_civil, is_session_partitioned, market_local_minute, parse_calendar_date};
+use market_runtime::event::{days_from_civil, market_local_minute, parse_calendar_date};
 use market_runtime::fsutil::atomic_write;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -96,13 +96,15 @@ pub struct SessionDay {
     pub minutes: Vec<Row>,
 }
 
-/// One date a broker download brings: its 1-minute rows (its daily bar is folded from them here, by `fold`'s rule).
-/// Serialized as the import file's `days`.
+/// One date a broker download brings, as the import file's `days`: its 1-minute rows, and the broker's own daily bar
+/// where it has one (Futu). Without it the daily bar is folded from the minutes (`daily_of`).
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ImportedDay {
     pub date: String,
     pub minutes: Vec<Row>,
+    #[serde(default)]
+    pub daily: Option<[f64; 5]>,
 }
 
 /// The import file (`--import-kbars --input`): one product's downloaded dates.
@@ -138,7 +140,7 @@ pub struct DailyBar {
 /// official open and close settle minutes after 16:00 and the prints do not cover every exchange, so no minute fold can
 /// reach them. Every other partition, and a US day that never got a complete quote, folds its one business session.
 pub fn daily_bar(inst: &Instrument, cal: &Calendar) -> Option<DailyBar> {
-    let segments = cal.segments(inst.id.cal_key());
+    let segments = cal.segments(inst.cal_key());
     let regular = segments.iter().find(|s| s.name == "REGULAR");
     if let (Some(_), Some(q)) = (regular, inst.price.day_quote) {
         return Some(DailyBar { open: q.open, high: q.high, low: q.low, close: q.close, volume: q.volume });
@@ -157,7 +159,7 @@ pub fn daily_bar(inst: &Instrument, cal: &Calendar) -> Option<DailyBar> {
 
 /// The session's minutes and daily bar from the closing state of the fold that makes the live bars.
 pub fn session_day(inst: &Instrument, cal: &Calendar) -> SessionDay {
-    let segments = cal.segments(inst.id.cal_key());
+    let segments = cal.segments(inst.cal_key());
     let mut minutes = Vec::new();
     for segment in segments {
         for minute in segment.minutes_between(segment.start, segment.end) {
@@ -195,10 +197,15 @@ fn tier_of(date: &str, today: &str, tiers: &[(i32, i64)]) -> Option<i32> {
     tiers.iter().find(|(_, months)| months_before(today, *months).is_some_and(|cutoff| date >= cutoff.as_str())).map(|(timeframe, _)| *timeframe)
 }
 
-/// One trading-minute timeline per segment of the session on `date`, ascending (a US half day's sessions are shorter).
+/// The segments of the session on `date` (a US half day's are shorter). A bar is counted from its segment's first
+/// minute, which a contract's early last-day close does not move.
+fn segments_on<'c>(cal: &'c Calendar, source: &str, market: &str, session: &str, date: &str) -> &'c [Segment] {
+    cal.segments(CalKey::of_partition(source, market, session, date, false))
+}
+
+/// One trading-minute timeline per segment of the session on `date`, ascending.
 fn timelines(cal: &Calendar, source: &str, market: &str, session: &str, date: &str) -> Vec<Vec<i32>> {
-    let key = CalKey { source, market, session: is_session_partitioned(source, market).then_some(session), date: Some(date) };
-    cal.segments(key).iter().map(|segment| segment.minutes_between(segment.start, segment.end)).collect()
+    segments_on(cal, source, market, session, date).iter().map(|segment| segment.minutes_between(segment.start, segment.end)).collect()
 }
 
 /// The first minute of the `k`-minute bar holding `minute`: bars are counted in trading minutes from the segment's first.
@@ -229,8 +236,10 @@ fn fold(rows: &[Row], k: i32, lines: &[Vec<i32>]) -> Vec<Row> {
 }
 
 /// A day's daily bar `[open, high, low, close, volume]` from its minute rows (`merge`); None when no row has a price.
-fn daily_of(rows: &[Row]) -> Option<[f64; 5]> {
-    let mut sorted: Vec<&Row> = rows.iter().collect();
+/// A partition with a regular session (a US day) counts only that session's minutes, as `daily_bar` does.
+fn daily_of(rows: &[Row], segments: &[Segment]) -> Option<[f64; 5]> {
+    let regular = segments.iter().find(|s| s.name == "REGULAR");
+    let mut sorted: Vec<&Row> = rows.iter().filter(|row| regular.is_none_or(|s| s.is_trading(row.0))).collect();
     sorted.sort_by_key(|row| row.0);
     let mut bar = Row(0, None, None, None, None, 0.0);
     for row in sorted {
@@ -349,7 +358,9 @@ impl Store {
     }
 
     /// A broker download into the product's file: each date at the timeframes the active retention still keeps at its
-    /// age (`tier_of`: what the aging would have left of it), its daily bar always; past every tier only the daily bar. A date this store holds stays as it is: it is built from the exchange's own prints.
+    /// age (`tier_of`: what the aging would have left of it), its daily bar always; past every tier only the daily bar.
+    /// What this store holds of a date stays as it is (it is built from the exchange's own prints); the part it lacks,
+    /// the daily bar or the intraday bars, is filled in.
     pub fn import(&self, file: &ImportFile) -> Result<Value, String> {
         self.import_at(file, &today())
     }
@@ -364,19 +375,22 @@ impl Store {
         let session = doc.sessions.entry(session_name.clone()).or_default();
         let (mut imported, mut held) = (0, 0);
         for day in &file.days {
-            if session.daily.contains_key(&day.date) || session.intraday.contains_key(&day.date) {
-                held += 1;
-                continue;
+            let mut filled = false;
+            if !session.daily.contains_key(&day.date) {
+                if let Some(daily) = day.daily.or_else(|| daily_of(&day.minutes, segments_on(cal, &source, &market, &session_name, &day.date))) {
+                    session.daily.insert(day.date.clone(), daily);
+                    filled = true;
+                }
             }
-            if let Some(daily) = daily_of(&day.minutes) {
-                session.daily.insert(day.date.clone(), daily);
+            if !day.minutes.is_empty() && !session.intraday.contains_key(&day.date) {
+                if let Some(timeframe) = tier_of(&day.date, today, &tiers) {
+                    let mut bars = DayBars::of(&day.minutes, &timelines(cal, &source, &market, &session_name, &day.date));
+                    bars.age_to(timeframe);
+                    session.intraday.insert(day.date.clone(), bars);
+                    filled = true;
+                }
             }
-            if let Some(timeframe) = tier_of(&day.date, today, &tiers) {
-                let mut bars = DayBars::of(&day.minutes, &timelines(cal, &source, &market, &session_name, &day.date));
-                bars.age_to(timeframe);
-                session.intraday.insert(day.date.clone(), bars);
-            }
-            imported += 1;
+            if filled { imported += 1 } else { held += 1 }
         }
         if imported > 0 {
             Self::write(&path, &doc)?;
@@ -530,7 +544,7 @@ mod tests {
         // The minutes as B keeps them: a 13:20 print's partition key reads the half day's after-hours session.
         let id = crate::accum::InstrumentId { source: "futu".into(), market: "US".into(), code: "US.MU".into(),
                                               trading_date: "2026-11-27".into(), session: "FULL".into() };
-        assert_eq!(cal.segment_of(id.cal_key(), 800).unwrap().name, "POST");
+        assert_eq!(cal.segment_of(id.cal_key(false), 800).unwrap().name, "POST");
     }
 
     fn stock_lines() -> Vec<Vec<i32>> {
@@ -592,6 +606,9 @@ mod tests {
         let daily = day.daily.unwrap();
         assert_eq!((daily[0], daily[1], daily[2], daily[3]), (live["open"].as_f64().unwrap(), live["high"].as_f64().unwrap(), live["low"].as_f64().unwrap(), live["close"].as_f64().unwrap()));
         assert_eq!(daily[4], live["volume"].as_f64().unwrap());
+        for (i, field) in ["open", "high", "low", "close", "volume"].iter().enumerate() {
+            assert_eq!(live["daily_bar"][field].as_f64(), Some(daily[i]), "the day's live daily bar is the stored one: {field}");
+        }
     }
 
     #[test]
@@ -668,7 +685,7 @@ mod tests {
     }
 
     fn imported(date: &str, minutes: Vec<Row>) -> ImportedDay {
-        ImportedDay { date: date.to_owned(), minutes }
+        ImportedDay { date: date.to_owned(), minutes, daily: None }
     }
 
     #[test]
@@ -742,8 +759,96 @@ mod tests {
         let text = r#"{"source":"shioaji","market":"STK","session":"DAY","code":"2330","days":[{"date":"2026-11-05","minutes":[[540,1.0,2.0,0.5,1.5,9.0]]}]}"#;
         let file: ImportFile = serde_json::from_str(text).unwrap();
         assert_eq!(file.days[0].minutes, vec![row(540, 1.0, 2.0, 0.5, 1.5, 9.0)]);
+        assert_eq!(file.days[0].daily, None);
         let with_daily = text.replace(r#""minutes""#, r#""daily":[1.0,2.0,0.5,1.5,9.0],"minutes""#);
-        assert!(serde_json::from_str::<ImportFile>(&with_daily).is_err(), "the daily bar is folded here, never sent");
+        assert_eq!(serde_json::from_str::<ImportFile>(&with_daily).unwrap().days[0].daily, Some([1.0, 2.0, 0.5, 1.5, 9.0]));
+        assert!(serde_json::from_str::<ImportFile>(&text.replace("minutes", "bars")).is_err(), "an unknown field is refused");
+    }
+
+    fn us_file(days: Vec<ImportedDay>) -> ImportFile {
+        ImportFile { source: "futu".into(), market: "US".into(), session: "FULL".into(), code: "US.MU".into(), days }
+    }
+
+    /// A US download carries the whole New York date: the broker's own daily bar is kept as it is, and without one only
+    /// the regular session's minutes make it -- a Sunday evening has none.
+    #[test]
+    fn a_us_dates_daily_bar_is_the_brokers_or_its_regular_sessions() {
+        let root = temp("import-us");
+        let store = Store::new(root.clone(), None);
+        let minutes = vec![row(300, 90.0, 90.0, 90.0, 90.0, 1.0), row(570, 100.0, 105.0, 99.0, 104.0, 7.0), row(1000, 120.0, 120.0, 120.0, 120.0, 2.0)];
+        let official = ImportedDay { date: "2026-11-05".into(), minutes: minutes.clone(), daily: Some([101.0, 106.0, 98.0, 103.0, 50.0]) };
+        store.import_at(&us_file(vec![official, imported("2026-11-06", minutes), imported("2026-11-08", vec![row(1210, 1.0, 1.0, 1.0, 1.0, 1.0)])]), "2026-11-09").unwrap();
+        let doc = Store::read(&store.path("futu", "US", "US.MU").unwrap()).unwrap().unwrap();
+        let session = &doc.sessions["FULL"];
+        assert_eq!(session.daily["2026-11-05"], [101.0, 106.0, 98.0, 103.0, 50.0]);
+        assert_eq!(session.daily["2026-11-06"], [100.0, 105.0, 99.0, 104.0, 7.0]);
+        assert!(!session.daily.contains_key("2026-11-08") && session.intraday.contains_key("2026-11-08"));
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn a_download_fills_the_part_of_a_date_the_store_lacks() {
+        let root = temp("import-part");
+        let store = Store::new(root.clone(), None);
+        let id = SessionId { source: "futu", market: "US", session: "FULL", trading_date: "2026-11-05" };
+        store.publish(&id, &[("US.MU".into(), SessionDay { daily: None, minutes: vec![row(570, 7.0, 7.0, 7.0, 7.0, 7.0)] })]).unwrap();
+        let days = || vec![ImportedDay { date: "2026-11-05".into(), minutes: vec![row(570, 1.0, 1.0, 1.0, 1.0, 1.0)], daily: Some([2.0; 5]) },
+                           ImportedDay { date: "2026-11-04".into(), minutes: Vec::new(), daily: Some([3.0; 5]) }];
+        assert_eq!(store.import_at(&us_file(days()), "2026-11-09").unwrap()["imported"], 2);
+        assert_eq!(store.import_at(&us_file(days()), "2026-11-09").unwrap()["held"], 2);
+        let doc = Store::read(&store.path("futu", "US", "US.MU").unwrap()).unwrap().unwrap();
+        let session = &doc.sessions["FULL"];
+        assert_eq!(session.daily["2026-11-05"], [2.0; 5]);
+        assert_eq!(session.intraday["2026-11-05"].frames[&1], [row(570, 7.0, 7.0, 7.0, 7.0, 7.0)], "the held minutes stay");
+        assert!(session.daily.contains_key("2026-11-04") && !session.intraday.contains_key("2026-11-04"));
+        let _ = fs::remove_dir_all(root);
+    }
+
+    /// While a US date trades after hours its live fixed K still hold the earlier sessions, bar for bar what the store
+    /// will keep, and its daily bar is the regular session's; before 09:30 there is none, though the quotes carry the
+    /// previous day's figures.
+    #[test]
+    fn a_us_days_live_bars_cover_every_session_so_far() {
+        let at = |minute: i64| (days_from_civil(2026, 11, 9) * 86_400 + (minute + 5 * 60) * 60) * 1_000_000_000;
+        let quote = |seq, minute: i32, ohlc, volume| us_quote(seq, at(i64::from(minute)), minute, ohlc, volume);
+        let trade = |seq, minute: i32, price, volume| us_trade(seq, at(i64::from(minute)), minute, price, volume);
+        let mut events = vec![quote(1, 300, [9_000_000, 9_100_000, 8_900_000, 9_050_000], 5.0), trade(2, 301, 7_000_000, 3.0)];
+        let live = |events: &[MarketEvent], minute: i64| {
+            let engine = folded(events);
+            engine.instruments.get(&InstrumentId::of(&events[0])).unwrap().day_wire(&Calendar::default(), &RuleSet::default(), at(minute), None, None).0
+        };
+        assert_eq!(live(&events, 305)["daily_bar"], Value::Null);
+        events.extend([trade(3, 570, 7_100_000, 4.0), trade(4, 575, 7_200_000, 4.0), quote(5, 959, [7_100_000, 7_300_000, 7_050_000, 7_250_000], 900.0),
+                       trade(6, 965, 7_400_000, 2.0)]);
+        let day = live(&events, 970);
+        assert_eq!(day["session"], "POST");
+        assert_eq!(day["daily_bar"], json!({"open": money(7_100_000), "high": money(7_300_000), "low": money(7_050_000), "close": money(7_250_000), "volume": 900}));
+        let stored = DayBars::of(&day_of(&folded(&events), &events).minutes, &timelines(&Calendar::default(), "futu", "US", "FULL", "2026-11-09"));
+        assert!(starts(&stored.frames[&5]).len() >= 4);
+        for &k in fixed_kbar_minutes() {
+            assert_eq!(stored.frames[&k], live_bars(&day, k), "{k}-minute bars");
+        }
+    }
+
+    /// The quotes after the last print still move the day: its total in the minute, its daily bar. US 11-19 to 12-10 the
+    /// trend's total stayed at the close, up to 29% below the quote's, until a restart replayed it.
+    #[test]
+    fn a_quote_after_the_last_print_is_published() {
+        let at = |minute: i64| (days_from_civil(2026, 11, 9) * 86_400 + (minute + 5 * 60) * 60) * 1_000_000_000;
+        let ohlc = [7_100_000, 7_300_000, 7_050_000, 7_250_000];
+        let mut engine = folded(&[us_quote(1, at(959), 959, ohlc, 900.0), us_trade(2, at(959) + 1, 959, 7_250_000, 4.0)]);
+        let id = InstrumentId::of(&us_quote(1, at(959), 959, ohlc, 900.0));
+        let cal = Calendar::default();
+        let mut live = engine.instruments.remove(&id).unwrap();
+        let day = live.day_wire(&cal, &RuleSet::default(), at(959), None, None).0;
+        assert_eq!(day["volume_complete"], json!(false), "the prints hold 4 of the quote's 900");
+        live.projection.dirty = Default::default();
+        live.apply(&cal, &RuleSet::default(), &us_quote(3, at(959) + 2, 959, ohlc, 900.0));
+        assert!(!live.projection.dirty.minutes.contains(&959), "the same total says nothing new");
+        live.apply(&cal, &RuleSet::default(), &us_quote(4, at(959) + 3, 959, ohlc, 1_270.0));
+        assert!(live.projection.dirty.minutes.contains(&959) && live.projection.dirty.day);
+        assert_eq!(live.minutes[&959].cum_last, Some(1_270.0));
+        assert_eq!(live.minutes[&959].volume, Some(4.0), "the minute itself stays its prints'");
     }
 
     #[test]

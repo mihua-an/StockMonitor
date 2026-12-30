@@ -17,8 +17,8 @@
   },
   "feature_spec": {
     "spec_id": "online-v3",
-    "schema_digest": "45883645ae4a7c3f90427f616535323690a914ef0a8adacf67cfa932c7c5ec1b",
-    "feature_version": "online-v3.1",
+    "schema_digest": "01a36a5547a7eb1d216c28016147f67f77ddab89da4f4962a61aa3fda5f4bd1d",
+    "feature_version": "online-v3.2",
     "preprocessing_version": "prep-online-v3.1"
   },
   "io": {

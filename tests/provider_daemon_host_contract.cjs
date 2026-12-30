@@ -31,7 +31,13 @@ function http(payload, status = 200) {
   // The address is read at each use -- an applied revision that moves the daemon moves the host with it.
   assert.equal(futu.daemonUrl, "http://127.0.0.1:18011");
   futuAt = { host: "127.0.0.1", port: 18111 };
-  assert.deepEqual([futu.daemonUrl, futu.daemonPort], ["http://127.0.0.1:18111", 18111]);
+  assert.equal(futu.daemonUrl, "http://127.0.0.1:18111");
+  // The port knock goes to the endpoint's own host.
+  const listener = require("node:net").createServer();
+  await new Promise((resolve, reject) => { listener.once("error", reject); listener.listen(0, "127.0.0.2", resolve); });
+  futuAt = { host: "127.0.0.2", port: listener.address().port };
+  assert.equal(await futu.isPortOpen(), true);
+  await new Promise((resolve) => listener.close(resolve));
   futuAt = { host: "127.0.0.1", port: 18011 };
   futu.isPortOpen = async () => false;
   assert.equal((await futu.stop("test")).stopped, true);

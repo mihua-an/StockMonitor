@@ -62,6 +62,8 @@
   position: relative;
   z-index: 1;
   max-height: min(720px, calc(100vh - 70px));
+  /* Its last column keeps clear of the scrollbar. */
+  padding-right: max(10px, env(safe-area-inset-right));
   overflow: auto;
   border: 1px solid var(--slate-700);
   border-radius: 14px;
@@ -174,9 +176,4 @@
   .account-trade-fill-row {
     grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) 36px;
   }
-}
-
-/* The dialog's last column keeps clear of the scrollbar. */
-.account-trade-modal-dialog {
-  padding-right: max(10px, env(safe-area-inset-right));
 }

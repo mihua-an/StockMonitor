@@ -20,6 +20,13 @@ fn temp_dir(name: &str) -> PathBuf {
     p
 }
 
+/// Today's date in Taipei.
+fn today() -> String {
+    let days = (now_ns() / 1_000_000_000 + 8 * 3600) / 86_400;
+    let (y, m, d) = market_runtime::event::civil_from_days(days as i64);
+    format!("{y:04}-{m:02}-{d:02}")
+}
+
 /// 09:00 + `second` seconds on `trading_date`, Taipei.
 fn ts(trading_date: &str, minute: i64, second: i64) -> i64 {
     let y: i64 = trading_date[..4].parse().unwrap();
@@ -74,6 +81,23 @@ fn partition(out: &Path, market: &str, date: &str, session: &str, code: &str) ->
     out.join("source=shioaji").join(format!("market={market}")).join(format!("trading_date={date}")).join(format!("session={session}")).join(code)
 }
 
+/// The events of a partition folder as they were written, whichever file holds them.
+fn events_text(dir: &Path) -> String {
+    let mut events = market_runtime::partition_events::Events::open(dir).unwrap();
+    let (mut text, mut line) = (Vec::new(), Vec::new());
+    while events.next_line(&mut line).unwrap() {
+        text.extend_from_slice(&line);
+    }
+    String::from_utf8(text).unwrap()
+}
+
+/// `text` as the packed events of the partition folder `dir`, its manifest left as it is.
+fn write_events(dir: &Path, text: &str) {
+    let mut writer = market_runtime::partition_events::Writer::create(dir).unwrap();
+    std::io::Write::write_all(&mut writer, text.as_bytes()).unwrap();
+    writer.finish().unwrap();
+}
+
 fn read(path: PathBuf) -> Value {
     serde_json::from_str(&fs::read_to_string(path).unwrap()).unwrap()
 }
@@ -83,7 +107,7 @@ fn the_session_state_carries_the_official_limits_or_none() {
     let (wal_dir, out_dir) = (temp_dir("wal"), temp_dir("out"));
     let mut reference = trade_event("shioaji:STK:2344", "DAY", "2026-09-23", 1, 0);
     reference.payload = Payload::Reference { limit_up: Some(1_325_000), limit_down: Some(1_085_000), prev_close: Some(1_205_000), prev_volume: None,
-        reference_price: None, name: None, reference_source: None };
+        reference_price: None, name: None, reference_source: None, last_trading_day: None };
     write_wal(&wal_dir, 1 << 20, vec![
         reference,
         trade_event("shioaji:STK:2344", "DAY", "2026-09-23", 2, 1_325_000),
@@ -113,7 +137,8 @@ fn materializes_matching_events_with_b_s_fold_and_ignores_other_sessions() {
     assert_eq!((result["ok"].clone(), result["status"].clone(), result["event_count"].clone()), (Value::Bool(true), "materialized".into(), 3.into()), "{result}");
     assert_eq!(result["completeness"], "complete");
     let dir = partition(&out_dir, "STK", "2026-09-23", "DAY", "2330");
-    assert_eq!(fs::read_to_string(dir.join("events.jsonl")).unwrap().lines().count(), 3);
+    assert_eq!(events_text(&dir).lines().count(), 3);
+    assert!(dir.join("events.jsonl.gz").is_file() && !dir.join("events.jsonl").exists(), "the events are stored packed, and only so");
     let manifest = read(dir.join("manifest.json"));
     assert_eq!((manifest["event_count"].clone(), manifest["rust_detected_gap"].clone(), manifest["fold"].clone()),
                (3.into(), false.into(), "analysis_runtime".into()));
@@ -223,19 +248,21 @@ fn a_code_with_a_connection_outage_is_never_complete_and_the_others_stay_complet
 #[test]
 fn the_close_writes_each_codes_k_bars_and_ages_the_whole_store() {
     let (wal_dir, out_dir, kbar_dir) = (temp_dir("wal-kbar"), temp_dir("out-kbar"), temp_dir("kbars"));
-    write_wal(&wal_dir, 1 << 20, vec![trade_event("shioaji:STK:2330", "DAY", "2026-09-23", 1, 1_000_000)]);
+    // The job ages by the real date: a session inside the intraday retention is today's.
+    let date = &today();
+    write_wal(&wal_dir, 1 << 20, vec![trade_event("shioaji:STK:2330", "DAY", date, 1, 1_000_000)]);
     // A product this session does not hold still ages: its intraday bars are long past every tier.
     let other = kbar_dir.join("source=shioaji").join("market=STK").join("9999.json");
     fs::create_dir_all(other.parent().unwrap()).unwrap();
     fs::write(&other, json!({"schema": "kbar-code-v2", "source": "shioaji", "market": "STK", "code": "9999", "sessions": {"DAY": {
         "daily": {"2020-01-02": [1.0, 1.0, 1.0, 1.0, 1.0]}, "intraday": {"2020-01-02": {"1": [[540, 1.0, 1.0, 1.0, 1.0, 1.0]]}}}}}).to_string()).unwrap();
     let result = job(&["--data-dir", wal_dir.to_str().unwrap(), "--out-dir", out_dir.to_str().unwrap(), "--source", "shioaji", "--market", "STK",
-                       "--code", "*", "--trading-date", "2026-09-23", "--session", "DAY", "--completeness", "complete", "--kbar-dir", kbar_dir.to_str().unwrap()]);
+                       "--code", "*", "--trading-date", date, "--session", "DAY", "--completeness", "complete", "--kbar-dir", kbar_dir.to_str().unwrap()]);
     assert_eq!(result["kbar_files"], 1, "{result}");
     assert_eq!((result["kbar_aging"]["ok"].clone(), result["kbar_aging"]["files_folded"].clone()), (json!(true), json!(1)), "{result}");
     let written = read(other.with_file_name("2330.json"));
-    assert_eq!(written["sessions"]["DAY"]["daily"]["2026-09-23"][3], 100.0, "{written}");
-    assert_eq!(written["sessions"]["DAY"]["intraday"]["2026-09-23"]["60"][0][0], 600, "every shown timeframe is stored, 10:00 opening its hour: {written}");
+    assert_eq!(written["sessions"]["DAY"]["daily"][date][3], 100.0, "{written}");
+    assert_eq!(written["sessions"]["DAY"]["intraday"][date]["60"][0][0], 600, "every shown timeframe is stored, 10:00 opening its hour: {written}");
     let aged = read(other);
     assert_eq!(aged["sessions"]["DAY"]["intraday"], json!({}), "{aged}");
     assert_eq!(aged["sessions"]["DAY"]["daily"]["2020-01-02"][0], 1.0, "the daily bar is kept forever");
@@ -259,7 +286,7 @@ fn wildcard_code_materializes_every_symbol_in_the_session() {
     assert_eq!((result["mode"].clone(), result["codes_materialized"].clone(), result["total_event_count"].clone()),
                ("wildcard".into(), 2.into(), 3.into()), "{result}");
     assert_eq!(result["completeness"], "complete");
-    let events = fs::read_to_string(partition(&out_dir, "STK", "2026-09-23", "DAY", "2330").join("events.jsonl")).unwrap();
+    let events = events_text(&partition(&out_dir, "STK", "2026-09-23", "DAY", "2330"));
     assert_eq!(events.lines().count(), 2);
     // The date's totals: what its committed partitions hold, for a reader that does not list them.
     let date_dir = partition(&out_dir, "STK", "2026-09-23", "DAY", "2330").parent().unwrap().parent().unwrap().to_path_buf();
@@ -267,6 +294,8 @@ fn wildcard_code_materializes_every_symbol_in_the_session() {
     let partitions = totals["partitions"].as_array().unwrap();
     let sum = |list: &Vec<Value>, key: &str| list.iter().map(|p| p[key].as_u64().unwrap()).sum::<u64>();
     assert_eq!((partitions.len(), sum(partitions, "events")), (2, 3), "{totals}");
+    let written = read(partition(&out_dir, "STK", "2026-09-23", "DAY", "2330").join("manifest.json"))["generated_at_epoch"].clone();
+    assert!(written.as_u64().unwrap() > 0 && partitions.iter().any(|p| p["code"] == "2330" && p["generated_at"] == written), "{totals}");
     let lane = |code: &str| partitions.iter().find(|p| p["code"] == code).unwrap()["lanes"]["trade"].clone();
     assert_eq!((lane("2330"), lane("2317")), (json!(2), json!(1)), "each partition's lanes, as its manifest reports them");
     let on_disk: u64 = ["2330", "2317"].iter().flat_map(|code| fs::read_dir(partition(&out_dir, "STK", "2026-09-23", "DAY", code)).unwrap())
@@ -282,8 +311,7 @@ fn wildcard_code_materializes_every_symbol_in_the_session() {
 
 #[test]
 fn the_job_reports_its_phases_on_stderr_and_only_its_result_on_stdout() {
-    // Health shows these lines as the 收盤整理 progress: scan -> read (every WAL record) -> write (every event of the
-    // session's codes, so its rate is events a second like read's).
+    // Health shows these lines as the 收盤整理 progress: read (the WAL, in MB) -> write (every event of the session's codes).
     let (wal_dir, out_dir) = (temp_dir("wal-progress"), temp_dir("out-progress"));
     write_wal(&wal_dir, 1 << 20, vec![
         trade_event("shioaji:STK:2330", "DAY", "2026-09-23", 1, 1_000_000),
@@ -301,9 +329,9 @@ fn the_job_reports_its_phases_on_stderr_and_only_its_result_on_stdout() {
     let phases: Vec<&str> = lines.iter().map(|l| l["phase"].as_str().unwrap()).collect();
     let mut order = phases.clone();
     order.dedup();
-    assert_eq!(order, ["scan", "read", "write"], "{phases:?}");
+    assert_eq!(order, ["read", "write"], "{phases:?}");
     let last = |phase: &str| lines.iter().rfind(|l| l["phase"] == phase).unwrap().clone();
-    assert_eq!((last("read")["done"].clone(), last("read")["total"].clone()), (4.into(), 4.into()));
+    assert_eq!((last("read")["done"].clone(), last("read")["total"].clone()), (1.into(), 1.into()));
     assert_eq!((last("write")["done"].clone(), last("write")["total"].clone()), (3.into(), 3.into()));
     assert!(lines.iter().all(|l| l["date"] == "2026-09-23"));
     let _ = fs::remove_dir_all(&wal_dir);
@@ -458,9 +486,9 @@ fn a_gated_job_does_nothing_until_it_reads_start() {
     let _ = fs::remove_dir_all(&out_dir);
 }
 
-/// A store whose 3 newest STK dates before the cutoff are 10-01..10-03 (Shioaji keeps 3 trading dates by default),
-/// and the cutoffs file A wrote at the rollover to 10-06.
-fn store_past_retention(out_dir: &Path) -> PathBuf {
+/// A store that keeps 3 trading dates of Shioaji and whose 3 newest STK dates before the cutoff are 10-01..10-03, with
+/// 2317 on the background list; the cutoffs file A wrote at the rollover to 10-06, and the settings store.
+fn store_past_retention(out_dir: &Path) -> (PathBuf, PathBuf) {
     for date in ["2026-10-01", "2026-10-02", "2026-10-03"] {
         let dir = partition(out_dir, "STK", date, "DAY", "2330");
         fs::create_dir_all(&dir).unwrap();
@@ -469,7 +497,16 @@ fn store_past_retention(out_dir: &Path) -> PathBuf {
     let cutoffs = out_dir.with_extension("cutoffs.json");
     let rolled = [("shioaji|STK|DAY".to_string(), "2026-10-06".to_string())].into_iter().collect();
     market_runtime::historical_store::write_cutoffs(&cutoffs, &rolled).unwrap();
-    cutoffs
+    let config = out_dir.with_extension("config");
+    for (domain, values) in [
+        ("storage_retention", json!({"sources": {"shioaji": {"persist": true, "retention_days": 3}, "futu": {"persist": false, "retention_days": null}}})),
+        ("background", json!({"items": [{"source": "shioaji", "market": "STK", "code": "2317", "kinds": ["trade"], "owners": ["watchlist"]}]})),
+    ] {
+        fs::create_dir_all(config.join(domain).join("revisions")).unwrap();
+        fs::write(config.join(domain).join("pointer.json"), r#"{"active":1}"#).unwrap();
+        fs::write(config.join(domain).join("revisions").join("r000001.json"), json!({"revision": 1, "values": values}).to_string()).unwrap();
+    }
+    (cutoffs, config)
 }
 
 /// D05-01: a job for a date the rollover already put past retention. Before, the job wrote its partition straight into
@@ -479,10 +516,10 @@ fn store_past_retention(out_dir: &Path) -> PathBuf {
 fn a_job_for_a_date_already_past_retention_never_writes_it_into_the_store() {
     let (wal_dir, out_dir) = (temp_dir("wal-expired"), temp_dir("out-expired"));
     write_wal(&wal_dir, 1 << 20, vec![trade_event("shioaji:STK:2317", "DAY", "2026-09-30", 1, 1_000_000)]);
-    let cutoffs = store_past_retention(&out_dir);
+    let (cutoffs, config) = store_past_retention(&out_dir);
     let result = job(&["--data-dir", wal_dir.to_str().unwrap(), "--out-dir", out_dir.to_str().unwrap(), "--source", "shioaji",
         "--market", "STK", "--code", "*", "--trading-date", "2026-09-30", "--session", "DAY", "--completeness", "complete",
-        "--rollover-cutoffs", cutoffs.to_str().unwrap()]);
+        "--rollover-cutoffs", cutoffs.to_str().unwrap(), "--retention-config-root", config.to_str().unwrap()]);
     assert_eq!((result["status"].clone(), result["codes_expired"].clone()), ("materialized".into(), 1.into()), "{result}");
     assert_eq!(result["codes"][0]["published"], false);
     assert!(!out_dir.join("source=shioaji/market=STK/trading_date=2026-09-30").exists(), "the store never holds the expired date");
@@ -521,7 +558,7 @@ fn a_job_publishes_only_once_the_store_lock_is_free() {
 
 fn summarize_history(store: &Path, summaries: &Path, date: &str) -> Value {
     let output = Command::new(env!("CARGO_BIN_EXE_analysis_runtime")).args(["--summarize-history", "--historical-root", store.to_str().unwrap(),
-        "--out-dir", summaries.to_str().unwrap(), "--source", "shioaji", "--date", date]).output().unwrap();
+        "--out-dir", summaries.to_str().unwrap(), "--source", "shioaji", "--date", date, "--config-root", store.to_str().unwrap()]).output().unwrap();
     serde_json::from_str(String::from_utf8_lossy(&output.stdout).trim()).expect("one JSON line")
 }
 
@@ -602,8 +639,7 @@ fn a_rebuild_with_a_damaged_partition_is_a_problem_and_publishes_nothing() {
     let (wal_dir, out_dir, summaries, path) = session_with_summary("rebuild-damaged");
     let before = fs::read(&path).unwrap();
     let dir = partition(&out_dir, "STK", "2026-09-23", "DAY", "2317");
-    let text = fs::read_to_string(dir.join("events.jsonl")).unwrap();
-    fs::write(dir.join("events.jsonl"), text.replace("\"payload\"", "\"payload_of_another_format\"")).unwrap();
+    write_events(&dir, &events_text(&dir).replace("\"payload\"", "\"payload_of_another_format\""));
     let result = summarize_history(&out_dir, &summaries, "2026-09-23");
     assert_eq!((result["ok"].clone(), result["written"].clone()), (false.into(), json!([])), "{result}");
     assert!(result["problems"][0]["partition"].as_str().unwrap().ends_with("2317"), "{result}");
@@ -635,6 +671,274 @@ fn the_sessions_book_is_the_newest_by_exchange_time() {
     let _ = fs::remove_dir_all(&out_dir);
 }
 
+/// Market Runtime's record of a subscription: no market data.
+fn coverage(symbol: &str, session: &str, date: &str, sequence: u64, state: &str) -> MarketEvent {
+    let mut e = trade_event(symbol, session, date, sequence, 0);
+    e.time_quality = "coverage_control".into();
+    e.payload = Payload::SourceStatus { state: state.into(), detail: String::new() };
+    e
+}
+
+/// The night a TXF month expired: App restarts wrote the old month's subscription into it, with no market data. Stored as
+/// a partition it was the session's earliest month, so the new near month beside it was a far one and the next prune
+/// removed its whole night.
+#[test]
+fn a_month_with_only_its_subscription_recorded_is_no_partition_and_the_near_month_survives_the_prune() {
+    use market_runtime::historical_store::{write_cutoffs, Store, StoreConfig};
+    let (wal_dir, out_dir) = (temp_dir("wal-roll"), temp_dir("out-roll"));
+    let (night, old, near) = ("2027-01-20", "shioaji:FUT:TXF202701", "shioaji:FUT:TXF202702");
+    write_wal(&wal_dir, 1 << 20, vec![coverage(old, "NIGHT", night, 1, "unsubscribed"),
+        trade_event(near, "NIGHT", night, 1, 230_000_000), trade_event(near, "NIGHT", night, 2, 230_100_000)]);
+    let result = run_job(&wal_dir, &out_dir, "FUT", "*", night, "NIGHT");
+    assert_eq!((result["status"].clone(), result["codes_materialized"].clone(), result["codes_no_market_data"].clone()),
+               ("materialized".into(), 1.into(), 1.into()), "{result}");
+    assert_eq!((result["no_market_data"][0]["code"].clone(), result["no_market_data"][0]["control_event_count"].clone()), ("TXF202701".into(), 1.into()), "{result}");
+    assert!(!partition(&out_dir, "FUT", night, "NIGHT", "TXF202701").exists());
+
+    let config = out_dir.with_extension("config");
+    fs::create_dir_all(config.join("storage_retention").join("revisions")).unwrap();
+    fs::write(config.join("storage_retention").join("pointer.json"), r#"{"active":1}"#).unwrap();
+    fs::write(config.join("storage_retention").join("revisions").join("r000001.json"), json!({"revision": 1, "values": {"sources": {
+        "shioaji": {"persist": true, "retention_days": null, "keep": {"index": true, "txf_near": true, "txf_far": false, "stock": true, "stock_futures": false}},
+        "futu": {"persist": true, "retention_days": null}}}}).to_string()).unwrap();
+    let cutoffs = out_dir.with_extension("cutoffs.json");
+    write_cutoffs(&cutoffs, &["DAY", "NIGHT"].map(|s| (format!("shioaji|FUT|{s}"), "2027-01-22".to_string())).into()).unwrap();
+    let store = Store::new(StoreConfig { root: out_dir.clone(), cutoffs: Some(cutoffs), config_root: Some(config), traded_codes_dir: None });
+    assert_eq!(store.prune().unwrap().removed, 0);
+    assert_eq!(events_text(&partition(&out_dir, "FUT", night, "NIGHT", "TXF202702")).lines().count(), 2, "the near month's night is whole");
+
+    // Named alone, or alone in its session: no input, never an empty success -- and the answer still says what it was.
+    for (code, date) in [("TXF202701", night), ("*", "2027-01-21")] {
+        write_wal(&wal_dir, 1 << 20, vec![coverage(old, "NIGHT", "2027-01-21", 9, "subscribed")]);
+        let nothing = run_job(&wal_dir, &out_dir, "FUT", code, date, "NIGHT");
+        assert_eq!((nothing["ok"].clone(), nothing["status"].clone(), nothing["codes_no_market_data"].clone()), (false.into(), "no_matching_input".into(), 1.into()), "{nothing}");
+    }
+    assert!(!out_dir.join("source=shioaji/market=FUT/trading_date=2027-01-21").exists());
+    for dir in [&wal_dir, &out_dir] {
+        let _ = fs::remove_dir_all(dir);
+    }
+}
+
+/// A stock subscribed through a connection outage that sent nothing: no partition, but the day is still not one whose every
+/// stock is complete -- not after a rebuild or a fill either, which read the store and cannot see it.
+#[test]
+fn a_stock_that_sent_nothing_is_named_and_its_loss_still_counts_against_the_day() {
+    let (wal_dir, out_dir, summaries) = (temp_dir("wal-unseen"), temp_dir("out-unseen"), temp_dir("summary-unseen"));
+    let date = "2026-09-23";
+    write_wal(&wal_dir, 1 << 20, vec![trade_event("shioaji:STK:2330", "DAY", date, 1, 1_000_000), coverage("shioaji:STK:0056", "DAY", date, 1, "subscribed")]);
+    let run = |extra: &[&str]| job(&[&["--data-dir", wal_dir.to_str().unwrap(), "--out-dir", out_dir.to_str().unwrap(), "--source", "shioaji", "--market", "STK",
+        "--code", "*", "--trading-date", date, "--session", "DAY", "--completeness", "complete", "--daily-summary-dir", summaries.to_str().unwrap()], extra].concat());
+    let path = summaries.join("source=shioaji/market=STK/trading_date=2026-09-23/session=DAY.json");
+    let verdict = || read(path.with_extension("verdict.json"))["tick_complete"].clone();
+    // Nothing lost: it only never traded or was not sent, and the day is as complete as before.
+    let quiet = run(&[]);
+    assert_eq!((quiet["completeness"].clone(), quiet["no_market_data"][0]["completeness"].clone(), verdict()), ("complete".into(), "complete".into(), true.into()), "{quiet}");
+    let lost = run(&["--gap-codes", "0056"]);
+    assert_eq!((lost["completeness"].clone(), lost["codes"][0]["completeness"].clone()), ("gap_detected".into(), "complete".into()), "{lost}");
+    assert!(lost["no_market_data"][0]["loss_evidence"][0].as_str().unwrap().contains("outage"), "{lost}");
+    let check = |after: &str| {
+        let summary = read(path.clone());
+        assert_eq!((codes(&summary), summary["no_market_data"].clone(), summary["tick_complete"].clone(), verdict()),
+                   (vec!["2330".to_string()], json!({"0056": "gap_detected"}), json!(false), json!(false)), "{after}");
+    };
+    check("materialized");
+    assert_eq!(summarize_history(&out_dir, &summaries, date)["ok"], json!(true));
+    check("rebuilt");
+    assert_eq!(run(&["--input", "store"])["ok"], json!(true));
+    check("refolded");
+    for dir in [&wal_dir, &out_dir, &summaries] {
+        let _ = fs::remove_dir_all(dir);
+    }
+}
+
+/// An index the session was subscribed to and never sent: to the fill it is a whole day missing. Stored as an empty
+/// partition it had no quoted minute to measure a gap from, and was never asked for.
+#[test]
+fn an_index_that_sent_nothing_is_a_whole_session_to_fill() {
+    let (wal_dir, out_dir) = (temp_dir("wal-unseen-idx"), temp_dir("out-unseen-idx"));
+    let date = "2026-10-20";
+    write_wal(&wal_dir, 1 << 20, vec![coverage("shioaji:IDX:IX0017", "DAY", date, 1, "subscribed"), trade_event("shioaji:IDX:TAIEX", "DAY", date, 1, 230_000_000)]);
+    assert_eq!(run_job(&wal_dir, &out_dir, "IDX", "*", date, "DAY")["no_market_data"][0]["code"], "IX0017");
+    let report = gap_report(&out_dir, "IDX", date, "IX0017");
+    let code = report["codes"].as_array().unwrap().iter().find(|c| c["code"] == "IX0017").unwrap().clone();
+    assert_eq!((code["partition"].clone(), code["windows"].as_array().unwrap().last().unwrap()["whole_session"].clone()), (json!(false), json!(true)), "{report}");
+    for dir in [&wal_dir, &out_dir] {
+        let _ = fs::remove_dir_all(dir);
+    }
+}
+
+fn pack_history(store: &Path, args: &[&str]) -> Value {
+    let output = Command::new(env!("CARGO_BIN_EXE_analysis_runtime")).args(["--pack-history", "--historical-root", store.to_str().unwrap()])
+        .args(args).output().unwrap();
+    serde_json::from_str(String::from_utf8_lossy(&output.stdout).trim()).expect("one JSON line")
+}
+
+/// Every file of a partition folder but its plain and packed events.
+fn beside_the_events(dir: &Path) -> Vec<(PathBuf, Vec<u8>)> {
+    let mut files: Vec<_> = fs::read_dir(dir).unwrap().map(|e| e.unwrap().path())
+        .filter(|p| !p.file_name().unwrap().to_string_lossy().starts_with("events.jsonl")).map(|p| (p.clone(), fs::read(&p).unwrap())).collect();
+    files.sort();
+    files
+}
+
+/// The dates stored before the events were packed: packing adds the packed file and changes nothing else, goes on
+/// where it was, and once the plain file is gone every reader of the store gives what it gave before.
+#[test]
+fn packing_a_stored_date_changes_nothing_a_reader_sees() {
+    let (wal_dir, out_dir, summaries, path) = session_with_summary("pack");
+    let dirs = ["2317", "2330"].map(|code| partition(&out_dir, "STK", "2026-09-23", "DAY", code));
+    for dir in &dirs {
+        fs::write(dir.join("events.jsonl"), events_text(dir)).unwrap();
+        fs::remove_file(dir.join("events.jsonl.gz")).unwrap();
+    }
+    let texts = dirs.each_ref().map(|dir| events_text(dir));
+    let others = dirs.each_ref().map(|dir| beside_the_events(dir));
+    let summary = fs::read(&path).unwrap();
+    let report = gap_report(&out_dir, "STK", "2026-09-23", "2330");
+
+    let nothing = pack_history(&out_dir, &["--date", "2026-09-24"]);
+    assert_eq!((nothing["ok"].clone(), nothing["dates"].clone()), (json!(true), json!([])), "{nothing}");
+    let unpacked = pack_history(&out_dir, &["--check"]);
+    assert_eq!((unpacked["ok"].clone(), unpacked["problems"].as_array().unwrap().len()), (json!(false), 2), "{unpacked}");
+    let packed = pack_history(&out_dir, &[]);
+    assert_eq!((packed["ok"].clone(), packed["packed"].clone(), packed["already_packed"].clone()), (json!(true), json!(2), json!(0)), "{packed}");
+    let again = pack_history(&out_dir, &[]);
+    assert_eq!((again["ok"].clone(), again["packed"].clone(), again["already_packed"].clone()), (json!(true), json!(0), json!(2)), "{again}");
+    let checked = pack_history(&out_dir, &["--check"]);
+    assert_eq!((checked["ok"].clone(), checked["plain_bytes"].clone()), (json!(true), json!(texts.iter().map(String::len).sum::<usize>())), "{checked}");
+    assert_eq!(fs::read_dir(out_dir.join(".staging")).unwrap().count(), 0);
+
+    for (dir, text) in dirs.iter().zip(&texts) {
+        assert_eq!(&fs::read_to_string(dir.join("events.jsonl")).unwrap(), text, "the plain file stays as it was");
+        fs::remove_file(dir.join("events.jsonl")).unwrap();
+        assert_eq!(&events_text(dir), text, "what unpacks is byte for byte what was recorded");
+    }
+    assert_eq!(dirs.each_ref().map(|dir| beside_the_events(dir)), others);
+    assert_eq!(gap_report(&out_dir, "STK", "2026-09-23", "2330"), report);
+    assert_eq!(summarize_history(&out_dir, &summaries, "2026-09-23")["ok"], json!(true));
+    assert_eq!(fs::read(&path).unwrap(), summary);
+    let refold = job(&["--input", "store", "--out-dir", out_dir.to_str().unwrap(), "--source", "shioaji", "--market", "STK",
+        "--code", "*", "--trading-date", "2026-09-23", "--session", "DAY", "--completeness", "complete"]);
+    assert_eq!((refold["ok"].clone(), refold["completeness"].clone()), (json!(true), json!("complete")), "{refold}");
+    assert_eq!(dirs.each_ref().map(|dir| events_text(dir)), texts);
+    for dir in [&wal_dir, &out_dir, &summaries] {
+        let _ = fs::remove_dir_all(dir);
+    }
+}
+
+#[test]
+fn a_plain_file_its_manifest_does_not_vouch_for_is_a_problem_and_never_packed() {
+    let (wal_dir, out_dir, summaries, _) = session_with_summary("pack-damaged");
+    let dirs = ["2317", "2330"].map(|code| partition(&out_dir, "STK", "2026-09-23", "DAY", code));
+    for dir in &dirs {
+        fs::write(dir.join("events.jsonl"), events_text(dir)).unwrap();
+        fs::remove_file(dir.join("events.jsonl.gz")).unwrap();
+    }
+    let text = fs::read_to_string(dirs[0].join("events.jsonl")).unwrap();
+    fs::write(dirs[0].join("events.jsonl"), text.replace("2000000", "2000001")).unwrap();
+    let packed = pack_history(&out_dir, &["--threads", "1"]);
+    assert_eq!((packed["ok"].clone(), packed["packed"].clone()), (json!(false), json!(1)), "{packed}");
+    assert!(packed["problems"][0]["partition"].as_str().unwrap().ends_with("2317") && packed["problems"][0]["error"].as_str().unwrap().contains("CORRUPT"), "{packed}");
+    assert!(!dirs[0].join("events.jsonl.gz").exists() && dirs[1].join("events.jsonl.gz").is_file());
+    for dir in [&wal_dir, &out_dir, &summaries] {
+        let _ = fs::remove_dir_all(dir);
+    }
+}
+
+/// A `state.json` written before a field or a rule of today's: folded again from the partition's own events, which stay
+/// as they are. Looking first changes nothing, and what is already the fold's is left alone.
+#[test]
+fn a_stored_state_is_folded_again_where_it_is_not_what_the_fold_gives() {
+    let (wal_dir, out_dir) = (temp_dir("wal-refold"), temp_dir("out-refold"));
+    let mut reference = trade_event("shioaji:STK:2344", "DAY", "2026-09-23", 1, 0);
+    reference.payload = Payload::Reference { limit_up: None, limit_down: None, prev_close: Some(1_205_000), prev_volume: None,
+        reference_price: None, name: None, reference_source: None, last_trading_day: None };
+    write_wal(&wal_dir, 1 << 20, vec![reference, trade_event("shioaji:STK:2344", "DAY", "2026-09-23", 2, 1_225_000),
+                                      trade_event("shioaji:STK:2330", "DAY", "2026-09-23", 3, 1_000_000)]);
+    let dirs = ["2344", "2330"].map(|code| {
+        run_job(&wal_dir, &out_dir, "STK", code, "2026-09-23", "DAY");
+        partition(&out_dir, "STK", "2026-09-23", "DAY", code)
+    });
+    let whole = dirs.each_ref().map(|dir| beside_the_events(dir));
+    let path = dirs[0].join("state.json");
+    let mut old = read(path.clone());
+    let summary = old["state"]["summary"].as_object_mut().unwrap();
+    let price = summary.remove("reference_price").unwrap();
+    summary.insert("prev_close".into(), price);
+    fs::write(&path, old.to_string()).unwrap();
+
+    let counts = |v: &Value| (v["ok"].clone(), v["mode"].clone(), v["refolded"].clone(), v["already_packed"].clone());
+    let looked = pack_history(&out_dir, &["--refold", "--check"]);
+    assert_eq!(counts(&looked), (json!(true), json!("refold"), json!(1), json!(1)), "{looked}");
+    assert_eq!(read(path.clone()), old, "looked at only");
+    let done = pack_history(&out_dir, &["--refold"]);
+    assert_eq!(counts(&done), (json!(true), json!("refold"), json!(1), json!(1)), "{done}");
+    assert_eq!(dirs.each_ref().map(|dir| beside_the_events(dir)), whole, "as the materializer wrote it, manifest and all");
+    let again = pack_history(&out_dir, &["--refold"]);
+    assert_eq!(counts(&again), (json!(true), json!("refold"), json!(0), json!(2)), "{again}");
+    // Damaged events are a problem, never folded into a state.
+    write_events(&dirs[1], &events_text(&dirs[1]).replace("1000000", "1000001"));
+    let refused = pack_history(&out_dir, &["--refold"]);
+    assert_eq!(refused["ok"], json!(false), "{refused}");
+    assert_eq!(beside_the_events(&dirs[1]), whole[1]);
+    for dir in [&wal_dir, &out_dir] {
+        let _ = fs::remove_dir_all(dir);
+    }
+}
+
+/// What a reader of a stored US day cannot tell by itself: when its regular session closed.
+#[test]
+fn a_us_partition_carries_its_regular_close_a_half_days_too() {
+    let (wal_dir, out_dir) = (temp_dir("wal-us-close"), temp_dir("out-us-close"));
+    let (whole, half) = ("2026-11-25", "2026-11-27");
+    write_wal(&wal_dir, 1 << 20, vec![trade_event("futu:US:US.TSM", "FULL", whole, 1, 1_000_000), trade_event("futu:US:US.TSM", "FULL", half, 2, 1_000_000),
+                                      trade_event("shioaji:STK:2330", "DAY", whole, 3, 1_000_000)]);
+    let close = |source: &str, market: &str, code: &str, session: &str, date: &str| {
+        let result = job(&["--data-dir", wal_dir.to_str().unwrap(), "--out-dir", out_dir.to_str().unwrap(), "--source", source, "--market", market,
+                           "--code", code, "--trading-date", date, "--session", session, "--completeness", "complete"]);
+        assert_eq!(result["status"], "materialized", "{result}");
+        read(Path::new(result["store_dir"].as_str().unwrap()).join("state.json"))["state"].get("regular_close").cloned()
+    };
+    assert_eq!(close("futu", "US", "US.TSM", "FULL", whole), Some(json!(960)));
+    assert_eq!(close("futu", "US", "US.TSM", "FULL", half), Some(json!(780)));
+    assert_eq!(close("shioaji", "STK", "2330", "DAY", whole), None, "no regular session of its own");
+    for dir in [&wal_dir, &out_dir] {
+        let _ = fs::remove_dir_all(dir);
+    }
+}
+
+/// Partitions kept outside the store (events and manifest only) become the store's, `state.json` as the materializer
+/// writes it; one the store holds with other content is left alone and named.
+#[test]
+fn partitions_kept_outside_the_store_are_taken_in_whole() {
+    let (wal_dir, made_dir, kept_dir, store_dir) = (temp_dir("wal-from"), temp_dir("made-from"), temp_dir("kept-from"), temp_dir("store-from"));
+    write_wal(&wal_dir, 1 << 20, (1..=300).map(|n| trade_event("shioaji:STK:2330", "DAY", "2026-09-23", n, 1_000_000 + n as i64 * 500)).collect());
+    assert_eq!(run_job(&wal_dir, &made_dir, "STK", "2330", "2026-09-23", "DAY")["status"], "materialized");
+    let [made, kept, stored] = [&made_dir, &kept_dir, &store_dir].map(|root| partition(root, "STK", "2026-09-23", "DAY", "2330"));
+    fs::create_dir_all(&kept).unwrap();
+    for file in ["events.jsonl.gz", "manifest.json"] {
+        fs::copy(made.join(file), kept.join(file)).unwrap();
+    }
+    let from = ["--from", kept_dir.to_str().unwrap()];
+    let taken = pack_history(&store_dir, &from);
+    assert_eq!((taken["ok"].clone(), taken["taken_in"].clone()), (json!(true), json!(1)), "{taken}");
+    for file in ["events.jsonl.gz", "manifest.json", "state.json"] {
+        assert_eq!(fs::read(stored.join(file)).unwrap(), fs::read(made.join(file)).unwrap(), "{file}");
+    }
+    let totals = read(store_dir.join("source=shioaji/market=STK/trading_date=2026-09-23/totals.json"));
+    assert_eq!(totals["partitions"].as_array().unwrap().len(), 1);
+    assert_eq!(pack_history(&store_dir, &from)["already_packed"], json!(1), "held already");
+    let mut other = read(stored.join("manifest.json"));
+    other["content_hash_fnv1a64"] = json!("0000000000000000");
+    fs::write(stored.join("manifest.json"), other.to_string()).unwrap();
+    let refused = pack_history(&store_dir, &from);
+    assert_eq!((refused["ok"].clone(), refused["taken_in"].clone()), (json!(false), json!(0)), "{refused}");
+    assert_eq!(read(stored.join("manifest.json")), other, "the store's own is left as it is");
+    for dir in [&wal_dir, &made_dir, &kept_dir, &store_dir] {
+        let _ = fs::remove_dir_all(dir);
+    }
+}
+
 fn gap_report(out: &Path, market: &str, date: &str, expected: &str) -> Value {
     let output = Command::new(env!("CARGO_BIN_EXE_analysis_runtime"))
         .args(["--gap-report", "--historical-root", out.to_str().unwrap(), "--market", market, "--trading-date", date, "--session", "DAY",
@@ -654,10 +958,10 @@ fn a_partition_its_manifest_does_not_vouch_for_is_a_gap_report_problem_and_never
                                           trade_event("shioaji:STK:2330", "DAY", "2026-09-23", 2, 1_010_000)]);
         assert_eq!(run_job(&wal_dir, &out_dir, "STK", "2330", "2026-09-23", "DAY")["status"], "materialized");
         let dir = partition(&out_dir, "STK", "2026-09-23", "DAY", "2330");
-        let text = fs::read_to_string(dir.join("events.jsonl")).unwrap();
+        let text = events_text(&dir);
         let damaged = damage(&text);
         assert_ne!(damaged, text, "{name}: the damage changed the file");
-        fs::write(dir.join("events.jsonl"), &damaged).unwrap();
+        write_events(&dir, &damaged);
         let manifest = fs::read(dir.join("manifest.json")).unwrap();
 
         let report = gap_report(&out_dir, "STK", "2026-09-23", "2330");
@@ -669,7 +973,7 @@ fn a_partition_its_manifest_does_not_vouch_for_is_a_gap_report_problem_and_never
             "--code", "2330", "--trading-date", "2026-09-23", "--session", "DAY", "--completeness", "complete"]);
         assert_ne!(refold["ok"], json!(true), "{name}: {refold}");
         assert!(refold.to_string().contains("CORRUPT"), "{name}: {refold}");
-        assert_eq!((fs::read_to_string(dir.join("events.jsonl")).unwrap(), fs::read(dir.join("manifest.json")).unwrap()),
+        assert_eq!((events_text(&dir), fs::read(dir.join("manifest.json")).unwrap()),
                    (damaged, manifest), "{name}: the partition stays as it was");
         let _ = fs::remove_dir_all(&wal_dir);
         let _ = fs::remove_dir_all(&out_dir);
@@ -716,7 +1020,7 @@ fn an_index_missing_all_day_gets_the_whole_session_and_its_fill_becomes_a_repair
     // A stock print filled after the day (its sequence after the partition's own) says nothing about when 09:00 was.
     let filled = json!({"durable_sequence": 900, "exchange_ts_ns": ts(date, 539, 30), "flags": {"backfill": true}}).to_string();
     let stock_events = [stamp(100, 539), stamp(300, 600), stamp(200, 542), filled].join("\n") + "\n";
-    fs::write(stock.join("events.jsonl"), &stock_events).unwrap();
+    write_events(&stock, &stock_events);
     fs::write(stock.join("manifest.json"), json!({"event_count": 4,
         "content_hash_fnv1a64": market_runtime::replay::fnv1a64(stock_events.as_bytes())}).to_string()).unwrap();
 
@@ -733,7 +1037,7 @@ fn an_index_missing_all_day_gets_the_whole_session_and_its_fill_becomes_a_repair
     let manifest = read(partition(&out_dir, "IDX", date, "DAY", "TAIEX").join("manifest.json"));
     assert_eq!((manifest["completeness"].clone(), manifest["event_count"].clone()), (json!("repaired"), json!(6)), "{manifest}");
     assert!(!partition(&out_dir, "IDX", date, "DAY", "IX0028").exists(), "an empty fill builds no partition");
-    let sequences: Vec<u64> = fs::read_to_string(partition(&out_dir, "IDX", date, "DAY", "TAIEX").join("events.jsonl")).unwrap().lines()
+    let sequences: Vec<u64> = events_text(&partition(&out_dir, "IDX", date, "DAY", "TAIEX")).lines()
         .map(|l| serde_json::from_str::<Value>(l).unwrap()["durable_sequence"].as_u64().unwrap()).collect();
     assert_eq!(sequences, [100, 100, 200, 200, 200, 200],
                "each bar takes the date's durable sequence at its time, so a fold of the whole date meets it then, not before the open");

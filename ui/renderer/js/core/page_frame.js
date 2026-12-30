@@ -11,6 +11,9 @@
 //     <div data-frame-part="stage">          a view that fills the whole content area, without the title row
 //   </div>
 //
+// A frame marked data-page-frame-scroll="edge" (帳務中心) puts the content's scrollbar on the window's right edge: the
+// title row and the banner stand in a lane that keeps the scrollbar's width free, so they line up with the content.
+//
 // and everything else in it (a modal) stays as it is. The parts' nodes are moved, never rebuilt.
 
 function part(root, name, className) {
@@ -39,9 +42,11 @@ function buildPageFrame(root) {
   title.textContent = name;
   const nav = element("nav", "settings-nav", title, items, part(root, "foot", "page-frame-foot"));
   nav.setAttribute("aria-label", `${name}目錄`);
-  const main = element("main", "page-frame-main", part(root, "head", "settings-page-head page-frame-head"),
-    part(root, "banner", "page-frame-banner"), part(root, "body", "page-frame-scroll"), part(root, "stage", "page-frame-stage"), part(root, "tabs", "page-frame-tabs"));
+  const edge = root.dataset.pageFrameScroll === "edge";
+  const top = [part(root, "head", "settings-page-head page-frame-head"), part(root, "banner", "page-frame-banner")];
+  const main = element("main", "page-frame-main", ...(edge ? [element("div", "page-frame-lane", ...top)] : top), part(root, "body", "page-frame-scroll"), part(root, "stage", "page-frame-stage"), part(root, "tabs", "page-frame-tabs"));
   root.classList.add("page-frame");
+  root.classList.toggle("is-edge-scroll", edge);
   root.prepend(element("div", "settings-layout", nav, main));
 }
 

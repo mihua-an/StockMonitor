@@ -244,7 +244,7 @@ fn evaluate_at(inst: &mut Instrument, cal: &Calendar, rules: &RuleSet, windows: 
                ctx: Context) -> Vec<String> {
     let Some(minute) = partition_local_minute(&inst.id.source, &inst.id.market, &inst.id.session, t_ns).map(|(_, m)| m) else { return Vec::new() };
     inst.events.evaluated_minute = Some(inst.events.evaluated_minute.map_or(minute, |e| e.max(minute)));
-    if !cal.is_trading(inst.id.cal_key(), minute) {
+    if !cal.is_trading(inst.cal_key(), minute) {
         return Vec::new();
     }
     let rule_version = rules.event_revision;
@@ -283,7 +283,7 @@ fn evaluate_at(inst: &mut Instrument, cal: &Calendar, rules: &RuleSet, windows: 
             event_id: id.clone(), rule_id: rule.rule_id.clone(), rule_version, kind: rule.kind.clone(), label: rule.label.clone(),
             direction: rule.direction.clone(), priority: rule.priority, source: inst.id.source.clone(), market: inst.id.market.clone(), code: inst.id.code.clone(),
             trading_date: inst.id.trading_date.clone(), session: inst.id.session.clone(), trigger_minute: minute,
-            time: crate::baseline::clock_text(minute), as_of_ns: t_ns, input_watermark: watermark,
+            time: market_runtime::wire::clock_label(minute), as_of_ns: t_ns, input_watermark: watermark,
             value: c.value, threshold: c.threshold, unit: c.unit.to_owned(), detail: c.detail,
             state: EventStateKind::Active, revision: EventRevision::FIRST, reason: format!("{} >= {}", c.value, c.threshold),
             event_origin: "analysis_runtime".into(),
@@ -343,7 +343,7 @@ pub fn catch_up(inst: &mut Instrument, cal: &Calendar, rules: &RuleSet, previous
     let second = (t_ns / 1_000_000_000).rem_euclid(60);
     let mut changed = Vec::new();
     for minute in from..now {
-        if !cal.is_trading(inst.id.cal_key(), minute) {
+        if !cal.is_trading(inst.cal_key(), minute) {
             continue;
         }
         let t = t_ns - ((now - minute) as i64 * 60 + second - 59) * 1_000_000_000;

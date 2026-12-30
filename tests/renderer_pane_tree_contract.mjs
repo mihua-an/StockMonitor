@@ -1,6 +1,6 @@
 // 畫面配置's pane tree (ui/renderer/js/core/pane_tree.js): any shape of panes, every tab once, no leftover splits.
 import assert from "node:assert/strict";
-import { normalizeTree, treePanes, findTreePane, moveTreeTab, splitTreePane, setTreePaneTabs, resizeTreeSplit, treeFromRows, pixelExtents, pinnedInPlace } from "../ui/renderer/js/core/pane_tree.js";
+import { normalizeTree, treePanes, findTreePane, moveTreeTab, splitTreePane, setTreePaneTabs, resizeTreeSplit, treeFromRows, pixelExtents, pinnedInPlace, replaceTreeComponent } from "../ui/renderer/js/core/pane_tree.js";
 
 const pane = (id, size, ...componentIds) => ({ kind: "pane", id, size, componentIds, activeComponentId: componentIds[0] || "" });
 const split = (id, dir, size, ...children) => ({ kind: "split", id, dir, size, children });
@@ -33,6 +33,16 @@ assert.ok(Math.abs(tree.children[1].children[0].size - 0.25) < 1e-9);
 // A pane cannot split off its only tab.
 const before = pro();
 assert.equal(splitTreePane(before, "a", "l", "top"), before);
+
+// A component taken over by another: its tab becomes the other's, or goes where the page already shows that one.
+tree = replaceTreeComponent(pro(), "c", "z");
+assert.deepEqual(findTreePane(tree, "t").componentIds, ["b", "z"]);
+tree = replaceTreeComponent(moveTreeTab(pro(), "c", "l"), "c", "a");
+assert.deepEqual([findTreePane(tree, "l").componentIds, findTreePane(tree, "l").activeComponentId], [["a"], "a"]);
+tree = replaceTreeComponent(pro(), "d", "a");
+assert.deepEqual([tabs(tree), findTreePane(tree, "u")], [["a", "b", "c", "e"], null], "a pane left empty goes");
+const without = pro();
+assert.equal(replaceTreeComponent(without, "zz", "a"), without);
 
 // Reordering inside one pane.
 assert.deepEqual(findTreePane(moveTreeTab(pro(), "b", "t", 2), "t").componentIds, ["c", "b"]);

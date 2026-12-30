@@ -11,10 +11,7 @@ use std::thread;
 use std::time::Duration;
 
 pub const MAX_FRAME_BYTES: u64 = 16 * 1024 * 1024;
-pub const CLOSE_SLOW_CONSUMER: u16 = 4001;
 pub const CLOSE_SHUTDOWN: u16 = 4002;
-pub const CLOSE_PROTOCOL: u16 = 4003;
-pub const CLOSE_FORBIDDEN: u16 = 4004;
 /// The WAL recovery this connection waited through is over: connect again now, to the server that serves.
 pub const CLOSE_RECOVERED: u16 = 4005;
 /// Still recovering: only `health` is answered; a client sends nothing else until a health says it serves.

@@ -1,5 +1,5 @@
 //! One trading date's index in the historical store: every committed partition of the date (session, code) with what
-//! its manifest says -- events per lane, the events file's bytes, its completeness -- and the bytes its files take on disk, in
+//! its manifest says -- events per lane, the events' bytes unpacked, its completeness, when it was written -- and the bytes its files take on disk, in
 //! `<root>/source=../market=../trading_date=../totals.json`. A reader that wants a date's counts or size (資料中心's
 //! date list and expanded date, service/market/query/historical_catalog.py; 模型中心「今天的狀態」,
 //! service/analysis/online_training/today.py) reads this one file instead of every partition's manifest.
@@ -24,7 +24,7 @@ use serde_json::Value;
 use crate::fsutil::atomic_write;
 
 pub const FILE_NAME: &str = "totals.json";
-pub const SCHEMA: &str = "historical-date-totals-v3";
+pub const SCHEMA: &str = "historical-date-totals-v4";
 
 /// One committed partition as its manifest describes it.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -35,14 +35,16 @@ pub struct Partition {
     pub stamp_ns: u64,
     /// The manifest's `event_count`.
     pub events: u64,
-    /// The manifest's `events_bytes`: the size of its events file.
+    /// The manifest's `events_bytes`: the size of its events unpacked (partition_events.rs).
     pub events_bytes: u64,
-    /// Every file of the folder (manifest, state, events), in-flight `.name.tmp` files left out.
+    /// Every file of the folder as it is on disk (manifest, state, events), in-flight `.name.tmp` files left out.
     pub bytes: u64,
     /// The manifest's `lane_report`: events per lane, by the lane names Rust B writes (trade, orderbook, quote, ...).
     pub lanes: BTreeMap<String, u64>,
     /// The manifest's `completeness`: complete, repaired (prints filled, the book of a gap lost) or gap_detected.
     pub completeness: String,
+    /// The manifest's `generated_at_epoch` (seconds): when the partition was materialized, or filled since.
+    pub generated_at: u64,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -152,7 +154,7 @@ fn read_partition(partition_dir: &Path, session: &str, code: &str, stamp_ns: u64
     }
     let completeness = manifest.get("completeness").and_then(Value::as_str).unwrap_or("gap_detected").to_owned();
     Ok(Some(Partition { session: session.to_owned(), code: code.to_owned(), stamp_ns, events: count("event_count"),
-                        events_bytes: count("events_bytes"), bytes, lanes, completeness }))
+                        events_bytes: count("events_bytes"), bytes, lanes, completeness, generated_at: count("generated_at_epoch") }))
 }
 
 impl DateTotals {

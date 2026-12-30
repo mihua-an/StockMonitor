@@ -29,6 +29,41 @@ impl Match {
     }
 }
 
+/// Accumulated attack: consecutive same-side prints no more than `episode_gap_ms` apart, whose best opposite price
+/// never retreats, form one attack -- one order split into child orders; once its members total the cutoff, every
+/// member is large. The three settings are saved together (settings_api validates them; their defaults are its seed's).
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]
+pub struct AttackRule {
+    pub episode_gap_ms: i64,
+    /// Longest attack (first to last print). It is bounded in time as well as by its gaps: a large order split into
+    /// child orders completes in seconds; without a cap a busy stock's continuous small buying chains into one.
+    pub episode_max_ms: i64,
+    /// A print is a member of an attack (counted in its total and sharing its verdict) only when it is itself at
+    /// least this fraction of the cutoff: same-second 1-lot prints from unrelated traders chained into a 100-lot
+    /// "attack" and were each listed as 大單.
+    pub member_min_fraction: f64,
+}
+
+/// The three attack settings as a saved rule holds them: all of them or none.
+#[derive(Deserialize)]
+struct SavedAttack {
+    episode_gap_ms: Option<i64>,
+    episode_max_ms: Option<i64>,
+    member_min_fraction: Option<f64>,
+}
+
+/// A rule with some of the three does not parse, and the revision holding it is not used: which attack it means is
+/// never filled in here.
+fn attack_settings<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<AttackRule>, D::Error> {
+    let saved = SavedAttack::deserialize(d)?;
+    match (saved.episode_gap_ms, saved.episode_max_ms, saved.member_min_fraction) {
+        (None, None, None) => Ok(None),
+        (Some(episode_gap_ms), Some(episode_max_ms), Some(member_min_fraction)) =>
+            Ok(Some(AttackRule { episode_gap_ms, episode_max_ms, member_min_fraction })),
+        _ => Err(serde::de::Error::custom("episode_gap_ms, episode_max_ms and member_min_fraction are set together")),
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct FlowRule {
     pub rule_id: String,
@@ -55,19 +90,9 @@ pub struct FlowRule {
     pub multiplier: f64,
     #[serde(default)]
     pub currency: String,
-    /// Accumulated attack: consecutive same-side prints no more than `episode_gap_ms` apart, whose best opposite
-    /// price never retreats, form one attack -- one order split into child orders; once its members total the
-    /// cutoff, every member is large. Absent = no accumulation rule: each print is judged alone.
-    #[serde(default)]
-    pub episode_gap_ms: Option<i64>,
-    /// Longest attack (first to last print); absent = 3000 ms.
-    #[serde(default)]
-    pub episode_max_ms: Option<i64>,
-    /// A print is a member of an attack (counted in its total and sharing its verdict) only when it is itself at
-    /// least this fraction of the cutoff (absent = 0.1). Same-second 1-lot prints from unrelated traders chained
-    /// into a 100-lot "attack" and were each listed as 大單.
-    #[serde(default)]
-    pub member_min_fraction: Option<f64>,
+    /// Prints accumulated into attacks; None = no accumulation: each print is judged alone.
+    #[serde(flatten, deserialize_with = "attack_settings")]
+    pub attack: Option<AttackRule>,
 }
 
 fn one() -> f64 {
@@ -266,9 +291,9 @@ mod tests {
         let set = RuleSet {
             flow: vec![
                 FlowRule { rule_id: "mkt".into(), matcher: Match { source: Some("shioaji".into()), market: Some("STK".into()), code: None },
-                    threshold_type: "volume".into(), threshold: Some(100.0), unit: "lot".into(), unit_size: 1000.0, multiplier: 1.0, currency: "TWD".into(), price_points: Vec::new(), episode_gap_ms: None, episode_max_ms: None, member_min_fraction: None },
+                    threshold_type: "volume".into(), threshold: Some(100.0), unit: "lot".into(), unit_size: 1000.0, multiplier: 1.0, currency: "TWD".into(), price_points: Vec::new(), attack: None },
                 FlowRule { rule_id: "2330".into(), matcher: Match { source: Some("shioaji".into()), market: Some("STK".into()), code: Some("2330".into()) },
-                    threshold_type: "amount".into(), threshold: Some(10_000_000.0), unit: "lot".into(), unit_size: 1000.0, multiplier: 1.0, currency: "TWD".into(), price_points: Vec::new(), episode_gap_ms: None, episode_max_ms: None, member_min_fraction: None },
+                    threshold_type: "amount".into(), threshold: Some(10_000_000.0), unit: "lot".into(), unit_size: 1000.0, multiplier: 1.0, currency: "TWD".into(), price_points: Vec::new(), attack: None },
             ],
             ..Default::default()
         };
@@ -358,10 +383,32 @@ mod tests {
     }
 
     #[test]
+    fn a_rules_three_attack_settings_come_together_or_not_at_all() {
+        let rule = json!({"rule_id": "tw", "match": {"source": "shioaji", "market": "STK"}, "threshold_type": "volume", "threshold": 100.0});
+        assert_eq!(serde_json::from_value::<FlowRule>(rule.clone()).unwrap().attack, None, "each print judged alone");
+        let mut whole = rule.clone();
+        for (key, value) in [("episode_gap_ms", json!(1500)), ("episode_max_ms", json!(3000)), ("member_min_fraction", json!(0.5))] {
+            whole[key] = value;
+        }
+        let read: FlowRule = serde_json::from_value(whole.clone()).unwrap();
+        assert_eq!(read.attack, Some(AttackRule { episode_gap_ms: 1500, episode_max_ms: 3000, member_min_fraction: 0.5 }));
+        // large_order::identity hashes a rule as written here: another layout makes every stored large volume another quantity.
+        assert_eq!(json!(read), json!({"rule_id": "tw", "match": {"source": "shioaji", "market": "STK", "code": null}, "threshold_type": "volume",
+            "threshold": 100.0, "price_points": [], "unit": "", "unit_size": 1.0, "multiplier": 1.0, "currency": "",
+            "episode_gap_ms": 1500, "episode_max_ms": 3000, "member_min_fraction": 0.5}));
+        for missing in ["episode_gap_ms", "episode_max_ms", "member_min_fraction"] {
+            let mut partial = whole.clone();
+            partial.as_object_mut().unwrap().remove(missing);
+            let error = serde_json::from_value::<FlowRule>(partial).unwrap_err().to_string();
+            assert!(error.contains("are set together"), "{missing}: {error}");
+        }
+    }
+
+    #[test]
     fn futu_never_gets_a_large_order_rule_even_when_one_is_configured() {
         let any_source = FlowRule { rule_id: "all".into(), matcher: Match { source: None, market: None, code: None },
             threshold_type: "volume".into(), threshold: Some(100.0), unit: "share".into(), unit_size: 1.0, multiplier: 1.0, currency: "USD".into(),
-            price_points: Vec::new(), episode_gap_ms: None, episode_max_ms: None, member_min_fraction: None };
+            price_points: Vec::new(), attack: None };
         let futu_rule = FlowRule { rule_id: "futu".into(), matcher: Match { source: Some("futu".into()), market: Some("US".into()), code: None }, ..any_source.clone() };
         let set = RuleSet { flow: vec![any_source, futu_rule], ..Default::default() };
         assert!(set.flow_rule("futu", "US", "NOK").is_none());

@@ -57,7 +57,7 @@ export const rateText = (v) => (num(v) === null ? null : `${v >= 100 ? fmtInt(v)
 
 // A latency as one long tile that names what it measures, 一般 · P95 · P99 in one line (as the map's 延遲總覽 does).
 export const LAT = (label, p50, p95, p99) => [label, [T(`${label} 一般 · P95 · P99`,
-  [p50, p95, p99].every((v) => v === null || v === undefined) ? null : [p50, p95, p99].map((v) => v ?? "—").join(" · "), { wide: true })]];
+  [p50, p95, p99].every((v) => v === null || v === undefined) ? null : [p50, p95, p99].map((v) => v ?? "--").join(" · "), { wide: true })]];
 
 export const GB = 1024 ** 3;
 

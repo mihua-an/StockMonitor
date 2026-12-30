@@ -157,7 +157,7 @@ assert offline_local_read_allowed('/api/history/dates', 'GET')
 assert offline_local_read_allowed('/api/data-center/dates', 'GET')
 assert offline_local_read_allowed('/api/data-center/date?date=2026-09-04', 'GET')
 assert offline_local_read_allowed('/api/data-center/closing', 'GET')
-assert not offline_local_read_allowed('/api/data-center/kbars/preview', 'POST')
+assert not offline_local_read_allowed('/api/history/kline/older', 'POST')
 assert not offline_local_read_allowed('/api/history/dates', 'POST'), 'offline, the history API is read-only'
 assert not offline_local_read_allowed('/api/market/start', 'POST')
 assert 'service.market.shioaji.service' not in sys.modules

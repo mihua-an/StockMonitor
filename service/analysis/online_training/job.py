@@ -8,24 +8,33 @@ record of this process (pid + OS creation time, health/training_job_runner.js) i
 knows which process may still be training. A Health that dies before that closes stdin and the job ends untouched.
 
 Health starts it after the close (``auto``, config/model_training.json) or when model_api left a manual request
-(``manual``); stopping FastAPI does not touch it. One run: Rust B exports the features of the last
-``window_trading_days`` 完整 trading dates with training data (config/training_data_settings.py; a day's 完整 is its
+(``manual``); stopping FastAPI does not touch it. One run: Rust B exports the features of the newest
+完整 trading dates with training data, all of them up to a maximum by default (config/training_data_settings.py; a day's 完整 is its
 daily summary's ``tick_complete``) and of every incomplete date since the first of them, which is test data only
 (dataset.py, reusing the stored shards, which outlive the raw partitions) -> labels -> every allowed
 horizon/direction trained and exported to ONNX -> registered; each slot's winner goes live by the one promotion rule,
-trainer.PROMOTION_RULE (recorded in every promotion) -> model_api's inference config hands it to Rust B.
+trainer.PROMOTION_RULE (promotion.py; recorded in every promotion) -> model_api's inference config hands it to Rust B.
 
-Progress goes to ``<model>/online_training/status.json`` (model_api serves it); the run report to ``runs/``; the last
+Progress goes to ``<model>/online_training/status.json`` (model_api serves it). Its ``updated_at`` is also the job's
+heartbeat: Health ends a job whose progress stands still for ``stall_minutes`` (config/model_training.json), however
+long the run takes, so every long step reports how far it is. A progress line that cannot be written is recorded and
+the training goes on. The run report to ``runs/``; the last
 line on stdout is the result Health reads. An ``auto`` run on a date whose data is not committed yet answers
 NOT_READY; a date already trained, a market holiday, or training switched off answers SKIPPED_*.
 
 An auto run is started by Health for the trading date the Shioaji session owner published settled (the whole STK
 day materialized, ``settled_stk_day``), not by a clock. The auto schedule is this domain's own durable ledger,
-``<model>/online_training/schedule.json``: each auto attempt is recorded when it starts (attempt number, and when the
-next one is due -- ``auto.retry_minutes`` later, so an attempt that dies without a result is still followed by one)
-and when it ends (DONE for a trained or skipped date; a FAILED one keeps its due time; a NOT_READY one has none and
-waits for the next settled notice). Health only starts an auto job the ledger says is due; it keeps no retry timing of
-its own. An attempt after an earlier one for the same date is a ``training.auto_retry`` remediation.
+``<model>/online_training/schedule.json``: each auto attempt is recorded when it starts (RUNNING) and when it ends:
+DONE for a trained or skipped date; WAITING after a failure, the next one due ``auto.retry_minutes`` after this end;
+GAVE_UP after ``auto.max_failures`` failures for the date; WAITING with no due time after NOT_READY (the next settled
+notice starts it). Health only starts an auto job the ledger says is due; it keeps no retry timing of its own. An attempt
+after an earlier one for the same date is a ``training.auto_retry`` remediation.
+
+A job ended by force cannot write its own end. Health then runs this module once more, for that alone:
+
+    python -m service.analysis.online_training.job --record-end TIMED_OUT|INTERRUPTED|FAILED --job-id <id> --reason <text>
+
+which closes that job's status and ledger entry (``record_end``), so both have one writer: this module.
 """
 from __future__ import annotations
 
@@ -35,7 +44,7 @@ import os
 import sys
 import time
 import traceback
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 from zoneinfo import ZoneInfo
@@ -51,6 +60,8 @@ _failure_log = logging.getLogger(__name__)
 SCHEMA = "training-job-v1"
 TAIPEI = ZoneInfo("Asia/Taipei")
 KEEP_RUN_REPORTS = 30
+# A step's own progress is written at most this often; a new step always is.
+PROGRESS_WRITE_SECONDS = 2.0
 
 
 def training_root() -> Path:
@@ -87,15 +98,16 @@ def training_window(dates: list[str], window_days: int, summary_root: Path) -> t
 
 
 def feature_context(security_master: Path):
-    """The day context Rust B's features read: the same summaries, industry table and security master Health gives
-    the daemon (health/services/analysis_runtime_host.js), so a shard's features are the live ones. The security
-    master is the market side's reference data: Health resolves its path once and hands it to both B and this job
-    (``--security-master``)."""
+    """What Rust B's features read besides the events: the same summaries, industry table, security master and config
+    (its active flow rules) Health gives the daemon (health/services/analysis_runtime_host.js), so a shard's features
+    are the live ones. The security master is the market side's reference data: Health resolves its path once and hands
+    it to both B and this job (``--security-master``)."""
+    from config.config_revisions import config_root
     from service.analysis.online_training.dataset import FeatureContext
 
     return FeatureContext(summary_dir=daily_summary_root(),
                           industry_indexes=process_paths.PROJECT_ROOT / "config" / "tw_industry_indexes.json",
-                          security_master=security_master)
+                          security_master=security_master, config_root=config_root())
 
 
 def historical_root() -> Path:
@@ -207,34 +219,41 @@ def read_schedule() -> dict[str, Any]:
     return _read_authoritative(training_root() / "schedule.json")
 
 
-def begin_auto_attempt(day: str, *, now: datetime | None = None) -> dict[str, Any]:
+def begin_auto_attempt(day: str, job_id: str, *, now: datetime | None = None) -> dict[str, Any]:
     """Record an auto attempt for `day` as started; returns the ledger entry before it (that date's, else {})."""
     moment = now or datetime.now(timezone.utc)
     previous = read_schedule()
     if previous.get("trading_date") != day:
         previous = {}
-    retry_minutes = max(1, int((load_config().get("auto") or {}).get("retry_minutes") or 30))
-    from datetime import timedelta
-
     entry = {"schema": SCHEDULE_SCHEMA, "trading_date": day, "attempts": int(previous.get("attempts") or 0) + 1,
-             "state": "RUNNING", "started_at": moment.isoformat(timespec="seconds"),
-             "next_due_at": (moment + timedelta(minutes=retry_minutes)).isoformat(timespec="seconds"),
+             "failures": int(previous.get("failures") or 0), "job_id": job_id,
+             "state": "RUNNING", "started_at": moment.isoformat(timespec="seconds"), "next_due_at": None,
              "last_result": previous.get("last_result")}
     _write(training_root() / "schedule.json", entry)
     return previous
 
 
-def end_auto_attempt(day: str, result: dict[str, Any]) -> dict[str, Any]:
+def end_auto_attempt(day: str, result: dict[str, Any], *, now: datetime | None = None) -> dict[str, Any]:
+    moment = now or datetime.now(timezone.utc)
     entry = read_schedule()
     if entry.get("trading_date") != day:
         entry = {"schema": SCHEDULE_SCHEMA, "trading_date": day, "attempts": 1}
     state = str(result.get("state") or "FAILED")
-    done = state == "SUCCEEDED" or state.startswith("SKIPPED")
-    entry.update(state="DONE" if done else "WAITING", finished_at=_now(),
+    after, due = "WAITING", None
+    if state == "SUCCEEDED" or state.startswith("SKIPPED"):
+        after = "DONE"
+    elif state == "INTERRUPTED":
+        due = moment      # stopped with the App, not failed: it goes on as soon as Health runs again
+    elif state != "NOT_READY":      # NOT_READY has nothing to retry on a clock: the next settled notice starts it
+        auto = load_config().get("auto") or {}
+        entry["failures"] = int(entry.get("failures") or 0) + 1
+        if entry["failures"] >= int(auto["max_failures"]):
+            after = "GAVE_UP"
+        else:
+            due = moment + timedelta(minutes=max(1, int(auto["retry_minutes"])))
+    entry.update(state=after, finished_at=moment.isoformat(timespec="seconds"),
+                 next_due_at=due.isoformat(timespec="seconds") if due else None,
                  last_result={"state": state, "reason": result.get("reason") or result.get("error")})
-    if state == "NOT_READY":
-        # Nothing to retry on a clock: the next attempt waits for the session owner's next settled notice.
-        entry["next_due_at"] = None
     _write(training_root() / "schedule.json", entry)
     return entry
 
@@ -265,13 +284,53 @@ def _record_auto_retry(day: str, previous: dict[str, Any], result: dict[str, Any
 
     last = previous.get("last_result") or {}
     prior = str(last.get("state") or "")
-    trigger = ("not_ready" if prior == "NOT_READY" else "failed" if prior == "FAILED"
-               else "interrupted")   # started, never recorded an end: killed, timed out or the machine stopped
+    trigger = {"NOT_READY": "not_ready", "FAILED": "failed", "TIMED_OUT": "timed_out"}.get(prior, "interrupted")
     state = str(result.get("state") or "FAILED")
     emitter().emit(component="training_job", mechanism_id="training.auto_retry", trigger_reason=trigger,
                    outcome="succeeded" if state == "SUCCEEDED" or state.startswith("SKIPPED") else "failed",
                    attempt=attempts, identity={"trading_date": day},
                    detail={"previous_state": prior or "RUNNING", "state": state})
+
+
+def job_process_alive(status: dict[str, Any]) -> bool:
+    """Whether the process a RUNNING status names (pid + creation time) still runs. A job ended by force writes
+    nothing, so its status stays RUNNING; the process is the truth."""
+    from service.platform.process_observer import ProcessTableUnavailable, process_created_epoch_ns, process_exists
+
+    try:
+        if not process_exists(status.get("pid")):
+            return False
+    except ProcessTableUnavailable as exc:
+        record_failure(_failure_log, "checking whether the training job process runs", exc)
+        return True   # unknown is not ended: shown as the job reported it
+    created = status.get("pid_created_ns")
+    return created is None or process_created_epoch_ns(status.get("pid")) in (None, created)
+
+
+def record_end(job_id: str, state: str, reason: str) -> dict[str, Any]:
+    """The end of a job that is gone without having written it (ended by force, crashed, its last write failed), as
+    Health saw it: its status, and its auto attempt when it was one. What the job did write stands."""
+    status = read_status()
+    recorded = {"status": False, "schedule": False}
+    if status.get("job_id") == job_id and status.get("state") == "RUNNING":
+        if job_process_alive(status):
+            return {"ok": False, "error": f"{job_id} is still running (pid {status.get('pid')})"}
+        moment = _now()
+        log = status.get("log") or []
+        if log and not log[-1].get("ended_at"):
+            # Its last sign of life: the step stopped then, not when this was noticed.
+            log[-1]["ended_at"] = status.get("updated_at") or moment
+        status.update(state=state, step=state.lower(), finished_at=moment, reason=reason)
+        _write(training_root() / "status.json", status)
+        recorded["status"] = True
+    entry = read_schedule()
+    if entry.get("job_id") == job_id and entry.get("state") == "RUNNING":
+        result = {"state": state, "reason": reason}
+        ended = end_auto_attempt(str(entry["trading_date"]), result)
+        if int(entry.get("attempts") or 1) > 1:
+            _report_auto_retry(str(entry["trading_date"]), entry, result, int(entry["attempts"]))
+        recorded.update(schedule=True, next_due_at=ended.get("next_due_at"), schedule_state=ended["state"])
+    return {"ok": True, **recorded}
 
 
 def latest_run_report() -> dict[str, Any] | None:
@@ -303,6 +362,7 @@ class Job:
                                        "pid_created_ns": process_created_epoch_ns(os.getpid()),
                                        "state": "RUNNING", "step": "starting", "current": 0, "total": 0,
                                        "started_at": _now(), "finished_at": None}
+        self._written_at = float("-inf")
 
     def publish(self) -> None:
         """Writes this job's RUNNING status before anything slow (the training modules take seconds to import): from
@@ -313,17 +373,29 @@ class Job:
         """The current step, and every step so far in `log` (when it started and ended, and how it went once
         known, e.g. a date's shard reused or exported, and how far its phases are): the model center's 執行紀錄. A
         call naming the step already running only merges its `detail` into the step's (a date's progress does not
-        replace whether its shard was reused)."""
+        replace whether its shard was reused). It is for the display and the heartbeat only: one that cannot be written
+        is recorded and the training goes on."""
         moment = _now()
         log = self.status.setdefault("log", [])
-        if not log or log[-1]["step"] != step:
+        new_step = not log or log[-1]["step"] != step
+        if new_step:
             if log and not log[-1].get("ended_at"):
                 log[-1]["ended_at"] = moment
             log.append({"step": step, "started_at": moment, "ended_at": None})
         if detail:
             log[-1]["detail"] = {**(log[-1].get("detail") or {}), **detail}
         self.status.update(step=step, current=current, total=total, updated_at=moment)
-        _write(training_root() / "status.json", self.status)
+        if not new_step and time.monotonic() - self._written_at < PROGRESS_WRITE_SECONDS:
+            return
+        self._write_status()
+
+    def _write_status(self) -> None:
+        try:
+            _write(training_root() / "status.json", self.status)
+        except OSError as exc:
+            record_failure(_failure_log, "writing the training job's status (the training goes on)", exc)
+            return
+        self._written_at = time.monotonic()
 
     def _finish(self, state: str, **detail: Any) -> dict[str, Any]:
         moment = _now()
@@ -331,7 +403,8 @@ class Job:
         if log and not log[-1].get("ended_at"):
             log[-1]["ended_at"] = moment
         self.status.update(state=state, step=state.lower(), finished_at=moment, **detail)
-        _write(training_root() / "status.json", self.status)
+        # The result goes to Health on stdout too: one that could not be written here is recorded by it (record_end).
+        self._write_status()
         return {"ok": state in ("SUCCEEDED",) or state.startswith("SKIPPED") or state == "NOT_READY", **self.status}
 
     def run(self) -> dict[str, Any]:
@@ -346,9 +419,10 @@ class Job:
         if not SHIOAJI_FEATURES.model_training:
             return self._finish("SKIPPED_DISABLED", reason="model_training is switched off")
         config = load_config()
-        from config.training_data_settings import training_data
+        from config.training_data_settings import training_data, window_days
 
         settings = training_data()
+        most_dates = window_days(settings)
         state = read_state()
         last_day = None
         if self.mode == "auto":
@@ -372,7 +446,7 @@ class Job:
                                             horizons=authority.allowed_minutes) if last_day is None or d <= last_day]
         if not dates:
             return self._finish("NOT_READY", reason="no trading date with training data")
-        trained, test_only = training_window(dates, int(settings["window_trading_days"]), daily_summary_root())
+        trained, test_only = training_window(dates, most_dates, daily_summary_root())
         if not trained:
             return self._finish("NOT_READY", reason="no complete trading date (every stock's ticks reconciled) to train on")
         window = sorted(trained + test_only)
@@ -382,9 +456,14 @@ class Job:
         dataset = builder.build(window, horizons_minutes=authority.allowed_minutes,
                                 progress=lambda i, n, step, detail=None: self._progress(step, i, n, detail))
         self.status["dataset"] = {k: dataset.get(k) for k in ("dataset_id", "samples", "codes", "trading_dates", "degraded")}
+        # Before training: a run stopped while it trains leaves no surplus datasets behind.
+        self.status["pruned"] = builder.prune(used=dataset, retention_days=settings["retention_days"],
+                                              keep_datasets=int(config.get("keep_datasets") or 3),
+                                              summary_root=daily_summary_root())
         registry = OnlineModelRegistry()
         report = OnlineModelTrainer(registry).train(datasets_root() / dataset["dataset_id"],
                                                      horizons_minutes=authority.allowed_minutes, test_only_dates=test_only,
+                                                     finished_path=training_root() / "finished_slots.json",
                                                      progress=lambda i, n, step, detail=None: self._progress(step, i, n, detail))
         self._progress("publish")
         report["job"] = {"job_id": self.job_id, "mode": self.mode, "trading_date": self.status.get("trading_date")}
@@ -393,14 +472,18 @@ class Job:
         _write(runs / f"{report['run_id']}.json", report)
         for stale in sorted(runs.glob("run-*.json"))[:-KEEP_RUN_REPORTS]:
             stale.unlink(missing_ok=True)
-        self.status["pruned"] = builder.prune(used=dataset, retention_days=settings["retention_days"],
-                                              keep_datasets=int(config.get("keep_datasets") or 3),
-                                              summary_root=daily_summary_root())
+        try:
+            kept = [json.loads(path.read_text(encoding="utf-8")) for path in runs.glob("run-*.json")]
+        except (OSError, ValueError) as exc:
+            # Which models it names is not known, so none is removed this time.
+            record_failure(_failure_log, "reading the kept training reports before removing old models", exc)
+        else:
+            self.status["models_removed"] = len(registry.prune_models(kept))
         trained = sorted(slot for slot, r in report["slots"].items() if r.get("status") == "TRAINED")
-        # A trained slot's winner goes live only above the constant baseline; the others keep their model (trainer.py).
+        # The slots whose winner did not go live keep their model (promotion.py).
         summary = {"run_id": report["run_id"], "trained": trained,
                    "promoted": [slot for slot in trained if report["slots"][slot].get("promoted")],
-                   "below_baseline": [slot for slot in trained if not report["slots"][slot].get("promoted")],
+                   "held": {slot: report["slots"][slot]["decision"]["reason"] for slot in trained if not report["slots"][slot].get("promoted")},
                    "not_trained": {slot: r.get("reason") or r.get("status") for slot, r in report["slots"].items()
                                    if r.get("status") != "TRAINED"}}
         state["last_success"] = {"job_id": self.job_id, "mode": self.mode, "finished_at": _now(), **summary,
@@ -430,13 +513,21 @@ def main(argv: list[str] | None = None) -> int:
     except OSError as exc:
         record_failure(_failure_log, "binding the training job's children to its lifetime", exc)
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument("--mode", choices=("auto", "manual"), required=True)
+    parser.add_argument("--mode", choices=("auto", "manual"))
+    parser.add_argument("--record-end", default=None, metavar="STATE")
+    parser.add_argument("--reason", default="")
     parser.add_argument("--job-id", required=True)
     parser.add_argument("--trading-date", default=None)
     parser.add_argument("--request-file", default=None)
-    parser.add_argument("--security-master", required=True, type=Path)
+    parser.add_argument("--security-master", type=Path)
     parser.add_argument("--start-gate", choices=("stdin",), default=None)
     args = parser.parse_args(argv)
+    if args.record_end:
+        answer = record_end(args.job_id, args.record_end, args.reason)
+        print(json.dumps(answer, default=str), flush=True)
+        return 0 if answer["ok"] else 1
+    if not args.mode or not args.security_master:
+        parser.error("--mode and --security-master are required to train")
     if args.start_gate == "stdin" and sys.stdin.readline().strip() != "start":
         # not an error: Health ended (or refused this start) before recording the process; nothing was touched
         print(json.dumps({"ok": False, "state": "NOT_STARTED", "reason": "no start from Health"}), flush=True)
@@ -453,7 +544,7 @@ def main(argv: list[str] | None = None) -> int:
     started = time.monotonic()
     day = (args.trading_date or datetime.now(TAIPEI).date().isoformat()) if args.mode == "auto" else None
     try:
-        previous = begin_auto_attempt(day) if day else {}
+        previous = begin_auto_attempt(day, args.job_id) if day else {}
     except TrainingLedgerCorrupt as exc:
         # The schedule ledger is left as it is for inspection; no attempt is recorded over it.
         result = job._finish("FAILED", error=f"training schedule ledger damaged: {exc}"[:1000])

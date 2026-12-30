@@ -52,11 +52,6 @@ _STATUS = {PENDING: "pending", RUNNING: "pending", SUCCEEDED: "materialized", NO
            FAILED_RETRYABLE: "retryable", FAILED_TERMINAL: "failed"}
 
 
-def market_of(code: str) -> str:
-    return str(code).split(".", 1)[0].upper() if "." in str(code) else "US"
-
-
-
 # A session record only moves forward: open -> expired -> sealed.
 _STATE_RANK = {"open": 0, "expired": 1, "sealed": 2}
 
@@ -174,27 +169,29 @@ class FutuSessionLifecycleCoordinator:
     def _is_expired(self, market: str, date_text: str) -> bool:
         return self.local_now(market) >= seal_due_at(market, date_text)
 
-    def _seal(self, market: str, date_text: str) -> None:
+    def _seal(self, market: str, date_text: str, *, retry_terminal: bool = False, reason: str = "") -> bool:
         """expired -> sealed: Market Runtime freezes the session's record (answered once written; I/O, outside
         `_lock`), which is then read as frozen, and materialization is requested. Market Runtime unreachable: the
         session stays expired and the next tick seals it.
 
         Market Runtime holding no record of the session (a finished one pruned since, or a day nothing was stored
         for): nothing is materialized. The WAL no longer holds such a session whole -- its record goes when the WAL
-        stops keeping it -- and a job would publish what is left of it over the complete history."""
+        stops keeping it -- and a job would publish what is left of it over the complete history.
+
+        False: Market Runtime did not answer, nothing was decided."""
         session = wal_session(SOURCE, market)
         try:
             recorded = self._evidence.seal(SOURCE, market, date_text, session)
         except Exception as exc:
             record_failure(logger, f"sealing the Futu {market} {date_text} session in Market Runtime (sealed on the next tick)", exc)
-            return
+            return False
         if not recorded:
             logger.warning(f"[FUTU SESSION] {market} {date_text}: Market Runtime holds no record of the session; "
                            "not materialized (finished and pruned, or nothing stored)")
             with self._lock:
                 self._sessions.get(market, {}).pop(date_text, None)
                 self._dirty = True
-            return
+            return True
         evidence = self._evidence.summary(SOURCE, market, date_text, session)
         with self._lock:
             record = self._sessions.setdefault(market, {}).setdefault(date_text, {"state": "open"})
@@ -202,12 +199,14 @@ class FutuSessionLifecycleCoordinator:
                            "completeness": evidence["completeness"], "evidence": {
                                k: evidence.get(k) for k in ("accepted", "dropped", "rejected_total", "duplicates",
                                                             "interruptions", "observed")}})
-        self._submit(market, date_text)
+        self._submit(market, date_text, retry_terminal=retry_terminal, reason=reason)
+        return True
 
-    def _submit(self, market: str, date_text: str) -> None:
+    def _submit(self, market: str, date_text: str, *, retry_terminal: bool = False, reason: str = "") -> None:
         with self._lock:
             completeness = str((self._sessions.get(market, {}).get(date_text) or {}).get("completeness"))
         submitted = self._ledger.submit(self._key(market, date_text), completeness=completeness,
+                                        retry_terminal=retry_terminal, reason=reason,
                                         close_operation_id=f"close:{SOURCE}:{market}:{date_text}")
         with self._lock:
             record = self._sessions.get(market, {}).get(date_text)
@@ -321,14 +320,18 @@ class FutuSessionLifecycleCoordinator:
             key_id = str(intent.get("key_id") or "")
             if not market or not date_text or not self._is_expired(market, date_text):
                 continue  # session not over yet: the intent waits (expires by TTL)
+            # An operator's explicit retry may relaunch a terminal failure; every other intent never does. It seals
+            # again (answered from the frozen record): only that says whether Market Runtime still holds the session.
+            retry = bool(intent.get("retry_terminal"))
             with self._lock:
                 record = self._sessions.setdefault(market, {}).setdefault(
                     date_text, {"state": "open"})
                 seal = record["state"] in {"open", "expired"}
                 if seal:
                     record["state"] = "expired"
-            if seal:
-                self._seal(market, date_text)
+            if seal or retry:
+                if not self._seal(market, date_text, retry_terminal=retry, reason=str(intent.get("reason") or "")):
+                    continue  # Market Runtime unreachable: the intent waits for the next tick
             else:
                 self._submit(market, date_text)  # ledger dedupes
             settle_intent(SOURCE, key_id, jobs_root=self._jobs_root)

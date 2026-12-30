@@ -10,6 +10,7 @@ name = "market_runtime"
 crate-type = ["rlib"]
 
 [dependencies]
+flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
 miniz_oxide = { version = "0.9.1", default-features = false, features = ["with-alloc"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["float_roundtrip"] }

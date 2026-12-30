@@ -11,7 +11,7 @@ const path = require("path");
 const { spawn } = require("child_process");
 const { createProviderDaemonOwnership } = require("../startup/provider_daemon_ownership");
 const { probeTcpPort, stoppable } = require("../../service/platform/js/daemon_connection");
-const { terminateProcessTree } = require("../../service/platform/js/forced_termination");
+const { terminateProcessTree, watchChildEnd } = require("../../service/platform/js/forced_termination");
 const { processAliveFast, readUtf8FileTail } = require("../../service/platform/js/process_utils");
 const { logSessionPath } = require("../../service/platform/js/log_session");
 const { SpawnedDaemon } = require("./spawned_daemon");
@@ -126,6 +126,7 @@ class ProviderDaemonHost {
       // STOPPING) must still be stoppable.
       identity_verified: stoppable(payload, this.expectedIdentity()),
       instance_id: payload.daemon_instance_id,
+      exit_code: this.lastSpawnState.exitCode,
       // As the daemon reports them: absent stays absent, never defaulted.
       config_revision: payload.config_revision, bound_host: payload.host, bound_port: payload.port,
       ...witness.extra,
@@ -142,10 +143,9 @@ class ProviderDaemonHost {
     return `http://${host}:${port}`;
   }
 
-  get daemonPort() { return Number(this.endpoint().port); }
-
   isPortOpen(timeoutMs = 300) {
-    return probeTcpPort(net, this.daemonPort, timeoutMs);
+    const { host, port } = this.endpoint();
+    return probeTcpPort(net, Number(port), timeoutMs, host);
   }
 
   spawnDetached() {
@@ -163,14 +163,9 @@ class ProviderDaemonHost {
     spawnedStorageUser(serviceId, pid);
     this.onSpawned(pid);
     this.lastSpawnState = { pid, exitCode: null, signal: null, error: null, startedAt: Date.now() };
-    daemon.once("error", (error) => {
-      this.lastSpawnState = { ...this.lastSpawnState, error: String(error?.message || error || "spawn error") };
-      this.logger.error(`[${label}] detached spawn error pid=${pid || "?"}: ${this.lastSpawnState.error}`);
-    });
-    daemon.once("exit", (code, signal) => {
-      this.lastSpawnState = { ...this.lastSpawnState, exitCode: code, signal: signal || null };
-      if (code !== 0) this.logger.error(`[${label}] detached process exited pid=${pid || "?"} code=${code} signal=${signal || ""}`);
-    });
+    watchChildEnd(daemon, { label: `[${label}]`, logger: this.logger, onEnd: ({ code, signal, error }) => {
+      this.lastSpawnState = { ...this.lastSpawnState, exitCode: code, signal, error };
+    } });
     daemon.unref();
     this.logger.log(`[${label}] starting new detached pid=${pid}`);
     return pid;

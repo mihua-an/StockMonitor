@@ -93,12 +93,15 @@ function sameRecords(held, events) {
   return held.every((record, index) => record?.event_id === events[index]?.event_id && record?.revision === events[index]?.revision);
 }
 
+/** 歷史事件 at the replay's time: every product's recorded ones, and the replayed product's as Rust B recomputes them --
+ * its recorded ones too while B is still computing (it holds none then, which is not a day without events). */
 export function replayEventRows() {
   const recorded = recordedEventsAtReplayTime();
-  const live = historyPage.engine?.active ? historyPage.engine : null;
+  const live = historyPage.engine?.active && !historyPage.engine.computing ? historyPage.engine : null;
   if (!live) return recorded;
   const code = String(live.code || historyState.selectedCode || "").trim().toUpperCase();
   const events = live.state()?.events;
+  if (!Array.isArray(events)) return recorded;   // nothing of B's has come yet
   if (replayRows?.recorded !== recorded || replayRows.code !== code || !sameRecords(replayRows.events, events)) {
     const derived = normalizeHistoryEvents(events || []);
     const rows = [...recorded.filter((event) => String(event?.code || "").trim().toUpperCase() !== code), ...derived]

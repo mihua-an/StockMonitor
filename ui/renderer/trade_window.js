@@ -1,7 +1,7 @@
 // First: every later warning and error is recorded as text (js/core/console_relay.js).
 import "./js/core/console_relay.js";
 import { apiJsonPost, apiPost } from "./js/core/api.js";
-import { userFacingMessage } from "./js/core/user_action.js";
+import { userFacingMessage, withReason } from "./js/core/user_action.js";
 import { TradeEditor } from "./js/features/account/trade_editor_form.js";
 import { accountSyncDeadlineMs } from "./js/features/account/account_sync_deadline.js";
 
@@ -62,15 +62,15 @@ async function submitAddTrade(body) {
     submissionUncertain = Boolean(result?.uncertain);
     throw Object.assign(new Error(result?.error || "Google Form submit failed"), {
       userMessage: submissionUncertain
-        ? (UNCERTAIN_MESSAGES[result?.reason] || UNCERTAIN_MESSAGES.TRANSPORT)
-        : result?.reason === "NOT_CONFIGURED" ? result.error : "Google Form 送出失敗，請稍後再試",
+        ? withReason(UNCERTAIN_MESSAGES[result?.reason] || UNCERTAIN_MESSAGES.TRANSPORT, result?.error)
+        : result?.reason === "NOT_CONFIGURED" ? result.error : withReason("Google Form 送出失敗，請稍後再試", result?.error),
     });
   }
   editor.reset({ preserveDateMarket: true, action: currentPayload.action });
   setMessage("已送出，可繼續輸入下一筆（帳務背景同步中）");
   syncAfterAdd().then(() => setMessage("交易已送出，帳務同步完成")).catch((error) => {
     console.warn("[syncing the account after adding a trade] failed", error);
-    return setMessage("交易已送出，但背景同步失敗；請到帳務頁重新同步，勿重送交易", true);
+    return setMessage(withReason("交易已送出，但背景同步失敗；請到帳務頁重新同步，勿重送交易", error), true);
   });
   editor.focusFirst("Action");
 }

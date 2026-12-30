@@ -168,8 +168,14 @@ async function checks() {
   if (items()[0].querySelector("[data-spot]").classList.contains("is-active")) fail("this window's unsaved switch stays");
 
   // ---- 富途
+  const pressed = () => [...document.querySelectorAll('[data-watch-source][aria-pressed="true"]')].map((button) => button.dataset.watchSource).join();
+  if (pressed() !== "shioaji") fail(`永豐 is the pressed choice: ${pressed()}`);
   document.querySelector('[data-watch-source="futu"]').click();
+  if (pressed() !== "futu") fail(`富途 is the pressed choice: ${pressed()}`);
   if ($("futuMarketRow").hidden || items().length !== 1 || items()[0].querySelector('[data-futures="on"]')) fail("富途: its pages, its market filter, no 期貨");
+  if (items()[0].querySelector("[data-spot]").textContent !== "訂閱") fail("a Futu product's switch is 訂閱");
+  const futuHeads = [...document.querySelectorAll("#watchPageItems .watch-row-head .watch-cell-center")].map((n) => n.textContent).join(",");
+  if (futuHeads !== ",訂閱") fail(`the 富途 switch columns: ${futuHeads}`);
   // A new install before OpenD first connected: the catalog lists no Futu product, and a search says why (user 11-12).
   $("watchPageSearchInput").value = "AAPL";
   $("watchPageSearchInput").dispatchEvent(new Event("input"));
@@ -197,6 +203,10 @@ app.whenReady().then(async () => {
       fs.mkdirSync(shots, { recursive: true });
       await new Promise((resolve) => setTimeout(resolve, 600));
       await capture(win, shots, "watch-window");
+      await win.webContents.executeJavaScript(`document.querySelector('[data-watch-source="futu"]').click()`);
+      await new Promise((resolve) => setTimeout(resolve, 500));
+      await capture(win, shots, "watch-window-futu");
+      await win.webContents.executeJavaScript(`document.querySelector('[data-watch-source="shioaji"]').click()`);
       await win.webContents.executeJavaScript(`window.__reduce = true; document.querySelector('[data-futures="on"]').click()`);
       await new Promise((resolve) => setTimeout(resolve, 400));
       await capture(win, shots, "watch-window-futures");

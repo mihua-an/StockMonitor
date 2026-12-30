@@ -30,7 +30,8 @@ class Resources:
         service = c.lazy("actual_account")
         app.include_router(create_actual_account_router(service, c.gas_bridge(),
                                                         c.lazy("actual_account.sync_service", lambda: service.sync_service),
-                                                        c.lazy("actual_account.report_publisher", lambda: service.report_publisher)))
+                                                        c.lazy("actual_account.report_publisher", lambda: service.report_publisher),
+                                                        c.lazy("actual_account.daytrade_review", lambda: c.daytrade_review("actual_account"))))
         # Only a feed that exists has streams to close: never build the account service on the way out.
         self.host.stream_closers.append(lambda: c.built_component("actual_account") and service.positions_feed.close())
 
@@ -54,6 +55,9 @@ class Resources:
         if scheduler is not None and callable(getattr(scheduler, "stop", None)):
             scheduler.stop()
             receipt["gas_bridge"] = "stopped"
+        bars = self.components.peek("trade_day_bars")
+        if bars is not None:
+            bars.stop()
         service = self.components.peek("actual_account")
         if service is not None:
             service.positions_feed.close()

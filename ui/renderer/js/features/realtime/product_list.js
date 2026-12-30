@@ -5,6 +5,7 @@ import { buildCellRow, patchCellRow } from "../../core/cell_patch.js";
 import { enableCompleteRowDataGridScroll } from "../../core/data_grid.js";
 import { renderPanelTabs } from "../../core/panel_tabs.js";
 import { componentUpdated } from "../../core/market_render_trace.js";
+import { failureReason } from "../../core/user_action.js";
 
 // Everything a tab strip binds -- its ResizeObserver, wheel/pointer listeners and the pending rAF -- per host, so the
 // owner's teardown ends all of it: disposeProductPageTabs(host).
@@ -271,7 +272,7 @@ export function productListShellMarkup({ ariaLabel = "商品頁", provider = "sh
     <div data-role="product-list-pages" data-provider="${source}" class="tab-list product-list-pages" role="tablist" aria-label="${escapeHtml(ariaLabel)}"></div>
     <div class="product-list-tools" data-role="product-list-tools">
       ${columnSettingsButtonHtml({ label: "設定商品列表欄位", attributes: `data-role="product-column-settings" data-provider="${source}"` })}
-      <button data-role="product-page-edit" data-provider="${source}" class="settings-icon-btn" type="button" aria-label="編輯商品頁">✎</button>
+      ${typeof globalThis.window?.desktopAPI?.openWatchPageEditor === "function" ? `<button data-role="product-page-edit" data-provider="${source}" class="settings-icon-btn" type="button" aria-label="編輯商品頁">✎</button>` : ""}
     </div>
   </div>
   <div class="table-wrap-plain product-list-table-wrap">
@@ -281,6 +282,29 @@ export function productListShellMarkup({ ariaLabel = "商品頁", provider = "sh
     </table>
   </div>
   <div data-role="product-list-cards" class="product-list-cards" role="listbox" aria-label="${escapeHtml(ariaLabel)}"></div></div>`;
+}
+
+// A list's pages in the order both its tabs and its narrow menu show them.
+function orderedProductPages({ systemPages = [], overview = null, pages = [] } = {}) {
+  return [...(Array.isArray(systemPages) ? systemPages : []), overview, ...(Array.isArray(pages) ? pages : [])].filter(Boolean);
+}
+const pageKeyOf = (page) => String(page?.id || "");
+const pageLabelOf = (page) => String(page?.name || page?.id || "");
+const pageCountOf = (page) => Number(page?.count ?? page?.codes?.length ?? page?.items?.length ?? 0);
+const pagesErrorText = (loadError) => `自訂商品頁讀取失敗：${failureReason(loadError)}`;
+
+/** The same pages as the slot tab's menu (tabbed_component_host.js), for a list drawn as cards: no room for its tabs. */
+export function productPageMenu({ activePageId = "overview", onSelect = null, loadError = "", ...lists } = {}) {
+  const pages = orderedProductPages(lists);
+  const current = String(activePageId || "overview");
+  return {
+    label: pageLabelOf(pages.find((page) => pageKeyOf(page) === current)),
+    current,
+    options: pages.map((page) => ({ key: pageKeyOf(page), label: pageLabelOf(page), count: pageCountOf(page) })),
+    ariaLabel: "商品頁",
+    notice: loadError ? pagesErrorText(loadError) : "",
+    onSelect,
+  };
 }
 
 /** Shared 商品頁 tab renderer. Broker adapters only supply pages and events. */
@@ -295,13 +319,12 @@ export function renderProductPageTabs(host, {
     host.replaceChildren(content);
   }
   enableSharedProductPageWheelSnap(host, content);
-  const tabs = [...(Array.isArray(systemPages) ? systemPages : []), overview, ...(Array.isArray(pages) ? pages : [])].filter(Boolean);
   renderPanelTabs(content, {
-    tabs,
+    tabs: orderedProductPages({ systemPages, overview, pages }),
     activeKey: String(activePageId || "overview"),
-    keyOf: (page) => String(page?.id || ""),
-    labelOf: (page) => page?.name || page?.id || "",
-    countOf: (page) => Number(page?.count ?? page?.codes?.length ?? page?.items?.length ?? 0),
+    keyOf: pageKeyOf,
+    labelOf: pageLabelOf,
+    countOf: pageCountOf,
     onSelect: (key) => onSelect?.(String(key || "")),
     scrollActive: false,
   });
@@ -311,9 +334,10 @@ export function renderProductPageTabs(host, {
     if (!notice) {
       notice = document.createElement("span");
       notice.className = "product-list-pages-error";
-      notice.textContent = "自訂商品頁讀取失敗";
       host.appendChild(notice);
     }
+    const text = pagesErrorText(loadError);
+    if (notice.textContent !== text) notice.textContent = text;
   } else notice?.remove();
   ensureProductPageScrollRail(host, content);
 }

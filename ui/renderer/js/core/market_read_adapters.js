@@ -43,7 +43,7 @@ export function futuTrendPoints(rows = []) {
   return (Array.isArray(rows) ? rows : []).map((row) => {
     const volume = number(row.volume);
     if (volume !== null && volume >= 0) cumulativeVolume += volume;
-    return { timestamp: first(row, ["time", "data_time", "timestamp"]), time: first(row, ["time", "data_time", "timestamp"]),
+    return { minute: number(row.minute), timestamp: first(row, ["time", "data_time", "timestamp"]), time: first(row, ["time", "data_time", "timestamp"]),
       price: number(first(row, ["cur_price", "close", "price"])), average_price: number(row.avg_price ?? row.average_price),
       minute_volume: volume, minute_turnover: number(row.turnover ?? row.trade_turnover),
       total_volume: number(row.total_volume) ?? (volume !== null ? cumulativeVolume : null) };

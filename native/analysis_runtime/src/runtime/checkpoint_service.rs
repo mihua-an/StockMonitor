@@ -65,12 +65,13 @@ impl CheckpointWriter {
         Self { slot, worker: Some(worker), outcome }
     }
 
-    /// Hand a captured state to the writer; false when the previous one is still being written (that round is
-    /// skipped, the next interval takes a newer state) or the writer has stopped.
+    /// Hand a captured state to the writer: written next, after the one being written (a rollover checkpoints at once,
+    /// whatever the interval's own write is doing). False when one is already waiting -- the writer is a whole
+    /// checkpoint behind -- or the writer has stopped.
     pub(crate) fn submit(&self, body: persist::Body, dir: &Path, capture_us: u64) -> bool {
         let (lock, cv) = &*self.slot;
         let mut state = lock.lock().unwrap();
-        if state.closed || state.busy || state.pending.is_some() {
+        if state.closed || state.pending.is_some() {
             return false;
         }
         state.pending = Some((body, dir.to_path_buf(), capture_us, false));

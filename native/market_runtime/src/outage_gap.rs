@@ -23,7 +23,7 @@ use std::collections::BTreeMap;
 use serde_json::{json, Value};
 
 use crate::event::InstrumentKey;
-use crate::evidence::{Ledger, LossReport, PartitionId, CAUSE_OUTAGE};
+use crate::evidence::{LastTradingDay, Ledger, LossReport, PartitionId, CAUSE_OUTAGE};
 use crate::late_join::FirstPrint;
 use crate::state::GapStart;
 
@@ -148,12 +148,12 @@ impl OutageGaps {
         }
     }
 
-    /// Gaps still waiting for a print whose partition's trading is over: they end at its close.
-    pub fn due(&mut self, ledger: &Ledger, now_ns: i64) {
+    /// Gaps still waiting for a print whose code's trading in the partition is over: they end at its close.
+    pub fn due(&mut self, ledger: &Ledger, last_trading_day: LastTradingDay<'_>, now_ns: i64) {
         let mut index = 0;
         while index < self.confirmed.len() {
             let gap = &self.confirmed[index];
-            if ledger.trades_after(&gap.id, now_ns) {
+            if ledger.trades_after(&gap.id, last_trading_day(&gap.id, &gap.key.code), now_ns) {
                 index += 1;
             } else {
                 let gap = self.confirmed.remove(index);
@@ -219,7 +219,7 @@ mod tests {
         let mut ledger = Ledger::default();
         ledger.fold(&trade(code, taipei(9, 0), 10.0, 10.0), true);
         let template = trade(code, taipei(9, 0), 0.0, 0.0);
-        for record in ledger.loss_records("shioaji", &report(code, from_ns, to_ns), &|_| true, &template) {
+        for record in ledger.loss_records("shioaji", &report(code, from_ns, to_ns), &|_| true, &|_, _| false, &template) {
             ledger.fold(&record, true);
         }
         ledger
@@ -266,7 +266,7 @@ mod tests {
         let mut ledger = ledger_with_outage("2330", down, up);
         let template = trade("2603", taipei(9, 0), 0.0, 0.0);
         ledger.fold(&trade("2603", taipei(9, 0), 10.0, 10.0), true);
-        for record in ledger.loss_records("shioaji", &report("2603", down, up), &|_| true, &template) {
+        for record in ledger.loss_records("shioaji", &report("2603", down, up), &|_| true, &|_, _| false, &template) {
             ledger.fold(&record, true);
         }
         let mut gaps = OutageGaps::default();
@@ -280,9 +280,9 @@ mod tests {
         assert_eq!(answered.len(), 1);
         assert_eq!(answered[0]["code"], "2330");
         assert_eq!(answered[0]["next_total_before"], 1299.0);
-        gaps.due(&ledger, taipei(13, 25));
+        gaps.due(&ledger, &|_, _| false, taipei(13, 25));
         assert!(gaps.take("shioaji").is_empty(), "13:33 and 14:30 still print");
-        gaps.due(&ledger, taipei(14, 40));
+        gaps.due(&ledger, &|_, _| false, taipei(14, 40));
         let answered = gaps.take("shioaji");
         assert_eq!(answered.len(), 1);
         assert_eq!(answered[0]["code"], "2603");

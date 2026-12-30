@@ -9,6 +9,11 @@
 //! a full reconcile against what B holds is requested. Written dates are fsynced every `SYNC_EVERY` (power loss loses
 //! at most that much; a crash of B alone loses nothing, the OS has the bytes).
 //!
+//! What the model said is said once, when an event triggers live: a rebuild from the durable stream recomputes the event
+//! without it. A record that names no `model_predictions` therefore takes the ones the file holds for its event
+//! (`recall`), before it is compared, written or published -- so a rebuild neither writes the day a second time nor
+//! hides what the model said.
+//!
 //! A date is settled only once nothing of it is pending AND what was written is fsynced: only then is
 //! its gap cleared, its reconciled records counted as `repaired`, and its remediation recorded as succeeded. A
 //! failed fsync keeps the date for the next tick with its error; a reconcile whose rewrite fails again is neither
@@ -47,11 +52,29 @@ pub enum Reconcile {
     AfterDrop,
 }
 
+const PREDICTIONS: &str = "model_predictions";
+
+/// What the file holds of one event: the digest of its newest record, and the model's predictions any record of it named.
+#[derive(Debug, Default)]
+struct Held {
+    digest: u64,
+    predictions: Option<Value>,
+}
+
+impl Held {
+    fn take(&mut self, digest: u64, record: &Value) {
+        self.digest = digest;
+        if let Some(said) = record.get(PREDICTIONS).filter(|p| !p.is_null()) {
+            self.predictions = Some(said.clone());
+        }
+    }
+}
+
 #[derive(Debug, Default)]
 pub struct Archive {
     dir: Option<PathBuf>,
-    /// date -> event_id -> digest of the newest revision the file holds.
-    index: HashMap<String, HashMap<String, u64>>,
+    /// date -> event_id -> what the file holds of it.
+    index: HashMap<String, HashMap<String, Held>>,
     /// date -> lines not on disk yet (a failed write), retried first.
     pending: BTreeMap<String, String>,
     /// dates written since the last fsync.
@@ -117,14 +140,14 @@ impl Archive {
             eprintln!("event archive {message}");
             self.note_problem(date, "torn_tail", &message);
         }
-        let mut ids = HashMap::new();
+        let mut ids: HashMap<String, Held> = HashMap::new();
         for (number, line) in bytes[..whole].split(|b| *b == b'\n').enumerate() {
             if line.is_empty() {
                 continue;
             }
             let record: Value = serde_json::from_slice(line).map_err(|e| format!("{} line {}: {e}", path.display(), number + 1))?;
             let id = record["event_id"].as_str().ok_or_else(|| format!("{} line {}: no event_id", path.display(), number + 1))?;
-            ids.insert(id.to_string(), digest(&record.to_string()));
+            ids.entry(id.to_string()).or_default().take(digest(&record.to_string()), &record);
         }
         self.index.insert(date.to_string(), ids);
         Ok(())
@@ -137,6 +160,21 @@ impl Archive {
         std::fs::OpenOptions::new().create(true).append(true).open(path)?.write_all(text.as_bytes())
     }
 
+    /// Give a record that names no predictions the ones the file holds for its event (see the module doc). A date whose
+    /// index cannot be read gives none; the append that follows says so.
+    pub fn recall(&mut self, record: &mut Value) {
+        if self.dir.is_none() || record.get(PREDICTIONS).is_some_and(|p| !p.is_null()) {
+            return;
+        }
+        let (Some(date), Some(id)) = (record["trading_date"].as_str(), record["event_id"].as_str()) else { return };
+        if parse_calendar_date(date).is_none() || self.load_index(date).is_err() {
+            return; // not an error: append_by_date records an index that cannot be read
+        }
+        if let Some(said) = self.index.get(date).and_then(|ids| ids.get(id)).and_then(|held| held.predictions.clone()) {
+            record[PREDICTIONS] = said;
+        }
+    }
+
     /// Append the records the file does not hold yet. Returns how many were (or are pending to be) written.
     pub fn append<'a>(&mut self, records: impl IntoIterator<Item = &'a Value>) -> usize {
         self.append_by_date(records).values().sum()
@@ -147,15 +185,17 @@ impl Archive {
         if self.dir.is_none() {
             return counts;
         }
-        let mut by_date: BTreeMap<String, Vec<(String, u64, String)>> = BTreeMap::new();
+        let mut by_date: BTreeMap<String, Vec<(String, Value)>> = BTreeMap::new();
         for record in records {
             let date = record["trading_date"].as_str().unwrap_or("").to_string();
             let Some(id) = record["event_id"].as_str() else { continue };
             if parse_calendar_date(&date).is_none() {
                 continue;
             }
-            let text = record.to_string();
-            by_date.entry(date).or_default().push((id.to_string(), digest(&text), text));
+            let id = id.to_string();
+            let mut record = record.clone();
+            self.recall(&mut record);
+            by_date.entry(date).or_default().push((id, record));
         }
         for (date, rows) in by_date {
             let mut count = 0;
@@ -172,12 +212,14 @@ impl Archive {
             }
             let known = self.index.get_mut(&date).expect("loaded");
             let mut text = String::new();
-            for (id, hash, line) in rows {
-                if known.get(&id) == Some(&hash) {
+            for (id, record) in rows {
+                let line = record.to_string();
+                let hash = digest(&line);
+                if known.get(&id).is_some_and(|held| held.digest == hash) {
                     self.skipped_same += 1;
                     continue;
                 }
-                known.insert(id, hash);
+                known.entry(id).or_default().take(hash, &record);
                 text.push_str(&line);
                 text.push('\n');
                 count += 1;
@@ -406,6 +448,30 @@ mod tests {
         assert_eq!(b.repaired, 0, "not repaired before it is fsynced");
         b.tick();
         assert_eq!(b.repaired, 1);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_rebuild_without_the_model_keeps_what_the_model_said_and_writes_nothing_again() {
+        let d = dir("predictions");
+        let live = |revision: u64| {
+            let mut record = event("e1", revision);
+            record["model_predictions"] = json!({"5m_up": {"probability": 0.61}});
+            record
+        };
+        let mut a = Archive::new(d.clone());
+        assert_eq!(a.append([&live(1)]), 1);
+        // A new process rebuilds the day from the durable stream: the same event, no model.
+        let mut b = Archive::new(d.clone());
+        assert_eq!(b.append([&event("e1", 1)]), 0, "the same event is not written a second time");
+        let mut shown = event("e1", 1);
+        b.recall(&mut shown);
+        assert_eq!(shown, live(1), "and is published with what the model said");
+        assert_eq!(b.append([&event("e1", 2)]), 1, "a new revision is written");
+        assert_eq!(read_newest(&d.join("2026-10-06.jsonl"))["e1"], live(2), "with the predictions of its trigger");
+        let mut unknown = event("e9", 1);
+        b.recall(&mut unknown);
+        assert_eq!(unknown, event("e9", 1), "an event the model said nothing of stays without");
         let _ = std::fs::remove_dir_all(&d);
     }
 

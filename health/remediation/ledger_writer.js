@@ -164,11 +164,6 @@ class LedgerWriter {
       throw error;
     }
   }
-
-  stop() {
-    this.stopped = true;
-    clearTimeout(this.retryTimer);
-  }
 }
 
 module.exports = { LedgerWriter, ROTATE_BYTES, MAX_QUEUE_LINES, listDir };

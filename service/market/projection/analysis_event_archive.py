@@ -43,19 +43,23 @@ class AnalysisEventArchive:
         self._lock = threading.Lock()
         # Each day's counts by its file's signature: a past day is parsed for them once.
         self._counts: dict[str, tuple[tuple[int, int], dict[str, int]]] = {}
+        # Each day's model records (model_records) by its file's signature.
+        self._model_days: dict[tuple[Path, frozenset[str]], tuple[tuple[int, int], list[tuple[str, int, dict[str, float]]]]] = {}
         # The damage last recorded for each file, by its signature: the event list and the counts parse the same file,
         # and a damaged line is recorded once per version of it, by whichever reads it first.
         self._damage_recorded: dict[Path, tuple[tuple[int, int], int]] = {}
 
     def _newest_revisions(self, path: Path, stat: os.stat_result,
-                          keep: Callable[[dict[str, Any]], Any]) -> tuple[dict[str, tuple[int, int, Any]], int]:
+                          keep: Callable[[dict[str, Any]], Any], codes: frozenset[str] | None = None) -> tuple[dict[str, tuple[int, int, Any]], int]:
         """Every event's newest revision in a day's file -- event_id -> (revision, line number, keep(record)) -- and how
         many lines were damaged (not JSON, not an object, no event_id). The line number is that of the kept revision: a
         later revision of an older event is as new as its line. A last line without its newline is one B is still
         writing while the file is fresh (not read yet); in a file untouched for longer it is a write that never
-        finished, and counts as damage."""
+        finished, and counts as damage. `codes`: only these products' lines are decoded (and only theirs can be found
+        damaged here); the damage of the whole file is recorded by the reads of all of it."""
         newest: dict[str, tuple[int, int, Any]] = {}
         damage: list[tuple[str, Exception]] = []
+        marks = None if codes is None else tuple(f'"code":"{code}"' for code in codes)
         line_number = 0
         with path.open("r", encoding="utf-8") as handle:
             for line in handle:
@@ -66,6 +70,8 @@ class AnalysisEventArchive:
                 if not line.strip():
                     continue
                 line_number += 1
+                if marks is not None and not any(mark in line for mark in marks):
+                    continue
                 try:
                     record = json.loads(line)
                 except ValueError as exc:
@@ -79,6 +85,8 @@ class AnalysisEventArchive:
                 held = newest.get(event_id)
                 if held is None or revision >= held[0]:
                     newest[event_id] = (revision, line_number, keep(record))
+        if codes is not None:
+            return newest, len(damage)
         recorded = ((stat.st_size, stat.st_mtime_ns), len(damage))
         with self._lock:
             first = self._damage_recorded.get(path) != recorded
@@ -149,6 +157,34 @@ class AnalysisEventArchive:
         shown = [(direction, code) for _revision, _line, (revoked, direction, code) in newest.values() if not revoked]
         return {"events": len(shown), "up": sum(d == "up" for d, _ in shown), "down": sum(d == "down" for d, _ in shown),
                 "codes": len({code for _, code in shown})}
+
+    def day_signature(self, date_text: str) -> tuple[int, int] | None:
+        """The state of a day's archive: another one once something was written to it. None: there is none."""
+        try:
+            stat = (self.root / f"{iso_trading_date(date_text)}.jsonl").stat()
+        except FileNotFoundError:  # not an error: no archive for that day
+            return None
+        return stat.st_size, stat.st_mtime_ns
+
+    def model_records(self, date_text: str, codes: frozenset[str]) -> list[tuple[str, int, dict[str, float]]]:
+        """What the model said of `codes` when each of their events of a day triggered: (code, minute, slot ->
+        probability). A day's archive holds every product's revisions, so only these products' lines are decoded."""
+        path = self.root / f"{iso_trading_date(date_text)}.jsonl"
+        try:
+            stat = path.stat()
+        except FileNotFoundError:  # not an error: no archive for that day
+            return []
+        key, signature = (path, codes), (stat.st_size, stat.st_mtime_ns)
+        held = self._model_days.get(key)
+        if held is None or held[0] != signature:
+            newest, _damaged = self._newest_revisions(path, stat, lambda record: (
+                str(record.get("code") or ""), record.get("trigger_minute"),
+                {slot: float(entry["probability"]) for slot, entry in (record.get("model_predictions") or {}).items()
+                 if isinstance(entry, dict) and entry.get("probability") is not None}), codes)
+            held = (signature, [(code, int(minute), slots) for _revision, _line, (code, minute, slots) in newest.values()
+                                if slots and minute is not None])
+            self._model_days[key] = held
+        return held[1]
 
     def read(self, date_text: str, limit: int | None = None) -> dict[str, Any]:
         """One trading day's events: all of them, or the newest `limit` for a view that shows only the latest (the live

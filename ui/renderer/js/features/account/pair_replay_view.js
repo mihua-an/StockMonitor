@@ -5,6 +5,7 @@
 // (pair_replay_session.js). It installs itself as the session's presenter when it loads.
 import { morphInto } from "../../core/dom_morph.js";
 import { ComponentHost } from "../../core/component_host.js";
+import { expandPickerHtml, markPicked } from "../../core/components/expand_picker.js";
 import { componentRegistry } from "../../core/component_registry.js";
 import { flowModeChoice, renderUnifiedBigOrderInOut } from "../../core/big_order_flow.js";
 import { normalizeRustTradeFlow } from "../../market_data/realtime_market_math.js";
@@ -12,7 +13,6 @@ import { displayQuote } from "../../core/auction_price.js";
 import { MarketPriceColorPolicy, TradeSideColorPolicy, signedValueClass } from "../../core/market_color_policy.js";
 import { $, escapeHtml, formatQuantity } from "../../core/utility.js";
 import { clockOfSecond, taipeiSecondOfDay } from "../history/timeline.js";
-import { profitClass } from "./account_format.js";
 import { actualAccountReplayState } from "./account_state.js";
 import {
   REPLAY_KBAR_MINUTES, REPLAY_MINUTES, replayBook, replayKBars, replayLevelText, replayMinuteBars, replayMinuteOf,
@@ -39,15 +39,6 @@ const K_PRICE_BOTTOM = 132, K_VOLUME_TOP = 146, K_VOLUME_BOTTOM = 188;
 const xOf = (minute) => minute / (REPLAY_MINUTES - 1) * W;
 const fixed = (value) => Number(value.toFixed(1));
 
-/** The row a replay opened from 個股數據 (`stockStats`) or 每日明細 (`pairs`) sits under (scrolled to after it opens);
- * 當沖分析's origins are daytrade_replay_host.js's own. */
-export function actualReplayRowSelector(pairId, origin) {
-  const escaped = CSS.escape(String(pairId ?? ""));
-  if (origin === "stockStats") return `tr[data-stock-replay-id="${escaped}"]`;
-  if (origin === "pairs") return `.account-pair-detail-row [data-pair-id="${escaped}"]`;
-  throw new Error(`no replay row selector for origin ${origin}`);
-}
-
 // ---------------------------------------------------------------------------------------------------- the panel
 
 const AXIS_HTML = `<div class="pair-replay-axis"><span>09:00</span><span>11:15</span><span>13:30</span></div>`;
@@ -73,15 +64,14 @@ function playBarHtml() {
 
 /** The panel under the pair's row: the six cards' frames (their contents are each frame's) and the play bar. */
 export function replayPanelHtml(pair) {
-  const minutes = actualAccountReplayState.kbarMinutes;
-  const switches = REPLAY_KBAR_MINUTES.map((size) => `<button type="button" class="pill-switch-btn${size === minutes ? " active" : ""}" data-replay-kbar="${size}" aria-pressed="${size === minutes}">${size}分</button>`).join("");
+  const sizes = expandPickerHtml({ options: REPLAY_KBAR_MINUTES.map((size) => [size, `${size}分`]), current: actualAccountReplayState.kbarMinutes }, "data-replay-kbar");
   const plot = (slot, extra = "") => `<div class="pair-replay-plot${extra}" data-replay-${slot}></div>${AXIS_HTML}`;
   const cards = [
     cardHtml("走勢資訊", `<span class="pair-replay-legend" data-replay-legend></span>`, plot("overlay")),
     cardHtml("買賣報價", `<span class="pair-replay-quote" data-replay-quote></span>`,
       `<div class="pair-replay-book-host" data-replay-book></div><div class="pair-replay-position" data-replay-position></div>`),
     cardHtml("成交明細", `<span class="pair-replay-volume">總量 <b data-replay-volume>--</b> 張</span>`, `<div class="pair-replay-tape" data-replay-tape></div>`),
-    cardHtml("技術分析", `<span class="pill-switch expand-picker" role="group">${switches}</span>`,
+    cardHtml("技術分析", sizes,
       `<div class="pair-replay-ohlc" data-replay-ohlc></div><div class="pair-replay-plot is-probe" data-replay-kplot><div class="pair-replay-kline" data-replay-kline></div><span class="pair-replay-hover" data-replay-khover hidden></span></div>${AXIS_HTML}`),
     cardHtml("價量", "", `<div class="pair-replay-fill" data-replay-price-flow></div>`),
     cardHtml("大單流向", "", `<div class="pair-replay-fill"><div class="trade-flow"><div class="big-order-content" data-replay-flow></div></div></div>`),
@@ -98,8 +88,14 @@ function holdRectHtml(span) {
   return `<rect class="pair-replay-hold" x="${fixed(from)}" y="0" width="${fixed(Math.max(2, xOf(span.exitMinute) - from))}" height="${H}"/>`;
 }
 
+/** 買 / 賣 beside its line, on the side with more room. */
 function tradeMarkHtml(minute, buy) {
-  return `<span class="pair-replay-mark ${buy ? "is-buy" : "is-sell"}" style="left:${(minute / (REPLAY_MINUTES - 1) * 100).toFixed(2)}%">${buy ? "買" : "賣"}</span>`;
+  return `<span class="pair-replay-mark ${buy ? "is-buy" : "is-sell"}${minute > REPLAY_MINUTES / 2 ? " is-before" : ""}" style="left:${(minute / (REPLAY_MINUTES - 1) * 100).toFixed(2)}%">${buy ? "買" : "賣"}</span>`;
+}
+
+function tradeLineHtml(minute, buy) {
+  const x = fixed(xOf(minute));
+  return `<line class="pair-replay-deal ${buy ? "is-buy" : "is-sell"}" x1="${x}" x2="${x}" y1="0" y2="${H}"/>`;
 }
 
 function cursorHtml(minute) {
@@ -131,7 +127,7 @@ function renderOverlay(panel, frame) {
       + polylineOf(line.pct, y, "is-stock-down").replace("<polyline", '<polyline clip-path="url(#pairReplayBelow)"')
     : polylineOf(line.pct, y, `is-${line.key}`))).join("");
   morphInto(panel.querySelector("[data-replay-overlay]"),
-    svg(`${clips}${holdRectHtml(span)}<line class="pair-replay-ref" x1="0" x2="${W}" y1="${zero}" y2="${zero}"/>${cursorHtml(minute)}${lines}`)
+    svg(`${clips}${holdRectHtml(span)}<line class="pair-replay-ref" x1="0" x2="${W}" y1="${zero}" y2="${zero}"/>${tradeLineHtml(span.entryMinute, span.long)}${tradeLineHtml(span.exitMinute, !span.long)}${cursorHtml(minute)}${lines}`)
     + tradeMarkHtml(span.entryMinute, span.long) + tradeMarkHtml(span.exitMinute, !span.long));
   // 股號 漲跌幅, 產業指數 漲跌幅 (使用者 11-03): short enough for a third of the panel. The stock has no colour dot
   // (its line is red / green by 昨收); 加權 is the faint line without a label.
@@ -152,14 +148,14 @@ function bookHtml(book) {
 }
 
 function positionHtml(pair, position) {
-  if (position.perShare === null) return `<span>${escapeHtml(position.state)}</span><span class="pair-replay-position-nums">–</span>`;
+  if (position.perShare === null) return `<span>${escapeHtml(position.state)}</span><span class="pair-replay-position-nums">--</span>`;
   const qty = Number(pair?.qty) || 0;
   const qtyText = qty % 1000 === 0 ? `${formatQuantity(qty / 1000)} 張` : `${formatQuantity(qty)} 股`;
   const pnl = position.pnl === null ? "--"
     : `${Math.abs(Math.round(position.pnl)).toLocaleString("zh-TW")}${position.roi === null ? "" : `(${Math.abs(position.roi * 100).toFixed(2)}%)`}`;
   return `<span>${escapeHtml(position.state)}</span><span class="pair-replay-position-nums"><span>${escapeHtml(qtyText)}</span>`
-    + `<span>價差 <span class="${profitClass(position.perShare)}">${Math.abs(position.perShare).toFixed(2)}</span></span>`
-    + `<b class="${profitClass(position.pnl)}">${escapeHtml(pnl)}</b></span>`;
+    + `<span>價差 <span class="${signedValueClass(position.perShare)}">${Math.abs(position.perShare).toFixed(2)}</span></span>`
+    + `<b class="${signedValueClass(position.pnl)}">${escapeHtml(pnl)}</b></span>`;
 }
 
 function quoteHtml(quote) {
@@ -380,18 +376,14 @@ export function bindPairReplayControls() {
       panel.querySelectorAll("[data-replay-speed]").forEach((item) => item.classList.toggle("is-active", item === button));
     });
   });
-  panel.querySelectorAll("[data-replay-kbar]").forEach((button) => {
-    button.addEventListener("click", () => {
-      const minutes = Number(button.dataset.replayKbar);
-      if (!REPLAY_KBAR_MINUTES.includes(minutes)) return;
-      state.kbarMinutes = minutes;
-      state.kbarHover = null;
-      panel.querySelectorAll("[data-replay-kbar]").forEach((item) => {
-        item.classList.toggle("active", item === button);
-        item.setAttribute("aria-pressed", String(item === button));
-      });
-      renderPairReplayFrame();
-    });
+  const sizes = panel.querySelector("[data-replay-kbar]");
+  sizes?.addEventListener("click", (event) => {
+    const minutes = Number(event.target.closest("[data-pick]")?.dataset.pick);
+    if (!REPLAY_KBAR_MINUTES.includes(minutes)) return;
+    state.kbarMinutes = minutes;
+    state.kbarHover = null;
+    markPicked(sizes, minutes);
+    renderPairReplayFrame();
   });
   // 大單流向's 累計／分時: the buttons are redrawn with the view, so the click is taken on the card.
   panel.querySelector("[data-replay-flow]")?.addEventListener("click", (event) => {

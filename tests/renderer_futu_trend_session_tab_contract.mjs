@@ -115,6 +115,18 @@ for (const chosen of ['overnight', 'day']) {
   assert.equal(component.activeSession, 'overnight');
 }
 
+// 2c. No 昨收 from Futu: the chart is told there is none, never the first price of the day in its place.
+{
+  const component = new MoomooTrendComponent();
+  component.renderSessionControl = () => {};
+  component.updateSummary = () => {};
+  let shown = null;
+  component.sharedTrend = { update: (vm) => { shown = vm; } };
+  component.renderData({ items: [row(MONDAY, '09:30', 100), row(MONDAY, '09:31', 101)] }, 'CC.BTCUSD');
+  assert.equal(shown.points.length, 2);
+  assert.equal(shown.prevClose, null, 'no 昨收 is no 昨收');
+}
+
 // 3b. 日盤 holds 盤前 + 盤中 + 盤後; 夜盤 only the night. A tab saved before 10-16 (盤前) opens as 日盤.
 {
   const { component, select } = harness(MONDAY_EVENING);

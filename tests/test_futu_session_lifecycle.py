@@ -3,6 +3,7 @@ exchange time), per-session completeness as it judged it, bounded retry, previou
 ordering, single intent owner. Market Runtime's records are written here by tests/market_runtime_evidence_fake.py."""
 from __future__ import annotations
 
+import io
 import json
 from datetime import datetime, timezone
 from types import SimpleNamespace
@@ -269,6 +270,57 @@ def test_intents_are_decided_by_this_owner_and_only_when_sealed(tmp_path):
     assert len(submitted) == 1 and ml.drain_intents("futu", jobs_root=tmp_path / "jobs") == []
 
 
+def _terminal(tmp_path):
+    """09-08 sealed, its materialization abandoned after the last attempt (12-23 in the App)."""
+    coord, clock, sink, submitted, store = _coordinator(tmp_path, utc(2026, 9, 8, 15, 0))
+    feed(sink, "US", "2026-09-08")
+    clock.when = utc(2026, 9, 9, 6, 0)
+    coord.tick(force=True)
+    _finish(tmp_path, coord, "US", "2026-09-08", '{"ok": false, "status": "retryable", "error": "timed out"}')
+    coord.tick(force=True)
+    path = tmp_path / "jobs" / "ledger" / "futu.json"
+    records = json.loads(path.read_text(encoding="utf-8"))
+    records[coord._key("US", "2026-09-08").key_id].update(state=ml.FAILED_TERMINAL, attempts=ml.MAX_ATTEMPTS)
+    path.write_text(json.dumps(records), encoding="utf-8")
+    coord.tick(force=True)
+    assert len(submitted) == 1 and coord._sessions["US"]["2026-09-08"]["materialization"] == "failed"
+    return coord, sink, submitted
+
+
+def test_only_an_explicit_retry_intent_relaunches_a_terminal_session(tmp_path):
+    coord, _sink, submitted = _terminal(tmp_path)
+    jobs = tmp_path / "jobs"
+    ml.propose_intent("futu", "US", "2026-09-08", reason="a reader", jobs_root=jobs)
+    coord.tick(force=True)
+    assert len(submitted) == 1 and coord._ledger.status(coord._key("US", "2026-09-08"))["state"] == ml.FAILED_TERMINAL
+    ml.propose_intent("futu", "US", "2026-09-08", reason="operator retry", retry_terminal=True, jobs_root=jobs)
+    coord.tick(force=True)
+    record = coord._ledger.status(coord._key("US", "2026-09-08"))
+    assert len(submitted) == 2 and record["state"] == ml.PENDING and record["attempts"] == 1
+    assert record["terminal_retries"][0]["reason"] == "operator retry"
+    assert coord._sessions["US"]["2026-09-08"]["materialization"] == "pending"
+    assert ml.drain_intents("futu", jobs_root=jobs) == []
+
+
+def test_a_retry_waits_for_market_runtime_and_is_refused_once_the_session_is_gone(tmp_path, monkeypatch):
+    """The retry reads the WAL: it is not lost while Market Runtime is unreachable, and opens no job over the stored
+    history once Market Runtime no longer holds the session."""
+    coord, sink, submitted = _terminal(tmp_path)
+    jobs = tmp_path / "jobs"
+    ml.propose_intent("futu", "US", "2026-09-08", reason="operator retry", retry_terminal=True, jobs_root=jobs)
+
+    def unreachable(*_args):
+        raise OSError("Market Runtime is down")
+
+    monkeypatch.setattr(coord._evidence, "seal", unreachable)
+    coord.tick(force=True)
+    assert len(submitted) == 1 and len(ml.drain_intents("futu", jobs_root=jobs)) == 1
+    monkeypatch.setattr(coord._evidence, "seal", lambda *_args: False)
+    coord.tick(force=True)
+    assert len(submitted) == 1 and ml.drain_intents("futu", jobs_root=jobs) == []
+    assert coord._ledger.status(coord._key("US", "2026-09-08"))["state"] == ml.FAILED_TERMINAL
+
+
 def test_a_start_takes_its_sessions_from_market_runtime_s_records_and_releases_retention(tmp_path):
     """9/29 records + empty lifecycle DB + offline OpenD must not hold the shared WAL forever."""
     sink = Sink(tmp_path / "evidence")
@@ -370,15 +422,15 @@ def test_crypto_is_never_sealed_or_materialized(tmp_path):
 
 
 def test_a_materialized_us_session_reads_no_history_in_the_provider(tmp_path, monkeypatch):
-    """The provider re-read a whole materialized US session (gigabytes of events.jsonl, in Python) to build 量變's
+    """The provider re-read a whole materialized US session (gigabytes of events, in Python) to build 量變's
     baseline: the Futu daemon stalled for seconds (its client lease heartbeat timed out). The baseline is the
     materialization's own output now (native/analysis_runtime/src/baseline_publish.rs); the lifecycle reads nothing."""
     import threading
 
-    from service.market.history import historical_store
+    from service.market.history import rust_historical_store_reader
 
     reads = []
-    monkeypatch.setattr(historical_store.HistoricalStore, "iter_events", lambda *a, **k: reads.append(a) or iter(()))
+    monkeypatch.setattr(rust_historical_store_reader, "open_events", lambda path: reads.append(path) or io.BytesIO())
     coord, clock, sink, submitted, _ = _coordinator(tmp_path, utc(2026, 10, 7, 15, 0))
     seen(sink, "US.TSM", "2026-10-07")
     feed(sink, "US", "2026-10-07")

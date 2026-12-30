@@ -6,6 +6,7 @@ import { stockTrendEventMarkersVisible } from "../event_markers.js";
 import { getTrendFooterHorizons } from "../trend_footer_horizons.js";
 import { productQuoteHeaderShell } from "./product_quote_header.js";
 import { directionGlyphHtml } from "./direction_glyph.js";
+import { escapeHtml } from "../utility.js";
 
 // A manual surface: the chart alone, for a page that draws into it (帳務's pair replay). The Futu 個股走勢
 // ("us-stock") is a complete surface of its own: the shared header with the Futu code box, the session buttons in the
@@ -38,7 +39,7 @@ export function shell(variant = "auto") {
  * The information rows under the chart belong to the VARIANT, not to the slot.
  *
  * 個股走勢 and 技術分析 (which wraps 個股走勢) share one order:
- *   prediction -- A分上漲 | A分下跌 | B分上漲 | B分下跌 (the two horizons chosen in settings)
+ *   prediction -- 波動 A up | A down | B up | B down (the two horizons chosen in settings)
  *   stock      -- 昨收 最高 漲幅 漲停 / 開盤 最低 振幅 跌停 (two lines of four), 個股走勢 and 期貨走勢 (the
  *                 contract's official limits, user 11-23)
  *   session    -- 昨收 最高 漲幅 / 開盤 最低 振幅 (two lines of three), 加權走勢 and 產業指數: no limit prices
@@ -92,12 +93,7 @@ export function sessionInfoTapeHtml() {
       </div>`;
 }
 
-function escapeText(value) {
-  const entities = { "&": "&amp;", "<": "&lt;", ">": "&gt;" };
-  return String(value ?? "").replace(/[&<>]/g, (ch) => entities[ch]).split("\"").join("&quot;").split("'").join("&#39;");
-}
-
-// The prediction row: four fixed cells, A分上漲 | A分下跌 | B分上漲 | B分下跌, each shown as its minutes and a trend glyph
+// The prediction row: four fixed cells, 波動 A up | A down | B up | B down, after one 波動 for the row, each shown as its minutes and a trend glyph
 // (components/direction_glyph.js). A and B are the two model horizons chosen in
 // settings (core/trend_footer_horizons.js). A cell whose horizon the symbol carries no prediction for shows "--"
 // rather than disappearing, so nothing shifts.
@@ -109,7 +105,8 @@ function predictionCellHtml(slot, direction, horizons = getTrendFooterHorizons()
 
 export function predictionTapeHtml() {
   const horizons = getTrendFooterHorizons();
-  return `<div class="trend-info-row trend-stock-metrics" data-secondary-row="prediction">
+  return `<div class="trend-info-row trend-stock-metrics trend-prediction-info" data-secondary-row="prediction">
+        <span>波動</span>
         ${predictionCellHtml(0, "up", horizons)}${predictionCellHtml(0, "down", horizons)}${predictionCellHtml(1, "up", horizons)}${predictionCellHtml(1, "down", horizons)}
       </div>`;
 }
@@ -120,9 +117,9 @@ export function eventMarkerToggleHtml(visible = stockTrendEventMarkersVisible(),
   role: roleName = "event-marker-toggle", label = "事件", wide = false,
 } = {}) {
   // `wide`: as wide as its row, the label at the start and the switch at the end (Workspace's dock tools).
-  return `<button type="button" data-role="${escapeText(roleName)}" class="trend-event-marker-toggle${wide ? " wide" : ""}${visible ? " active" : ""}" `
+  return `<button type="button" data-role="${escapeHtml(roleName)}" class="trend-event-marker-toggle${wide ? " wide" : ""}${visible ? " active" : ""}" `
     + `aria-pressed="${visible ? "true" : "false"}">`
-    + `<span class="trend-event-marker-toggle-label">${escapeText(label)}</span>`
+    + `<span class="trend-event-marker-toggle-label">${escapeHtml(label)}</span>`
     + `<span class="trend-event-marker-toggle-track" aria-hidden="true"><span class="trend-event-marker-toggle-thumb"></span></span></button>`;
 }
 

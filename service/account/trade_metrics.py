@@ -2,7 +2,7 @@
 total profit, what a trade put in and the 報酬率, the statistics of a set of trades (metric_summary), the 當沖
 entry-time and hold-time bands and their descriptions, a trade's weekday and how its clock text is read. Values are
 Decimal or None (no trades); each caller only names its fields and formats them (account_analytics_service.py for the
-desktop, mobile_api.py for the phone). The renderer keeps no copy: the 當沖分析 answer carries band_descriptions()."""
+desktop, mobile_api.py for the phone). The renderer keeps no copy: the 損益分布 answer carries band_descriptions()."""
 from __future__ import annotations
 
 from datetime import date
@@ -22,11 +22,38 @@ ENTRY_TIME_BANDS: tuple[tuple[str, int, int], ...] = (
 
 # 當沖 hold-time bands: label, the matrix's short column label, from minute (inclusive), to minute (exclusive; None =
 # no end).
-HOLD_TIME_BANDS: tuple[tuple[str, str, int, int | None], ...] = (
-    ("0~10分", "10分", 0, 10), ("10~20分", "20分", 10, 20), ("20~30分", "30分", 20, 30), ("30~40分", "40分", 30, 40),
-    ("40~50分", "50分", 40, 50), ("50~60分", "60分", 50, 60), ("1~2h", "1~2h", 60, 120), ("2~3h", "2~3h", 120, 180),
-    ("3~4h", "3~4h", 180, 240), ("4h+", "4h+", 240, None),
+HOLD_TIME_BANDS: tuple[tuple[str, int, int | None], ...] = (
+    ("0~10分", 0, 10), ("10~20分", 10, 20), ("20~30分", 20, 30), ("30~40分", 30, 40),
+    ("40~50分", 40, 50), ("50~60分", 50, 60), ("1~2h", 60, 120), ("2~3h", 120, 180),
+    ("3~4h", 180, 240), ("4h+", 240, None),
 )
+
+
+# 當沖 entry-price bands: over the first price, up to and including the second (None = no end).
+ENTRY_PRICE_BANDS: tuple[tuple[int, int | None], ...] = tuple((step * 50, step * 50 + 50) for step in range(10)) + ((500, None),)
+
+
+def entry_price_band_index(price: Decimal) -> int | None:
+    """The ENTRY_PRICE_BANDS index `price` falls in; None for a price that is not above zero."""
+    for index, (lower, upper) in enumerate(ENTRY_PRICE_BANDS):
+        if price > lower and (upper is None or price <= upper):
+            return index
+    return None
+
+
+def entry_price(direction: str, buy_price: Decimal, sell_price: Decimal) -> Decimal:
+    """The price a pair was entered at: its sell for a 空, its buy otherwise."""
+    return sell_price if direction == "空" else buy_price
+
+
+def breakeven_rate(payoff: Decimal | None) -> Decimal | None:
+    """損平勝率: the win rate a 盈虧比 of `payoff` breaks even at; None without one."""
+    return None if payoff is None else 1 / (1 + payoff)
+
+
+def required_payoff(rate: Decimal | None) -> Decimal | None:
+    """損平盈虧比: the 盈虧比 a win rate of `rate` breaks even at; None without a win."""
+    return (1 - rate) / rate if rate else None
 
 
 def clock_minute(text: Any) -> int | None:
@@ -43,6 +70,23 @@ def clock_minute(text: Any) -> int | None:
     return hour * 60 + minute
 
 
+def clock_second(text: Any) -> int | None:
+    """The second of the minute an HH:MM:SS clock text names; None when it names only the minute."""
+    parts = str(text or "").strip().split(":")
+    return int(parts[2]) if clock_minute(text) is not None and len(parts) == 3 and parts[2].isdigit() and int(parts[2]) < 60 else None
+
+
+def held_minutes(start: Any, end: Any) -> str:
+    """How long a 當沖 was held, in minutes as the ledger keeps it: with the seconds as a fraction when both clocks name
+    them ("21.7167"), else the whole minutes between the two."""
+    opened, closed = clock_minute(start), clock_minute(end)
+    if opened is None or closed is None:
+        return "0"
+    seconds = clock_second(start), clock_second(end)
+    held = Decimal(closed - opened) + (ZERO if None in seconds else Decimal(seconds[1] - seconds[0]) / 60)
+    return format(max(ZERO, held).quantize(Decimal("0.0001")).normalize(), "f")
+
+
 def entry_band(minute: int | None) -> str | None:
     """The ENTRY_TIME_BANDS label `minute` falls in, or None outside them."""
     if minute is None:
@@ -53,11 +97,11 @@ def entry_band(minute: int | None) -> str | None:
     return None
 
 
-def hold_band_index(minute: int | None) -> int | None:
+def hold_band_index(minute: float | None) -> int | None:
     """The HOLD_TIME_BANDS index `minute` falls in, or None."""
     if minute is None:
         return None
-    for index, (_label, _short, lower, upper) in enumerate(HOLD_TIME_BANDS):
+    for index, (_label, lower, upper) in enumerate(HOLD_TIME_BANDS):
         if minute >= lower and (upper is None or minute < upper):
             return index
     return None
@@ -70,10 +114,8 @@ def entry_band_index(minute: int | None) -> int | None:
 
 
 def band_descriptions() -> dict[str, list[dict[str, Any]]]:
-    """The 當沖 bands as the answers describe them to a screen: each band's label (the hold bands also the matrix's
-    short column label) and its from / to minute (to None = no end). Screens draw these and keep no copy."""
-    return {"hold": [{"label": label, "short_label": short, "from_minute": lower, "to_minute": upper}
-                     for label, short, lower, upper in HOLD_TIME_BANDS],
+    """The 當沖 bands as the answers describe them to a screen: each band's label and its from / to minute (to None = no end). Screens draw these and keep no copy."""
+    return {"hold": [{"label": label, "from_minute": lower, "to_minute": upper} for label, lower, upper in HOLD_TIME_BANDS],
             "entry": [{"label": label, "from_minute": lower, "to_minute": upper} for label, lower, upper in ENTRY_TIME_BANDS]}
 
 

@@ -2,7 +2,6 @@
 // 個股數據 / 每日明細 / 配對明細, user 11-01): every resting position is a row's top, and an open row's detail is a row
 // of its own -- one step down from an open row rests on its detail's top, the next on the next row.
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
 import { nearestRowStop, rowStopIndex, rowStopSettle, rowStopStep, rowStopTarget } from "../ui/renderer/js/core/row_metrics.js";
 
 // Rows 40 px high; the second row is open and its detail (300 px) is a row of its own: tops 0, 40, 80 (detail), 380.
@@ -40,9 +39,4 @@ assert.equal(rowStopSettle(tall, ranges, 233), 233, "a dragged scrollbar rests i
 assert.equal(rowStopSettle(tall, ranges, 500), 290, "outside it, the nearest stop");
 assert.equal(rowStopSettle(stops, [], 61), 80, "rows within the view still settle on a stop");
 
-// The three expandable account tables rest on rows; the trades table (rows of one height) keeps the row-unit grid.
-const html = readFileSync(new URL("../ui/renderer/pages/account.html", import.meta.url), "utf8");
-for (const wrap of ["account-stock-stats-table-wrap", "account-daily-table-wrap", "account-pair-table-wrap"]) {
-  assert.match(html, new RegExp(`${wrap}"[^>]*data-row-stops="1"`), wrap);
-}
 console.log("renderer row stops contract passed");

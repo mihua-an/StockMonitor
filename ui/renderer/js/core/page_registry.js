@@ -8,6 +8,8 @@ const PAGE_DEFINITIONS = Object.freeze({
   datacenter: { file: "./pages/data_center.html", loader: () => import("../pages/data_center.js") },
   // 帳務: one page for the actual ledger and the paper wallet (its tabs switch the ledger).
   account: { file: "./pages/account.html", loader: () => import("../pages/account.js") },
+  // 交易模擬 stands beside the page container, not in it (pages/simulator.js): it has no page file.
+  simulator: { loader: () => import("../pages/simulator.js") },
   settings: { file: "./pages/settings.html", loader: () => import("../pages/settings.js") },
 });
 

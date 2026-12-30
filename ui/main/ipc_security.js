@@ -1,6 +1,6 @@
 "use strict";
 
-const { channelRule, DETACHED_COMPONENT_IDS, PAGES } = require("./ipc_contract");
+const { channelRule, DETACHED_COMPONENT_IDS } = require("./ipc_contract");
 
 // Every renderer -> main event is checked against ipc_contract.js: the channel is listed, the sender is a live
 // window's main frame on a trusted page the channel allows, and the payload passes the channel's schema. Both
@@ -20,4 +20,4 @@ function createIpcAuthorizer({ trustedRendererPage, fromWebContents } = {}) {
   };
 }
 
-module.exports = { createIpcAuthorizer, DETACHED_COMPONENT_IDS, LIVE_VIEWER_PAGES: PAGES.LIVE_VIEWER };
+module.exports = { createIpcAuthorizer, DETACHED_COMPONENT_IDS };

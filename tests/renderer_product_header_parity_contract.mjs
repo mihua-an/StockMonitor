@@ -22,7 +22,7 @@ const panels = {
 
 for (const [panel, source] of Object.entries(panels)) {
   if (panel === "Futu 個股走勢") {
-    assert.match(source, /new TrendChartComponent\(\{manual:true,variant:"us-stock"\}\)/, `${panel} must mount the trend's us-stock surface`);
+    assert.match(source, /new TrendChartComponent\(\{manual:true,variant:"us-stock",/, `${panel} must mount the trend's us-stock surface`);
     continue;
   }
   assert.match(source, /productQuoteHeaderShell\(/, `${panel} must build its product row with the shared shell`);

@@ -54,7 +54,7 @@ const { createHealthBootstrap } = require("../ui/main/health_bootstrap.js");
     const again = createHealthBootstrap({ isPackaged: false, resourcesPath: "", uiMainDir: path.join(__dirname, "..", "ui", "main"),
       healthBaseUrl: `http://127.0.0.1:${port}`, env, logger: { log() {}, warn() {}, error: (line) => errors.push(line) } });
     // An attach whose start-all is refused every time fails -- it never reads an earlier boot's attempt as its own.
-    await assert.rejects(again.start(), /did not accept a start-all/);
+    await assert.rejects(again.start(), /did not accept a start-all .*: not accepted \(HTTP 503\)/);
     assert.equal(again.expectedStartupAttempt(), null, "a start-all that was not accepted names no attempt");
     assert.ok(errors.some((line) => line.includes("was not accepted (HTTP 503)")), errors.join("\n"));
 

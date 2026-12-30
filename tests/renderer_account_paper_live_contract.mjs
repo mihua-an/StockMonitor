@@ -81,12 +81,12 @@ const tick = () => new Promise((resolve) => setTimeout(resolve, 0));
 {
   const source = readFileSync(new URL("../ui/renderer/js/pages/account.js", import.meta.url), "utf8");
   assert.match(source, /followLedgerChanges\(\{\s*subscribe: \(listener\) => paperHoldings\.subscribe\(listener\)/);
-  const follow = source.slice(source.indexOf("function syncPaperLedgerFollow"), source.indexOf("function bindAccountModeTabs"));
+  const follow = source.slice(source.indexOf("function followPaperLedger"), source.indexOf("export function initAccountLedgerPage"));
   assert.match(follow, /isPaperWalletMode\(\)/);
-  assert.match(follow, /renderAccountViewContent\("holdings", true\)/, "the holdings table is patched by row (cell_patch)");
-  assert.doesNotMatch(follow, /renderDashboard|refreshAccountPage|showAccountView/, "a push does not rebuild or re-show the page");
-  assert.match(source.slice(source.indexOf("function applyAccountModeChrome")), /syncPaperLedgerFollow\(\)/);
-  assert.match(source.slice(source.indexOf("export function disposeAccountPage")), /stopPaperLedgerFollow\(\)/);
+  assert.match(follow, /account\.dashboard = dashboard;\s*draw\(\);/, "the page shown is written over in place");
+  assert.doesNotMatch(follow, /refreshPage|showView/, "a push does not rebuild or re-show the page");
+  assert.match(source.slice(source.indexOf("function useLedger"), source.indexOf("function selectLedger")), /followPaperLedger\(\)/);
+  assert.match(source.slice(source.indexOf("export function disposeAccountPage")), /stopPaperLedgerFollow\?\.\(\)/);
 }
 
 console.log("account paper live contract passed");

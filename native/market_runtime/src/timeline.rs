@@ -22,10 +22,6 @@ use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
-/// The blocks a timeline holds per instrument: Rust B's projection blocks and its model predictions (`signals`, the
-/// row Market Runtime merges as the live producer's).
-pub const BLOCKS: [&str; 6] = ["minutes", "windows", "day", "flow", "events", "signals"];
-
 /// One step of a recording: a recorded event (its index) or the market clock of a minute.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Step {

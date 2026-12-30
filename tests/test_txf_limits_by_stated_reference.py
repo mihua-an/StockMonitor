@@ -15,6 +15,7 @@ from unittest.mock import MagicMock
 from service.market.lifecycle.calendar import MarketSessionCalendar
 from service.market.shioaji import callback
 from service.market.shioaji import session as module
+from tests.support.shioaji_session import Clock, Sink, frozen
 
 SCALE = 10_000
 
@@ -25,45 +26,8 @@ def test_a_closures_daytime_is_not_a_trading_date():
     assert calendar.trading_date_for_timestamp(datetime(2026, 10, 9, 16, 0)) == (date(2026, 10, 12), "official_calendar")
 
 
-def _frozen(at: datetime):
-    class FrozenNow(datetime):
-        @classmethod
-        def now(cls, tz=None):
-            return at
-    return FrozenNow
-
-
-class Sink:
-    """The provider's queue to Market Runtime: `queued` says whether the queue takes an event, `verdict` what Market
-    Runtime answers it -- (True, None), (False, reason), or None for no answer yet (kept in `waiting`)."""
-
-    def __init__(self):
-        self.events, self.queued, self.verdict, self.waiting = [], True, (True, None), []
-
-    def publish(self, event):
-        return True                     # the market events (quotes): not what these tests look at
-
-    def publish_with_verdict(self, event, on_verdict):
-        if not self.queued:
-            return False
-        self.events.append(event)
-        if self.verdict is None:
-            self.waiting.append(on_verdict)
-        else:
-            on_verdict(*self.verdict)   # the sender may answer before publish returns
-        return True
-
-
-class Clock:
-    def __init__(self):
-        self.t = 1000.0
-
-    def monotonic(self):
-        return self.t
-
-
 def _broker(monkeypatch, at=datetime(2026, 11, 7, 3, 0), info=None):
-    monkeypatch.setattr(module, "datetime", _frozen(at))
+    monkeypatch.setattr(module, "datetime", frozen(at))
     clock = Clock()
     monkeypatch.setattr(module.time, "monotonic", clock.monotonic)
     sink = Sink()                           # Market Runtime accepts every event
@@ -95,13 +59,26 @@ def _ns(at: datetime) -> int:
     return int(at.timestamp() * 1_000_000_000)
 
 
+def test_the_matched_reference_goes_with_the_limits_so_the_day_session_has_it_before_its_first_real_quote(monkeypatch):
+    # 12-21 08:30-08:45: the day session held the limits (sent the night before) but no reference, so its 試撮 price
+    # had no 漲跌: only a real quote states the reference, and only to its own session.
+    broker, sink, _, _, _ = _broker(monkeypatch)
+    broker.note_txf_stated_reference(39652 * SCALE, _ns(datetime(2026, 11, 7, 2, 59)))
+    broker._refresh_txf_limits()
+    data = sink.events[0].data
+    assert data["reference_price"] == 39652 * SCALE
+    assert data["reference_source"] == callback.TXF_REFERENCE_SOURCE, "the one a quote states: not written twice"
+
+
 def test_the_nights_limits_are_published_for_its_trading_date_though_the_contract_is_dated_the_day_before(monkeypatch):
     broker, sink, reads, recovery, _ = _broker(monkeypatch)
     broker.note_txf_stated_reference(39652 * SCALE, _ns(datetime(2026, 11, 7, 2, 59)))
     broker._refresh_txf_limits()
     events = sink.events
     assert [(e.describes_trading_date, e.time_quality, e.event_type, e.data) for e in events] == [
-        ("2026-11-09", "backend_clock", "reference", {"limit_up": 43617 * SCALE, "limit_down": 35687 * SCALE})]
+        ("2026-11-09", "backend_clock", "reference", {
+            "reference_price": 39652 * SCALE, "reference_source": callback.TXF_REFERENCE_SOURCE,
+            "limit_up": 43617 * SCALE, "limit_down": 35687 * SCALE})]
     assert not {"trading_date", "session"} & set(events[0].as_dict()), "Market Runtime files it under both sessions"
     assert broker._txf_limits_summary()["state"] == "PUBLISHED"
     assert broker._txf_limits_summary()["contract"] == "TXFK6"
@@ -200,6 +177,23 @@ def test_limits_market_runtime_refused_are_not_published_and_are_sent_again(monk
     assert len(sink.events) == 2, "sent again"
     assert broker._txf_limits_summary()["state"] == "PUBLISHED"
     assert outcomes[-1] == ("succeeded", ()) and recovery[-1] == ("succeeded", None)
+
+
+def test_a_publish_that_raises_is_recorded_and_the_limits_are_sent_again(monkeypatch, caplog):
+    # The exception went up into the session loop, and the trading date stayed in flight: nothing sent it again that day.
+    broker, sink, _, recovery, clock = _broker(monkeypatch)
+    broker.note_txf_stated_reference(39652 * SCALE, _ns(datetime(2026, 11, 7, 2, 59)))
+    publish = sink.publish_with_verdict
+    monkeypatch.setattr(sink, "publish_with_verdict", MagicMock(side_effect=RuntimeError("sender gone")))
+    broker._refresh_txf_limits()
+    state = broker._txf_limits_summary()
+    assert (state["state"], state["reason"]) == ("PUBLISH_FAILED", "RuntimeError: sender gone")
+    assert "publishing the reference and limit prices of TXFR1" in caplog.text
+    monkeypatch.setattr(sink, "publish_with_verdict", publish)
+    clock.t += module.ShioajiBrokerService.TXF_LIMITS_RETRY_S
+    broker._refresh_txf_limits()
+    assert [e.describes_trading_date for e in sink.events] == ["2026-11-09"]
+    assert broker._txf_limits_summary()["state"] == "PUBLISHED" and recovery[-1] == ("succeeded", None)
 
 
 def test_a_real_futures_quote_hands_its_stated_reference_to_the_session(monkeypatch):

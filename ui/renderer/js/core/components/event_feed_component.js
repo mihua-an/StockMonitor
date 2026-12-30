@@ -18,7 +18,7 @@ import { rowWashMarkup, washRow } from "../row_wash.js";
 import { popoutButtonHtml } from "./popout_button.js";
 import { detachedWindowFor } from "../detached_windows.js";
 
-// 3分／5分 上漲・下跌: the columns that show the model predictions an event carries from its trigger.
+// 3 分／5 分 向上波動・向下波動: the columns that show the model predictions an event carries from its trigger.
 const MODEL_COLUMNS = EVENT_FEED_COLUMNS.filter((column) => column.slot);
 // Rows drawn beyond each edge of the viewport, so a scroll of a few rows lands on rows already drawn.
 const OVERSCAN_ROWS = 6;

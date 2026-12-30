@@ -1,9 +1,8 @@
 """Training directories written whole or not at all, and removed with a record when they cannot be.
 
 A shard, a dataset and a registered model are each written into a staging directory beside their place
-(``<name>.tmp-<pid>``) and renamed into it when complete (``published_dir``); the samples file of a dataset being
-built is ``.samples-<pid>-<hex>.parquet.tmp``. The pid in both names is how the next job tells the staging of a job
-that ended mid-write from a live one (``discard_dead_staging``).
+(``<name>.tmp-<pid>``) and renamed into it when complete (``published_dir``). The pid in the name is how the next job
+tells the staging of a job that ended mid-write from a live one (``discard_dead_staging``).
 
 `shutil.rmtree(..., ignore_errors=True)` hid every failure, and prune() listed a directory as removed while it was
 still on disk. Here a failure is recorded with its path, and the answer is whether the directory no longer exists.
@@ -13,7 +12,6 @@ from __future__ import annotations
 import logging
 import os
 import shutil
-import uuid
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Iterable, Iterator
@@ -46,25 +44,16 @@ def staging_dir(target: Path) -> Path:
     return target.with_name(f"{target.name}{STAGING_MARK}{os.getpid()}")
 
 
-def samples_staging_file(directory: Path) -> Path:
-    """A dataset's samples file while this process writes it."""
-    return Path(directory) / f".samples-{os.getpid()}-{uuid.uuid4().hex[:8]}.parquet.tmp"
-
-
 def is_staging(path: Path) -> bool:
     return staging_owner(path) is not None
 
 
 def staging_owner(path: Path) -> int | None:
-    """The pid of the process writing a staging name (``staging_dir`` or ``samples_staging_file``); None for any
-    other name."""
+    """The pid of the process writing a staging name (``staging_dir``); None for any other name."""
     name = Path(path).name
-    if name.startswith(".samples-") and name.endswith(".parquet.tmp"):
-        owner = name.split("-")[1]
-    elif STAGING_MARK in name:
-        owner = name.rsplit(STAGING_MARK, 1)[-1]
-    else:
+    if STAGING_MARK not in name:
         return None
+    owner = name.rsplit(STAGING_MARK, 1)[-1]
     return int(owner) if owner.isdigit() else None
 
 

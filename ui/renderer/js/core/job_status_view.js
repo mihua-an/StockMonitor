@@ -44,7 +44,7 @@ export function clockTime(iso) {
 export function stepCard(index, title, text, state, pct) {
   const body = state === "todo" || !text ? "" : `<div class="job-step-v">${text}</div>`;
   return `<div class="job-step ${state}"><div class="job-step-n">${state === "done" ? "✓" : index + 1}</div><div class="job-step-h">${title}</div>${body}`
-    + `<div class="job-step-bar"><i style="width:${pct}%"></i></div></div>`;
+    + `<div class="job-bar job-step-bar"><i class="job-bar-fill" style="width:${pct}%"></i></div></div>`;
 }
 
 /** The progress bar under the steps. */

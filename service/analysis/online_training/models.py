@@ -14,12 +14,15 @@ Candidates:
   which for a stock code is only the period's drift, so it is given the industry and not the stock (user 10-29).
   With a few training days a weakly regularised fit learns those days' market (the day-level index columns take
   only one path per day): scikit-learn's default C=1 ranked the next day backwards (validation AUC 0.21 on 30m_up,
-  11-08). So C is chosen from LOGISTIC_C_GRID by the held-out log loss of each training day left out in turn (or, with
-  one training day, of each of LOGISTIC_TIME_FOLDS contiguous time blocks), and a value outside the training range --
-  a day unlike any trained on -- moves the logit no further than the most extreme training row did;
+  11-08). So C is chosen from LOGISTIC_C_GRID by the held-out log loss of the training days left out in turn
+  (logistic_folds), and a value outside the training range -- a day unlike any trained on -- moves the logit no
+  further than the most extreme training row did. The solver is newton-cholesky: with many more rows than columns each
+  step costs one pass over the rows and one small factorisation, and the correlated price columns that hold a
+  first-order solver (lbfgs) to hundreds of passes do not slow it;
 * ``lightgbm``: LightGBM gradient-boosted trees, NaN routed by each split's learned missing direction; the industry
   and the stock as native categorical columns (the value's vocabulary index), so a split can learn how one stock or
-  one industry behaves in a pattern.
+  one industry behaves in a pattern. Few, regularised splits (LIGHTGBM): over 23 test days of 2026-11/12 they lowered
+  the log loss by 1.8% against LightGBM's own defaults (docs/decisions.md).
 Both take a per-sample weight (the trainer gives every stock the same total weight).
 scikit-learn's HistGradientBoosting is not a candidate: its ONNX converter (skl2onnx 1.20 on scikit-learn 1.9)
 produced probabilities off by up to 0.13 on rows with missing values.
@@ -31,7 +34,7 @@ and a deviation over the tolerance is a converter or runtime error, never roundi
 """
 from __future__ import annotations
 
-from typing import Any
+from typing import Any, Callable
 
 import numpy as np
 import pandas as pd
@@ -52,8 +55,16 @@ OUTPUT_NAME = "probabilities"
 POSITIVE_CLASS_INDEX = 1
 EXPORT_TOLERANCE = 1e-5
 ONNX_OPSET = {"": 17, "ai.onnx.ml": 3}
-LOGISTIC_C_GRID = (1.0, 0.1, 0.01, 0.001, 0.0001, 0.00001)
-LOGISTIC_TIME_FOLDS = 5
+# Weaker regularisation than the first value fits the training days' own market and never had the lowest held-out loss.
+LOGISTIC_C_GRID = (0.001, 0.0001, 0.00001)
+# Held-out parts C is chosen over: groups of whole training days, or with one training day blocks of its time.
+LOGISTIC_FOLDS = 5
+LOGISTIC_SOLVER = {"solver": "newton-cholesky", "max_iter": 100}
+LIGHTGBM = {"n_estimators": 300, "learning_rate": 0.03, "num_leaves": 15, "min_child_samples": 500, "colsample_bytree": 0.4,
+            "reg_lambda": 50.0, "subsample": 1.0}
+# Threads the linear algebra of a fit may use: the App and the night session's ingest run beside the training.
+FIT_THREADS = 4
+PREDICT_ROWS = 100_000
 
 
 class ClipToTrainingRange(TransformerMixin, BaseEstimator):
@@ -65,19 +76,22 @@ class ClipToTrainingRange(TransformerMixin, BaseEstimator):
         return self
 
     def transform(self, x):
-        return np.maximum(np.minimum(np.asarray(x, dtype=np.float64), self.high_), self.low_)
+        kept = np.minimum(np.asarray(x, dtype=np.float64), self.high_)
+        return np.maximum(kept, self.low_, out=kept)
 
 
 def logistic_folds(dates: np.ndarray, times: np.ndarray) -> list[np.ndarray]:
-    """Held-out masks over the training rows: one per training day, or with one day LOGISTIC_TIME_FOLDS contiguous
-    blocks of the rows ordered by `times` (exchange time)."""
+    """Held-out masks over the training rows, at most LOGISTIC_FOLDS: every LOGISTIC_FOLDS-th training day (one day each
+    while there are no more days than folds; a day is never split, its rows share one market), so each fold is measured
+    with the days around the held-out ones in training, as the validation day has the day before it; or with one day
+    contiguous blocks of the rows ordered by `times` (exchange time)."""
     dates = np.asarray(dates).astype(str)
     days = np.unique(dates)
     if len(days) >= 2:
-        return [dates == day for day in days]
+        return [np.isin(dates, days[k::LOGISTIC_FOLDS]) for k in range(min(LOGISTIC_FOLDS, len(days)))]
     order = np.argsort(np.asarray(times), kind="stable")
     masks = []
-    for block in np.array_split(order, LOGISTIC_TIME_FOLDS):
+    for block in np.array_split(order, LOGISTIC_FOLDS):
         mask = np.zeros(len(dates), dtype=bool)
         mask[block] = True
         masks.append(mask)
@@ -85,27 +99,41 @@ def logistic_folds(dates: np.ndarray, times: np.ndarray) -> list[np.ndarray]:
 
 
 def _choose_c(z: np.ndarray, y: np.ndarray, sample_weight: np.ndarray | None, folds: list[np.ndarray],
-              random_state: int) -> tuple[float, dict[str, float]]:
+              random_state: int, fitted: Callable[[], None]) -> tuple[float, dict[str, float]]:
     """The grid C with the lowest mean unweighted held-out log loss (the measure the candidates are picked by); a
-    fold whose training rows have one class is left out."""
+    fold whose training rows have one class is left out. Within a fold each C's solver starts from the solution of the
+    more regularised one before it: the optimum is the same, reached in fewer passes over the rows."""
     from sklearn.linear_model import LogisticRegression
     from sklearn.metrics import log_loss
 
-    losses: dict[str, float] = {}
-    for c in LOGISTIC_C_GRID:
-        held = []
-        for mask in folds:
-            if len(set(y[~mask].tolist())) < 2 or not mask.any():
-                continue
-            weight = None if sample_weight is None else sample_weight[~mask]
-            model = LogisticRegression(C=c, max_iter=2000, random_state=random_state).fit(z[~mask], y[~mask], sample_weight=weight)
-            held.append(log_loss(y[mask], model.predict_proba(z[mask])[:, 1], labels=[0, 1]))
-        if held:
-            losses[repr(c)] = float(np.mean(held))
+    held: dict[float, list[float]] = {c: [] for c in LOGISTIC_C_GRID}
+    for mask in folds:
+        rows, target = z[~mask], y[~mask]
+        if len(set(target.tolist())) < 2 or not mask.any():
+            continue
+        weight = None if sample_weight is None else sample_weight[~mask]
+        held_rows, held_target = z[mask], y[mask]
+        model = LogisticRegression(random_state=random_state, warm_start=True, **LOGISTIC_SOLVER)
+        for c in sorted(LOGISTIC_C_GRID):
+            model.set_params(C=c).fit(rows, target, sample_weight=weight)
+            held[c].append(log_loss(held_target, model.predict_proba(held_rows)[:, 1], labels=[0, 1]))
+            fitted()
+    losses = {repr(c): float(np.mean(values)) for c, values in held.items() if values}
     if not losses:
         raise ValueError("no held-out fold has both classes to train on: C cannot be chosen")
     best = min(losses, key=losses.get)
     return float(best), losses
+
+
+def _column_medians(x: np.ndarray) -> np.ndarray:
+    """Each column's median of the values it has; 0 for a column with none (SimpleImputer's keep_empty_features)."""
+    medians = np.zeros(x.shape[1])
+    for i in range(x.shape[1]):
+        column = x[:, i].astype(np.float64)
+        column = column[~np.isnan(column)]
+        if len(column):
+            medians[i] = np.median(column)
+    return medians
 
 
 class FeatureMatrix:
@@ -125,6 +153,13 @@ class FeatureMatrix:
         """The matrix candidate `kind` reads: its CATEGORY_INPUTS that the dataset has."""
         names, encoding = CATEGORY_INPUTS[kind]
         return cls(numeric, [name for name in names if name in available], encoding)
+
+    @classmethod
+    def from_io(cls, io: dict[str, Any]) -> "FeatureMatrix":
+        """The matrix a registered model reads, from its manifest's ``io``."""
+        matrix = cls(io["numeric"], io["categorical"], io["category_encoding"])
+        matrix.vocab = {name: list(tokens) for name, tokens in io["category_vocab"].items()}
+        return matrix
 
     def fit(self, frame) -> "FeatureMatrix":
         self.vocab = {}
@@ -151,8 +186,13 @@ class FeatureMatrix:
         return np.array([index.get(normalize_category(v), other) for v in frame[name]], dtype=np.int64)
 
     def matrix(self, frame) -> np.ndarray:
-        numeric = np.column_stack([np.asarray(frame[n], dtype=float) for n in self.numeric]) if len(frame) else np.zeros((0, len(self.numeric)))
-        numeric = np.where(np.isfinite(numeric), numeric, np.nan)
+        # One float32 array filled column by column: at a run's full size a float64 copy alone would be gigabytes.
+        numeric = np.empty((len(frame), len(self.numeric)), dtype=np.float32)
+        for i, name in enumerate(self.numeric):
+            numeric[:, i] = frame[name].to_numpy()
+        numeric[~np.isfinite(numeric)] = np.nan
+        if not self.categorical:
+            return numeric
         blocks = [numeric]
         for name in self.categorical:
             indices = self._indices(frame, name) if len(frame) else np.zeros(0, dtype=np.int64)
@@ -186,35 +226,52 @@ class FeatureMatrix:
 
 
 def fit(kind: str, x: np.ndarray, y: np.ndarray, *, sample_weight: np.ndarray | None = None,
-        categorical: list[int] | None = None, folds: list[np.ndarray] | None = None, random_state: int = 0):
+        categorical: list[int] | None = None, folds: list[np.ndarray] | None = None, random_state: int = 0,
+        progress: Callable[[int, int], None] | None = None):
     """`categorical`: the matrix columns holding category codes (LightGBM only; FeatureMatrix.code_columns).
-    `folds`: the held-out row masks the logistic candidate chooses its C over (logistic_folds)."""
+    `folds`: the held-out row masks the logistic candidate chooses its C over (logistic_folds). `progress` gets how far
+    the fit is (fits of the logistic candidate, trees of LightGBM) and out of how many."""
     if kind == "logistic":
         from sklearn.impute import SimpleImputer
         from sklearn.linear_model import LogisticRegression
         from sklearn.pipeline import Pipeline
         from sklearn.preprocessing import StandardScaler
+        from threadpoolctl import threadpool_limits
 
         if categorical:
             raise ContractError("the logistic candidate reads categories one-hot, never as codes")
         if not folds or any(len(mask) != len(y) for mask in folds):
             raise ContractError("the logistic candidate needs held-out folds over its training rows to choose its C")
-        prepare = Pipeline([("impute", SimpleImputer(strategy="median", keep_empty_features=True)),
-                            ("scale", StandardScaler()), ("clip", ClipToTrainingRange())])
-        z = prepare.fit_transform(x.astype(np.float64))
-        c, losses = _choose_c(z, y, sample_weight, folds, random_state)
-        model = Pipeline([*prepare.steps, ("model", LogisticRegression(C=c, max_iter=2000, random_state=random_state))])
-        model.steps[-1][1].fit(z, y, sample_weight=sample_weight)
+        impute = SimpleImputer(strategy="median", keep_empty_features=True, copy=False)
+        prepare = Pipeline([("impute", impute),
+                            ("scale", StandardScaler(copy=False)), ("clip", ClipToTrainingRange())])
+        # Prepared in place in this one float64 copy of the rows (`copy=False`): the largest array of a run.
+        z = x.astype(np.float64)
+        for name, step in prepare.steps:
+            if name == "impute":
+                # Its own fit sorts all columns at once through masked arrays, five times the rows' size: it is fitted
+                # on one row for its shape, and the medians are taken a column at a time.
+                step.fit(z[:1]).statistics_ = _column_medians(x)
+                z = step.transform(z)
+            else:
+                z = step.fit_transform(z)
+        total = len(folds) * len(LOGISTIC_C_GRID) + 1
+        done = iter(range(1, total + 1))
+        with threadpool_limits(limits=FIT_THREADS):
+            c, losses = _choose_c(z, y, sample_weight, folds, random_state,
+                                  lambda: progress(next(done), total) if progress else None)
+            model = Pipeline([*prepare.steps, ("model", LogisticRegression(C=c, random_state=random_state, **LOGISTIC_SOLVER))])
+            model.steps[-1][1].fit(z, y, sample_weight=sample_weight)
         model.chosen_params_ = {"C": c, "held_out_log_loss": losses}
         return model
     elif kind == "lightgbm":
         import lightgbm
         from lightgbm import LGBMClassifier
 
-        model = LGBMClassifier(n_estimators=200, learning_rate=0.05, num_leaves=15, min_child_samples=50,
-                               subsample=1.0, colsample_bytree=1.0, random_state=random_state, deterministic=True,
-                               n_jobs=1, verbose=-1)
-        model.fit(x.astype(np.float64), y, sample_weight=sample_weight, categorical_feature=list(categorical or []) or "auto")
+        model = LGBMClassifier(**LIGHTGBM, random_state=random_state, deterministic=True, force_col_wise=True, n_jobs=FIT_THREADS, verbose=-1)
+        trees = lambda env: progress(env.iteration + 1, env.end_iteration)     # noqa: E731
+        model.fit(x, y, sample_weight=sample_weight, categorical_feature=list(categorical or []) or "auto",
+                  callbacks=[trees] if progress else None)
         model._Booster = lightgbm.Booster(model_str=float32_thresholds(model.booster_.model_to_string()))
         return model
     raise ContractError(f"unknown model kind {kind}")
@@ -349,9 +406,14 @@ def predict_onnx(onnx_bytes: bytes, x: np.ndarray) -> np.ndarray:
     options = onnxruntime.SessionOptions()
     options.intra_op_num_threads = 1
     session = onnxruntime.InferenceSession(onnx_bytes, options, providers=["CPUExecutionProvider"])
-    if len(x) == 0:
-        return np.zeros(0)
-    return np.asarray(session.run([OUTPUT_NAME], {INPUT_NAME: x.astype(np.float32)})[0])[:, POSITIVE_CLASS_INDEX].astype(float)
+    return _in_chunks(lambda rows: np.asarray(session.run([OUTPUT_NAME], {INPUT_NAME: rows.astype(np.float32)})[0]), x)
+
+
+def _in_chunks(probabilities: Callable[[np.ndarray], np.ndarray], x: np.ndarray) -> np.ndarray:
+    """The positive class' probability of every row, PREDICT_ROWS at a time: what a prediction holds besides the rows
+    does not grow with them."""
+    return np.concatenate([np.zeros(0), *(probabilities(x[at:at + PREDICT_ROWS])[:, POSITIVE_CLASS_INDEX].astype(float)
+                                          for at in range(0, len(x), PREDICT_ROWS))])
 
 
 def export_check(onnx_bytes: bytes, model, x: np.ndarray) -> dict[str, Any]:
@@ -360,7 +422,7 @@ def export_check(onnx_bytes: bytes, model, x: np.ndarray) -> dict[str, Any]:
     x32 = x.astype(np.float32)
     if not len(x32):
         return {"ok": True, "max_abs_diff": 0.0, "rows": 0, "rows_over": 0, "ratio_over": 0.0}
-    expected = model.predict_proba(x32.astype(np.float64))[:, 1]
+    expected = _in_chunks(lambda rows: model.predict_proba(rows.astype(np.float64)), x32)
     got = predict_onnx(onnx_bytes, x32)
     diff = np.abs(got - expected)
     worst = int(np.argmax(diff))

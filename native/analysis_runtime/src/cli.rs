@@ -5,8 +5,11 @@
 
 use crate::dataset::ExportArgs;
 use crate::day_context::ContextSource;
+use crate::pack_history;
+use crate::rules::RuleSet;
 use market_runtime::historical_store::StoreConfig;
 use market_runtime::cli::Flags;
+use std::collections::BTreeSet;
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -29,6 +32,18 @@ const DAEMON_FLAGS: &[&str] = &[
 fn context(flags: &Flags) -> Result<ContextSource, String> {
     ContextSource::new(flags.get("--daily-summary-dir").map(PathBuf::from), flags.get("--industry-indexes").map(std::path::Path::new),
                        flags.get("--security-master").map(std::path::Path::new))
+}
+
+/// The flow rules in force under `--config-root`. A rule store that cannot be read is an error: what is folded without its
+/// rules has no large orders.
+fn flow_rules(config_root: Option<&str>) -> Result<RuleSet, String> {
+    let (rules, problems) = crate::rules::load(config_root.map(std::path::Path::new), None);
+    if problems.is_empty() { Ok(rules) } else { Err(format!("rules unreadable: {}", problems.join("; "))) }
+}
+
+/// What a training date's features read: `context` with the flow rules.
+fn feature_context(flags: &Flags) -> Result<ContextSource, String> {
+    Ok(ContextSource { rules: std::sync::Arc::new(flow_rules(flags.get("--config-root"))?), ..context(flags)? })
 }
 
 /// The daemon: Rust B as Health starts it.
@@ -69,16 +84,18 @@ pub enum Mode {
     VerifyPartitions(Vec<String>),
     /// The identity of the FeatureSpec this build computes.
     FeatureSpec,
+    /// Packed events beside the plain ones of the dates stored before the materializer packed them (pack_history.rs).
+    PackHistory { options: pack_history::Options, us_trading_calendar: Option<PathBuf> },
     /// Where a materialized session is missing prints (history_gaps.rs).
     /// `expected_codes` (`--expected-codes`, comma separated): codes the session should hold; one without a partition
     /// gets the whole session as its window.
     GapReport { historical_root: PathBuf, source: String, market: String, trading_date: String, session: String, expected_codes: Vec<String> },
     /// The training feature dataset.
     ExportFeatures(ExportArgs),
-    /// What each date's day context is made of (a training shard's identity includes it).
-    FeatureContext { source: String, dates: Vec<String>, context: ContextSource },
+    /// What each date's day context is made of for the stocks `codes` (a training shard's identity includes it).
+    FeatureContext { source: String, dates: Vec<String>, codes: BTreeSet<String>, context: ContextSource },
     /// The daily summaries of sessions already in the historical store.
-    SummarizeHistory { historical_root: PathBuf, out_dir: PathBuf, source: String, dates: Vec<String> },
+    SummarizeHistory { historical_root: PathBuf, out_dir: PathBuf, source: String, dates: Vec<String>, rules: RuleSet },
     /// The K-bar store rebuilt from sessions already in the historical store (no `--date`: every date held).
     /// One product's broker download into the K-bar store (kbar_store.rs `Store::import`).
     ImportKbars { kbar_dir: PathBuf, input: PathBuf, retention_config_root: Option<PathBuf> },
@@ -90,7 +107,7 @@ impl Mode {
     pub fn first_arg_is_job(args: &[String]) -> bool {
         matches!(args.first().map(String::as_str),
                  Some("--materialize" | "--verify-partitions" | "--feature-spec" | "--export-features"
-                      | "--summarize-history" | "--import-kbars" | "--feature-context" | "--gap-report"))
+                      | "--summarize-history" | "--import-kbars" | "--feature-context" | "--gap-report" | "--pack-history"))
     }
 }
 
@@ -115,6 +132,25 @@ pub fn parse(args: &[String]) -> Result<Mode, String> {
             let flags = Flags::parse(rest, &[], &[], true)?;
             Ok(Mode::VerifyPartitions(flags.positional))
         }
+        "--pack-history" => {
+            let flags = Flags::parse_repeating(rest, &["--historical-root", "--from", "--threads", "--us-trading-calendar"],
+                                               &["--source", "--market", "--date"], &["--check", "--refold"], false)?;
+            let threads = flags.at_least("--threads", 1usize)?.unwrap_or(2);
+            if threads > pack_history::MAX_THREADS {
+                return Err(format!("--threads {threads}: at most {}", pack_history::MAX_THREADS));
+            }
+            let (from, check, refold) = (flags.get("--from").map(PathBuf::from), flags.switch("--check"), flags.switch("--refold"));
+            if from.is_some() && (check || refold) {
+                return Err("--from takes partitions in, --check and --refold are about the stored ones: one of them".into());
+            }
+            if let Some(date) = flags.all("--date").iter().find(|d| market_runtime::event::parse_calendar_date(d).is_none()) {
+                return Err(format!("--date {date:?} is not a date"));
+            }
+            let all = |name: &str| flags.all(name).to_vec();
+            Ok(Mode::PackHistory { options: pack_history::Options { root: PathBuf::from(flags.required("--historical-root")?), from, check, refold, threads,
+                                       sources: all("--source"), markets: all("--market"), dates: all("--date") },
+                                   us_trading_calendar: flags.get("--us-trading-calendar").map(PathBuf::from) })
+        }
         "--feature-spec" => {
             Flags::parse(rest, &[], &[], false)?;
             Ok(Mode::FeatureSpec)
@@ -129,10 +165,11 @@ pub fn parse(args: &[String]) -> Result<Mode, String> {
         }
         "--export-features" => export_args(rest).map(Mode::ExportFeatures),
         "--feature-context" => {
-            let flags = Flags::parse_repeating(rest, &["--source", "--daily-summary-dir", "--industry-indexes", "--security-master"],
+            let flags = Flags::parse_repeating(rest, &["--source", "--codes", "--daily-summary-dir", "--industry-indexes", "--security-master",
+                                                       "--config-root"],
                                                &["--date"], &[], false)?;
             Ok(Mode::FeatureContext { source: flags.get("--source").unwrap_or("shioaji").to_owned(), dates: flags.all("--date").to_vec(),
-                                      context: context(&flags)? })
+                                      codes: list(&flags, "--codes", "")?.into_iter().collect(), context: feature_context(&flags)? })
         }
         "--import-kbars" => {
             let flags = Flags::parse_repeating(rest, &["--kbar-dir", "--input", "--retention-config-root"], &[], &[], false)?;
@@ -140,14 +177,15 @@ pub fn parse(args: &[String]) -> Result<Mode, String> {
                                    retention_config_root: flags.get("--retention-config-root").map(PathBuf::from) })
         }
         "--summarize-history" => {
-            let flags = Flags::parse_repeating(rest, &["--historical-root", "--out-dir", "--source"], &["--date"], &[], false)?;
+            let flags = Flags::parse_repeating(rest, &["--historical-root", "--out-dir", "--source", "--config-root"], &["--date"], &[], false)?;
             let dates = flags.all("--date").to_vec();
             if dates.is_empty() {
                 return Err("--date is required (one per trading date)".into());
             }
             Ok(Mode::SummarizeHistory { historical_root: PathBuf::from(flags.required("--historical-root")?),
                                         out_dir: PathBuf::from(flags.required("--out-dir")?),
-                                        source: flags.get("--source").unwrap_or("shioaji").to_owned(), dates })
+                                        source: flags.get("--source").unwrap_or("shioaji").to_owned(), dates,
+                                        rules: flow_rules(Some(flags.required("--config-root")?))? })
         }
         _ => daemon_options(args).map(Mode::Daemon),
     }
@@ -162,7 +200,7 @@ fn list(flags: &Flags, name: &str, default: &str) -> Result<Vec<String>, String>
 
 fn export_args(args: &[String]) -> Result<ExportArgs, String> {
     let flags = Flags::parse_repeating(args, &["--historical-root", "--out", "--source", "--markets", "--sample-markets", "--horizons",
-                                               "--daily-summary-dir", "--industry-indexes", "--security-master"],
+                                               "--daily-summary-dir", "--industry-indexes", "--security-master", "--config-root"],
                                        &["--date"], &[], false)?;
     let dates = flags.all("--date").to_vec();
     if dates.is_empty() {
@@ -178,7 +216,7 @@ fn export_args(args: &[String]) -> Result<ExportArgs, String> {
         source: flags.get("--source").unwrap_or("shioaji").to_owned(),
         markets: list(&flags, "--markets", "STK,IDX")?,
         sample_markets: list(&flags, "--sample-markets", "STK")?,
-        context: context(&flags)?,
+        context: feature_context(&flags)?,
         horizons_minutes,
     })
 }
@@ -254,6 +292,14 @@ mod tests {
 
     #[test]
     fn job_modes_parse_their_operands() {
+        let Mode::PackHistory { options, .. } = parse(&args(&["--pack-history", "--historical-root", "h", "--date", "2026-10-20", "--date", "2026-10-21"])).unwrap()
+            else { panic!("pack") };
+        assert_eq!((options.threads, options.check, options.dates.len()), (2, false, 2));
+        let Mode::PackHistory { options, .. } = parse(&args(&["--pack-history", "--historical-root", "h", "--refold", "--check"])).unwrap() else { panic!("refold") };
+        assert!(options.refold && options.check);
+        for bad in [&["--threads", "5"][..], &["--threads", "0"], &["--date", "10-20"], &["--check", "--from", "f"], &["--refold", "--from", "f"]] {
+            assert!(parse(&args(&[&["--pack-history", "--historical-root", "h"], bad].concat())).is_err(), "{bad:?}");
+        }
         let Mode::VerifyPartitions(dirs) = parse(&args(&["--verify-partitions", "a", "b"])).unwrap() else { panic!() };
         assert_eq!(dirs, ["a", "b"]);
         assert!(matches!(parse(&args(&["--feature-spec"])).unwrap(), Mode::FeatureSpec));
@@ -262,6 +308,9 @@ mod tests {
         assert!(stdin_gate);
         assert!(parse(&args(&["--materialize", "--start-gate", "now"])).unwrap_err().contains("--start-gate"));
         assert!(parse(&args(&["--materialize", "--code", "1", "--code", "2"])).unwrap_err().contains("given twice"));
+        let Mode::FeatureContext { codes, .. } = parse(&args(&["--feature-context", "--date", "2026-10-01", "--codes", "2330,00637l"])).unwrap() else { panic!() };
+        assert_eq!(codes.into_iter().collect::<Vec<_>>(), ["00637L", "2330"]);
+        assert!(parse(&args(&["--feature-context", "--date", "2026-10-01"])).unwrap_err().contains("--codes"), "a fingerprint is of named stocks");
     }
 
     #[test]

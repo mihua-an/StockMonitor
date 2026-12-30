@@ -150,6 +150,19 @@
   font-weight: 600;
 }
 
+/* A tab that opens a menu (tabbed_component_host.js _setTabMenu): the caret after its label. */
+.panel-tab-caret {
+  display: inline-block;
+  margin-left: 5px;
+  color: var(--slate-400);
+  font-size: 10px;
+  transition: transform .12s ease;
+}
+
+.panel-tab.open .panel-tab-caret {
+  transform: rotate(180deg);
+}
+
 .panel-tabs.panel-tabs-compact .panel-tab {
   height: 22px;
 }

@@ -6,6 +6,7 @@ import { createRealtimeOrderbookController } from "./orderbook_controller.js";
 import { withMarketRead } from "../../core/market_read_adapters.js";
 import { realtimeContext } from "../../core/dashboard_context.js";
 import { apiGet } from "../../core/api.js";
+import { appState } from "../../core/state.js";
 import { liveEventMarkers, stockTrendEventMarkersVisible, subscribeStockTrendEventMarkers } from "../../core/event_markers.js";
 import { FuturesOrderBookAdapter, StockOrderBookAdapter } from "../../core/orderbook_adapters.js";
 import { bigOrderFlowWindowsFromRust } from "../../core/big_order_flow.js";
@@ -201,7 +202,11 @@ function buildLiveOrderbookViewModel() {
     const book = { ...(state.orderbook && typeof state.orderbook === "object" ? state.orderbook : {}), diff_renderable: true };
     return { ...FuturesOrderBookAdapter.build({ tick, book, aggregate, readModel: liveMarketDataGateway.readSnapshot({...txfCanonicalViewSpec(activeTxfSession), selectionGeneration:selectionIntentStore.generation}) }), ...canonicalDisplayFrame(target, state, null, selectionIntentStore.generation) };
   }
-  const spec = detailBookViewSpec(target);
+  return stockOrderbookViewModel(target, { spec: detailBookViewSpec(target), signal: getSelectedRealtimeSignal(), aggregate });
+}
+
+/** A Taiwan stock's 買賣報價 from its canonical view, selected or not (stock_books.js). */
+export function stockOrderbookViewModel(target, { spec = stockCanonicalViewSpec(target), signal = appState.signalsByCode.get(target), aggregate = null } = {}) {
   const odd = spec.market === "ODD";
   const state = liveMarketDataGateway.snapshot(spec) || {};
   const canonicalSummary = state?.summary && typeof state.summary === "object" ? state.summary : {};
@@ -217,10 +222,10 @@ function buildLiveOrderbookViewModel() {
     // stock surfaces.  The legacy signal remains only a metadata fallback;
     // otherwise a stale zero pct_chg could overwrite the live 3.55% value
     // while the trend and product list already show the new session quote.
-    signal: { ...(getSelectedRealtimeSignal() || {}), ...canonicalSummary },
+    signal: { ...(signal || {}), ...canonicalSummary },
     book: selectedBook,
     readModel: liveMarketDataGateway.readSnapshot({...spec, selectionGeneration:selectionIntentStore.generation}),
-    aggregate,
+    aggregate: aggregate || normalizeDaemonPriceVolume(state.price_volume && typeof state.price_volume === "object" ? state.price_volume : {}),
   });
   return { ...view, oddLot: { available: hasOddLots(target), shown: odd }, ...canonicalDisplayFrame(target, state, null, selectionIntentStore.generation) };
 }
@@ -369,7 +374,6 @@ function futuresTrendViewModel() {
   return {
     marketRead: sessionMarketRead,
     points,
-    referencePrice: reference.price,
     referenceSource: reference.source,
     referenceType: "futures_reference",
     prevClose: reference.price,
@@ -456,7 +460,6 @@ function stockTrendViewModel() {
     currentPrice,
     indicative: quote.indicative,
     prevClose: reference,
-    referencePrice: reference,
     openPrice: positiveMarketPrice(canonicalSummary.open) ?? positiveMarketPrice(signal.open),
     metrics: {
       limitUp,
@@ -540,7 +543,7 @@ function liveTickDetailsViewModel() {
   };
 }
 
-// 技術分析: the selected stock's minute trend and Rust B's fixed K bars (the `day` channel), on a view of their own
+// 個股走勢's K 棒: the selected stock's minute trend and Rust B's fixed K bars (the `day` channel), on a view of their own
 // so the product rows' shared stock view keeps its channel set.
 export function technicalAnalysisService() {
   return technicalViewService({

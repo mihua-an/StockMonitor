@@ -132,3 +132,14 @@ def test_counting_a_day_records_its_damage_once_with_the_list(tmp_path, monkeypa
         handle.write("not json\n")
     archive.read("2026-11-23")
     assert len(recorded) == 3, "a changed file's damage is recorded again"
+
+
+def test_the_model_records_are_the_asked_products_newest_revisions(tmp_path):
+    def line(event, revision, code, probability):
+        return json.dumps({"event_id": event, "revision": revision, "code": code, "trigger_minute": 550,
+                           "model_predictions": {"5m_up": {"probability": probability}, "5m_down": None}}, separators=(",", ":"))
+    (tmp_path / "2026-10-15.jsonl").write_text("\n".join([line("a", 1, "2317", 0.1), line("a", 2, "2317", 0.2), line("b", 1, "2330", 0.3)]) + "\n", encoding="utf-8")
+    archive = AnalysisEventArchive(tmp_path)
+    assert archive.model_records("2026-10-15", frozenset({"2317"})) == [("2317", 550, {"5m_up": 0.2})]
+    assert archive.model_records("2026-10-14", frozenset({"2317"})) == []
+    assert archive.day_signature("2026-10-14") is None and archive.day_signature("2026-10-15") == archive.day_signature("2026-10-15") is not None

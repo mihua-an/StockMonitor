@@ -82,9 +82,9 @@ function readWindowState(file) {
   return readJsonObject(file, { fsImpl: fs, label: "the saved window state" }) || {};
 }
 
-// `window`: the window whose bounds are saved.
+// `window`: the window whose bounds are saved. A minimized one stands outside every display: what was saved before stays.
 function writeWindowState(file, window) {
-  if (!window || window.isDestroyed()) return;
+  if (!window || window.isDestroyed() || window.isMinimized()) return;
   try {
     const normalBounds = window.isMaximized()
       ? window.getNormalBounds()

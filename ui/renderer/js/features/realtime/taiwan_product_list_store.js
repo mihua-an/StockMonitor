@@ -47,9 +47,6 @@ export function publishTaiwanProductPages(pages = {}) {
     onSelect: typeof pages.onSelect === "function" ? pages.onSelect : null,
     // Why the watch pages could not be read ("" when they were).
     loadError: String(pages.loadError || ""),
-    // Whether the list shows 總覽 because it is too narrow, and how it asks for that.
-    overviewOnly: Boolean(pages.overviewOnly),
-    onOverviewOnly: typeof pages.onOverviewOnly === "function" ? pages.onOverviewOnly : null,
   };
   notifyEach(pageListeners, "Taiwan product list: pages", currentPages);
   return currentPages;

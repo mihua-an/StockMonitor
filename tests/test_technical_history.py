@@ -18,7 +18,7 @@ from service.market.history.technical_history import TechnicalHistoryReader
 from service.market.shioaji import history_download
 from service.market.shioaji.history_download import KBarDownloadManager, technical_history_job
 from service.platform.http.errors import ValidationError
-from tests.support.kbar_download_fakes import FakeAPI, FakeRepository
+from tests.support.kbar_download_fakes import FakeAPI, FakeRepository, job_count
 
 ROW = [540, 99.5, 101.0, 99.0, 100.0, 10.0]
 
@@ -117,7 +117,7 @@ def test_an_unreadable_file_is_recorded_once_and_answers_nothing(reader, tmp_pat
 
 
 def route(replay):
-    router = create_history_router(HistoryRouteDependencies(runtime=SimpleNamespace(app=None), replay=replay, account=None))
+    router = create_history_router(HistoryRouteDependencies(futu=None, runtime=SimpleNamespace(app=None), replay=replay, account=None))
     return next(item.endpoint for item in router.routes if item.path == "/api/history/kline")
 
 
@@ -156,7 +156,7 @@ def test_the_route_calls_no_broker(tmp_path, monkeypatch):
     def refuse(*_args, **_kwargs):
         raise AssertionError("a chart read asked the broker")
     replay = service(tmp_path, monkeypatch)
-    router = create_history_router(HistoryRouteDependencies(runtime=SimpleNamespace(app=SimpleNamespace(create_kbar_download_job=refuse)), replay=replay, account=None))
+    router = create_history_router(HistoryRouteDependencies(futu=None, runtime=SimpleNamespace(app=SimpleNamespace(request_older_kbars=refuse)), replay=replay, account=None))
     endpoint = next(item.endpoint for item in router.routes if item.path == "/api/history/kline")
     assert endpoint(code="2330", resolution="minute", before="2026-11-06", limit=None)["next_before"] is None
 
@@ -285,7 +285,7 @@ def test_a_running_download_is_joined_not_started_again(tmp_path, monkeypatch):
     assert manager.request_older("2330", "2026-11-06")["state"] == "RUNNING"
     assert manager.request_older("2330", "2026-11-06")["state"] == "RUNNING"
     assert manager.older_status("2330")["state"] == "RUNNING"
-    assert len(manager.list_jobs()) == 1
+    assert job_count(manager) == 1
     release.set()
     assert finished(manager)["state"] == "DONE"
 
@@ -303,7 +303,7 @@ def test_a_date_the_store_holds_is_not_asked_for(tmp_path, monkeypatch):
 
 
 def test_the_older_route_refuses_what_is_no_date():
-    router = create_history_router(HistoryRouteDependencies(runtime=SimpleNamespace(app=SimpleNamespace(request_older_kbars=lambda *_a: {"ok": True})), replay=None, account=None))
+    router = create_history_router(HistoryRouteDependencies(futu=None, runtime=SimpleNamespace(app=SimpleNamespace(request_older_kbars=lambda *_a: {"ok": True})), replay=None, account=None))
     endpoint = next(item.endpoint for item in router.routes if item.path == "/api/history/kline/older" and "POST" in item.methods)
     with pytest.raises(ValidationError):
         endpoint({"code": "2330", "before": "nope"})
@@ -317,7 +317,7 @@ def test_months_before_is_the_rule_rust_ages_by(day, months, expected):
 
 
 def test_each_minute_timeframe_reaches_its_own_retention(tmp_path, reader):
-    horizons = krs.horizons(date(2026, 11, 8), tmp_path)
+    horizons = krs.horizons(tmp_path, today=date(2026, 11, 8))
     assert horizons == {"1": "2026-08-08", "3": "2026-08-08", "5": "2026-06-08", "15": "2026-04-08", "30": "2026-02-08", "60": "2025-12-08"}
     write_kbars(tmp_path / "kbars", "2330", day_session(["2026-11-05"]))
     assert set(minute_days(reader, "2026-11-06")["horizons"]) == {"1", "3", "5", "15", "30", "60"}

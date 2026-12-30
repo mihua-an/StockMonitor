@@ -6,7 +6,7 @@ import { MarketPriceColorPolicy } from "../../core/market_color_policy.js";
 import { pairNetAtPrice } from "../../core/trade_costs.js";
 import { isTapePrint, largePrintMatcher, tapeRow } from "../../market_data/trade_detail/tape_rows.js";
 import { normalizeRustTradeFlow } from "../../market_data/realtime_market_math.js";
-import { replayClockSeconds } from "./analytics.js";
+import { parseExchangeClock } from "../../market_data/taipei_time.js";
 import { isShortDirection } from "./trade_semantics.js";
 
 const SESSION_START_MINUTE = 9 * 60;
@@ -25,20 +25,9 @@ export function replayLevelText(value) {
   return numberValue.toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
 }
 
-export function replayEntryRef(pair) {
-  return isShortDirection(pair?.direction) ? pair?.sell_ref : pair?.buy_ref;
-}
-
-export function replayExitRef(pair) {
-  return isShortDirection(pair?.direction) ? pair?.buy_ref : pair?.sell_ref;
-}
-
-export function replayEntryPrice(pair) {
-  return isShortDirection(pair?.direction) ? Number(pair?.sell_price) : Number(pair?.buy_price);
-}
-
-export function replayExitPrice(pair) {
-  return isShortDirection(pair?.direction) ? Number(pair?.buy_price) : Number(pair?.sell_price);
+/** The second of the day of a clock; null when unreadable. */
+export function replayClockSeconds(value) {
+  return parseExchangeClock(value)?.secondsOfDay ?? null;
 }
 
 /** The chart minute (0 = 09:00) of a clock ("12:21", "12:21:33", an ISO time); null when unreadable. */
@@ -53,22 +42,13 @@ export function replayMinuteText(minute) {
   return `${String(Math.floor(total / 60)).padStart(2, "0")}:${String(total % 60).padStart(2, "0")}`;
 }
 
-/** A 當沖 pair's entry / exit as clocks to the minute ("12:21 → 12:53"): the day is the row above it. */
-export function replayPeriodClockText(pair) {
-  const clock = (ref) => {
-    const minute = replayMinuteOf(ref);
-    return minute === null ? String(ref || "--") : replayMinuteText(minute);
-  };
-  return `${clock(replayEntryRef(pair))} → ${clock(replayExitRef(pair))}`;
-}
-
 /** A 台股 當沖 pair with readable entry and exit clocks, shown on the 台股 ledger (`market`), can be replayed. */
 export function pairReplayAvailableIn(market, pair) {
   return market === "台股"
     && pair?.market === "台股"
     && pair?.trade_type === "當沖"
-    && replayClockSeconds(replayEntryRef(pair)) !== null
-    && replayClockSeconds(replayExitRef(pair)) !== null;
+    && replayClockSeconds(pair.entry.time) !== null
+    && replayClockSeconds(pair.exit.time) !== null;
 }
 
 function clampMinute(minute) {
@@ -83,8 +63,8 @@ function positive(value) {
 /** The pair's entry and exit minutes and side, as the charts mark them. */
 export function replayTradeSpan(pair) {
   return {
-    entryMinute: clampMinute(replayMinuteOf(replayEntryRef(pair)) ?? 0),
-    exitMinute: clampMinute(replayMinuteOf(replayExitRef(pair)) ?? REPLAY_MINUTES - 1),
+    entryMinute: clampMinute(replayMinuteOf(pair.entry.time) ?? 0),
+    exitMinute: clampMinute(replayMinuteOf(pair.exit.time) ?? REPLAY_MINUTES - 1),
     long: !isShortDirection(pair?.direction),
   };
 }
@@ -235,13 +215,13 @@ export function replayTape(trades, prevClose, tradeflow, count = REPLAY_TAPE_ROW
  * share, the net P&L as if closed at the last trade (from the exit on, the pair's realized profit) and that P&L on the
  * entry amount. Times are seconds of the day. */
 export function replayPosition(pair, second, lastPrice) {
-  const entry = replayClockSeconds(replayEntryRef(pair));
-  const exit = replayClockSeconds(replayExitRef(pair));
+  const entry = replayClockSeconds(pair.entry.time);
+  const exit = replayClockSeconds(pair.exit.time);
   if (second === null || entry === null || second < entry) return { state: "未進場", perShare: null, pnl: null, roi: null };
   const exited = exit !== null && second >= exit;
-  const price = positive(exited ? replayExitPrice(pair) : lastPrice);
-  const entryPrice = replayEntryPrice(pair);
-  const perShare = price !== null && Number.isFinite(entryPrice) && entryPrice > 0
+  const price = positive(exited ? pair.exit.price : lastPrice);
+  const entryPrice = pair.entry.price;
+  const perShare = price !== null
     ? (isShortDirection(pair?.direction) ? entryPrice - price : price - entryPrice)
     : null;
   const realized = Number(pair?.profit);

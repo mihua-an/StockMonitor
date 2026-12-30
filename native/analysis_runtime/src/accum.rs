@@ -7,7 +7,8 @@
 //! Unknown volume is never zero: a minute nobody observed is MISSING, not a no-trade minute.
 
 use market_runtime::calendar::{CalKey, Calendar};
-use crate::rules::{reaches, RuleSet};
+use crate::large_order::{self, BookTop, Episode, Print, Verdict, LARGE_BY_EPISODE};
+use crate::rules::RuleSet;
 use market_runtime::event::{minute_timestamp, partition_local_minute, MarketEvent, Payload};
 use market_runtime::state::Reference;
 use serde::{Deserialize, Serialize};
@@ -27,9 +28,7 @@ fn tick_cap() -> usize { MAX_TICKS_PER_INSTRUMENT }
 
 /// Price units -> the decimal money a wire carries: Market Runtime's one conversion (event::PRICE_SCALE).
 pub use market_runtime::wire::money;
-pub(crate) fn opt_money(v: Option<i64>) -> Value {
-    v.map(|x| json!(money(x))).unwrap_or(Value::Null)
-}
+use market_runtime::wire::{clock_label, opt_money};
 use market_runtime::volume::{self as vol, Volume};
 
 /// One flow side bucket for the minute series: buy / sell / unknown / net, written as volumes.
@@ -56,11 +55,10 @@ impl InstrumentId {
         let k = e.instrument();
         Self { source: k.source, market: k.market, code: k.code, trading_date: e.trading_date.clone(), session: e.session.to_uppercase() }
     }
-    /// The calendar key of this partition: a session-partitioned market (shioaji FUT) reads only its own session.
-    pub fn cal_key(&self) -> CalKey<'_> {
-        CalKey { source: &self.source, market: &self.market,
-                 session: market_runtime::event::is_session_partitioned(&self.source, &self.market).then_some(self.session.as_str()),
-                 date: Some(&self.trading_date) }
+    /// The calendar key of this partition: a session-partitioned market (shioaji FUT) reads only its own session, and
+    /// on `last_trading_day` (its contract's, Instrument::cal_key) that session's last-trading-day hours.
+    pub fn cal_key(&self, last_trading_day: bool) -> CalKey<'_> {
+        CalKey::of_partition(&self.source, &self.market, &self.session, &self.trading_date, last_trading_day)
     }
     pub fn scope(&self) -> ScopeId {
         ScopeId { source: self.source.clone(), market: self.market.clone(), trading_date: self.trading_date.clone(), session: self.session.clone() }
@@ -266,46 +264,8 @@ impl CTrade {
     }
 }
 
-/// The print alone reached the rule's cutoff.
-pub const LARGE_BY_VOLUME: u8 = 1;
-/// The attack the print belongs to reached the rule's cutoff in total (e.g. 5 x 80 lots against 100 lots).
-pub const LARGE_BY_EPISODE: u8 = 4;
-/// An attack is bounded in time as well as by its gaps: a large order split into child orders completes in
-/// seconds; without a cap a busy stock's continuous small buying could chain into one "attack".
-pub const EPISODE_MAX_MS_DEFAULT: i64 = 3000;
-/// Smallest print (as a fraction of the cutoff) an attack counts and shares its verdict with (FlowRule::member_min_fraction).
-pub const MEMBER_MIN_FRACTION_DEFAULT: f64 = 0.1;
-/// Prints remembered per attack for the retroactive mark (an attack longer than this is not a split order).
-const EPISODE_MEMBERS_MAX: usize = 256;
 /// Large prints kept for the trade-detail marks (newest first on the wire).
 pub const LARGE_ORDERS_WIRE: usize = 300;
-
-/// Best bid/ask with their volumes, from the latest order book at or before a print.
-#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq)]
-pub struct BookTop {
-    pub ts: i64,
-    pub bid: i64,
-    pub bid_volume: f64,
-    pub ask: i64,
-    pub ask_volume: f64,
-}
-
-/// One same-side attack: consecutive prints of one side that one split order is made of.
-#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
-pub struct Episode {
-    pub id: u64,
-    pub side: i8,
-    pub last_ts: i64,
-    /// The best opposite price the attack has reached (the ask for a buyer's attack).
-    pub best_price: Option<i64>,
-    pub started_ts: i64,
-    /// Once the attack qualifies, every print in it is large -- earlier ones included (one attack is one order).
-    pub large: bool,
-    /// (minute, durable sequence) of the attack's prints big enough to share its verdict, for the retroactive mark.
-    pub members: Vec<(i32, u64)>,
-    /// Size of those prints, in the rule's cutoff unit (FlowRule::size): what the attack's total is held to it with.
-    pub qualified: f64,
-}
 
 /// Prints folded into aggregates (what a checkpoint keeps instead of every print). The prices are those of the
 /// prints that set the last sale (None when every print folded set none); volume, trades, flow and amount are every
@@ -662,7 +622,7 @@ impl Minute {
     pub fn wire(&self, id: &InstrumentId, cum: Option<(Volume, bool)>, rule: Option<&str>) -> Value {
         let ts = minute_timestamp(&id.market, &id.trading_date, self.minute);
         let mut wire = json!({
-            "minute": self.minute, "time": crate::baseline::clock_text(self.minute), "timestamp": ts, "minute_timestamp": ts,
+            "minute": self.minute, "time": clock_label(self.minute), "timestamp": ts, "minute_timestamp": ts,
             "open": opt_money(self.open), "high": opt_money(self.high), "low": opt_money(self.low), "close": opt_money(self.close),
             // 均價: the source's session-to-now average at the minute's newest print; null when it reported none.
             "average_price": opt_money(self.average),
@@ -887,7 +847,6 @@ pub struct PriceState {
     pub trade_chain: TradeChain,
     /// The source's cumulative 成交金額 at the newest print (a raw fact, for the history store's summary).
     pub total_amount: Option<f64>,
-    pub book: Option<(i64, i64, i64)>,
     pub book_top: Option<BookTop>,
     /// The newest complete quote by exchange time (equal times keep durable order): a US day's official figures.
     pub day_quote: Option<DayQuote>,
@@ -961,6 +920,7 @@ pub struct FlowState {
     pub episode: Episode,
     pub next_episode: u64,
     /// A 試撮 (simulated match) was seen and no real print has followed yet: the next print is the auction's match.
+    /// Of a market whose prints carry no auction flag only (note_indicative); false for the others.
     pub auction_pending: bool,
     #[serde(deserialize_with = "keyed_by_number::deserialize")]
     pub price_volume: BTreeMap<i64, PriceBucket>,
@@ -1086,6 +1046,13 @@ impl Instrument {
         }
     }
 
+    /// The calendar key of this partition, on its contract's last trading day (the Reference the provider states from
+    /// its contract table) reading that day's hours: an expiring TXF month's DAY session closes at 13:30, so no minute
+    /// after it is kept or finalized as no-trade.
+    pub fn cal_key(&self) -> CalKey<'_> {
+        self.id.cal_key(self.price.reference.is_last_trading_day(&self.id.trading_date))
+    }
+
     /// The checkpoint form: every minute's prints folded into its aggregate, so a restore resumes exactly the
     /// aggregates without carrying every individual print.
     #[cfg(test)]
@@ -1179,91 +1146,6 @@ impl Instrument {
         }
     }
 
-    /// Large/small for one print, causal (prints in durable order): large when the print alone reaches the rule's
-    /// cutoff, OR when the same-side attack it belongs to reaches it in total. None when no rule applies to the
-    /// instrument, or the rule's cutoff needs a reference price the instrument does not have yet (never a guess).
-    ///
-    /// Classification is per ATTACK, not per print: when an attack qualifies (a print alone reaches the cutoff or
-    /// the attack's total does), every member of that attack is large -- the earlier ones are re-marked (returned
-    /// in the last element for the caller to apply). Five consecutive 80-lot buys are one 400-lot order, not three
-    /// small prints and two large.
-    fn classify(&mut self, rules: &RuleSet, price: i64, volume: Volume, side: i8, ts: i64, minute: i32, seq: u64)
-        -> (Option<bool>, u8, u64, Vec<(i32, u64)>) {
-        let Some(rule) = rules.flow_rule(&self.id.source, &self.id.market, &self.id.code).cloned() else { return (None, 0, 0, Vec::new()) };
-        let Some(cutoff) = rule.cutoff(self.price.reference.comparison_price()) else { return (None, 0, 0, Vec::new()) };
-        let size = rule.size(price, volume);
-        let mut reason = if reaches(size, cutoff) { LARGE_BY_VOLUME } else { 0 };
-        let mut episode_id = 0;
-        let mut retro = Vec::new();
-        if let (true, Some(gap_ms)) = (side != 0, rule.episode_gap_ms) {
-            let best_price = match (side, self.price.book_top.filter(|b| b.ts <= ts)) {
-                (1, Some(b)) if b.ask > 0 => Some(b.ask),
-                (-1, Some(b)) if b.bid > 0 => Some(b.bid),
-                _ => None,
-            };
-            let gap_ns = gap_ms.max(1) * 1_000_000;
-            let ep = &mut self.flow.episode;
-            let retreated = match (ep.best_price, best_price) {
-                (Some(prior), Some(now)) => (side == 1 && now < prior) || (side == -1 && now > prior),
-                _ => false,
-            };
-            let max_ns = rule.episode_max_ms.unwrap_or(EPISODE_MAX_MS_DEFAULT).max(1) * 1_000_000;
-            // Prints of one attack can arrive slightly out of exchange-time order (same-second prints, a late
-            // callback): anything within the gap of the attack's newest print, in either direction, is still the
-            // same attack. Requiring monotonic time cut an attack in two and left one of its prints small.
-            let same = ep.id > 0 && ep.side == side && (ts - ep.last_ts).abs() <= gap_ns && !retreated
-                && ts.max(ep.last_ts) - ep.started_ts.min(ts) <= max_ns && ep.members.len() < EPISODE_MEMBERS_MAX;
-            if !same {
-                *ep = Episode { id: self.flow.next_episode, side, last_ts: ts, best_price, started_ts: ts, large: false,
-                    members: Vec::new(), qualified: 0.0 };
-                self.flow.next_episode += 1;
-            } else if best_price.is_some() {
-                // The level the attack has reached: a later best price behind it ends the attack (`retreated`).
-                ep.best_price = best_price;
-            }
-            // Only a print of real size is part of a split large order.
-            let member_fraction = rule.member_min_fraction.unwrap_or(MEMBER_MIN_FRACTION_DEFAULT).clamp(0.0, 1.0);
-            let member = reaches(size, cutoff * member_fraction);
-            if member {
-                ep.qualified += size;
-            }
-            ep.last_ts = ep.last_ts.max(ts);
-            ep.started_ts = ep.started_ts.min(ts);
-            episode_id = ep.id;
-            // The attack's total against the same cutoff a single print is held to.
-            if member && ep.members.len() >= 1 && reaches(ep.qualified, cutoff) {
-                reason |= LARGE_BY_EPISODE;
-            }
-            if reason != 0 && !ep.large {
-                // The attack qualifies: its earlier members become large.
-                ep.large = true;
-                retro = ep.members.clone();
-            }
-            if !member {
-                reason &= LARGE_BY_VOLUME;
-            } else {
-                if ep.large && reason == 0 {
-                    reason = LARGE_BY_EPISODE;
-                }
-                ep.members.push((minute, seq));
-            }
-        }
-        (Some(reason != 0), reason, episode_id, retro)
-    }
-
-    fn resolve_side(&self, rules: &RuleSet, side: i8, price: i64, ts: i64) -> (i8, u8) {
-        match side {
-            1 => (1, 1),
-            -1 | 2 => (-1, 1),
-            _ if rules.side_inference == "quote_rule" => match self.price.book {
-                Some((book_ts, _, ask)) if book_ts <= ts && ask > 0 && price >= ask => (1, 2),
-                Some((book_ts, bid, _)) if book_ts <= ts && bid > 0 && price <= bid => (-1, 2),
-                _ => (0, 0),
-            },
-            _ => (0, 0),
-        }
-    }
-
     /// Futu (US stocks, crypto) has no 價量 ladder (user decision): no screen shows one, and a US stock's
     /// sub-penny prices made it the bulk of every snapshot (MU: 23,527 prices, sent four times over).
     pub fn keeps_price_ladder(&self) -> bool {
@@ -1346,7 +1228,7 @@ impl Instrument {
                 self.quality.volume_gaps = self.quality.volume_gaps.saturating_sub(1);
             }
             let from = if hole.from_minute == GAP_FROM_OPEN || hole.from_minute > hole.at_minute {
-                cal.segment_of(self.id.cal_key(), hole.at_minute).map_or(hole.at_minute, |s| s.start)
+                cal.segment_of(self.cal_key(), hole.at_minute).map_or(hole.at_minute, |s| s.start)
             } else {
                 hole.from_minute
             };
@@ -1358,10 +1240,20 @@ impl Instrument {
     /// before the open, at the close, all day for a 處置股 (分盤集合競價) and for two minutes after a 瞬間價格穩定
     /// 措施 (緩漲緩跌); each publishes 試撮 while it collects orders, and its match is the first real print after them.
     /// Market Runtime decides it for TW stocks at ingest and stores the flag with the event (Engine::classify_print:
-    /// it alone saw the pre-open 試撮, which is never stored); B takes that flag, and the 試撮 it saw itself for any
-    /// other market. Consumes the pending 試撮 mark.
-    fn is_auction_print(&mut self, flagged: bool) -> bool {
-        std::mem::take(&mut self.flow.auction_pending) || flagged
+    /// it alone saw the pre-open 試撮, which is never stored, and knows a print filled in afterwards from the match):
+    /// that flag is the whole answer there. Any other market has no flag: its first print after the 試撮 seen here
+    /// (note_indicative) is the match, and consumes the pending mark.
+    fn is_auction_print(&mut self, e: &MarketEvent) -> bool {
+        if e.has_print_flags() {
+            matches!(&e.payload, Payload::Trade { auction: true, .. })
+        } else {
+            std::mem::take(&mut self.flow.auction_pending)
+        }
+    }
+
+    /// 試撮: an auction is collecting orders. Kept only for a market whose prints carry no flag (is_auction_print).
+    fn note_indicative(&mut self, e: &MarketEvent) {
+        self.flow.auction_pending = !e.has_print_flags();
     }
 
     /// `volume` is a decimal quantity: a 0.25-share print is a print, never a zero to drop.
@@ -1370,7 +1262,7 @@ impl Instrument {
         if price <= 0 || vol::positive(volume).is_none() {
             return false;
         }
-        if !cal.is_trading(self.id.cal_key(), minute) {
+        if !cal.is_trading(self.cal_key(), minute) {
             self.quality.outside_session += 1;
             return false;
         }
@@ -1385,17 +1277,18 @@ impl Instrument {
         // A print that sets no last sale (an odd lot, an average-price print) is volume alone: no side, never large,
         // no 價量 level, no price -- and no auction's match either, which is the next print that sets one.
         let no_last_sale = matches!(&e.payload, Payload::Trade { no_last_sale: true, .. });
-        let flagged = matches!(&e.payload, Payload::Trade { auction: true, .. });
-        let auction = !no_last_sale && self.is_auction_print(flagged);
+        let auction = !no_last_sale && self.is_auction_print(e);
         if auction {
             self.quality.auction_prints += 1;
         }
         let unclassified = auction || no_last_sale;
-        let (side, method) = if unclassified { (0, 0) } else { self.resolve_side(rules, side, price, e.exchange_ts_ns) };
-        let (large, large_reason, episode, retro) = if unclassified {
-            (None, 0, 0, Vec::new())
+        let (side, method) = if unclassified { (0, 0) } else { rules.resolve_side(self.price.book_top.as_ref(), side, price, e.exchange_ts_ns) };
+        let Verdict { large, reason: large_reason, episode, retro } = if unclassified {
+            Verdict::default()
         } else {
-            self.classify(rules, price, volume, side, e.exchange_ts_ns, minute, e.durable_sequence)
+            let rule = rules.flow_rule(&self.id.source, &self.id.market, &self.id.code);
+            large_order::classify(rule, self.price.reference.comparison_price(), self.price.book_top.as_ref(), &mut self.flow.episode,
+                                  &mut self.flow.next_episode, &Print { price, volume, side, ts: e.exchange_ts_ns, minute, seq: e.durable_sequence })
         };
         // A print's amount and 均價 come with it whichever way it arrived: a Trade, or a quote carrying its own print
         // volume (the futures stream), whose average/amount are the same exchange fields.
@@ -1421,14 +1314,14 @@ impl Instrument {
             }
             if let Some(before) = changed {
                 // ... and so is the per-price split (各價位大單).
-                let prior_segment = cal.segment_of(self.id.cal_key(), m).map(|s| s.start);
+                let prior_segment = cal.segment_of(self.cal_key(), m).map(|s| s.start);
                 self.ladder_mark_large(prior_segment, &before);
                 if m != minute {
                     self.touch(m, e.durable_sequence);
                 }
             }
         }
-        let segment_start = cal.segment_of(self.id.cal_key(), minute).map(|s| s.start);
+        let segment_start = cal.segment_of(self.cal_key(), minute).map(|s| s.start);
         self.ladder(segment_start, &t, 1);
         self.ticks_kept += 1;
         let retro_free = retro_count == 0;
@@ -1494,7 +1387,7 @@ impl Instrument {
     /// volume gap.
     fn cover_gap_span(&mut self, cal: &Calendar, from: i32, to: i32, seq: u64, sign: i32) {
         let mut span: BTreeSet<i32> = self.minutes.range(from..=to).map(|(k, _)| *k).collect();
-        for segment in cal.segments(self.id.cal_key()) {
+        for segment in cal.segments(self.cal_key()) {
             span.extend(segment.minutes_between(from, to));
         }
         for m in span {
@@ -1507,7 +1400,7 @@ impl Instrument {
     /// Mark every held minute and every trading minute in [from, to] as having lost input.
     fn mark_gap_span(&mut self, cal: &Calendar, from: i32, to: i32, seq: u64) {
         let mut span: BTreeSet<i32> = self.minutes.range(from..=to).map(|(k, _)| *k).collect();
-        for segment in cal.segments(self.id.cal_key()) {
+        for segment in cal.segments(self.cal_key()) {
             span.extend(segment.minutes_between(from, to));
         }
         for m in span {
@@ -1534,22 +1427,23 @@ impl Instrument {
         self.note_source_gap(e);
         if let Some(from) = self.cover.durable_gap_from.take() {
             if let Some((_, m)) = partition_local_minute(&e.provider, &e.market, &e.session, e.exchange_ts_ns) {
-                let from = if from == GAP_FROM_OPEN { cal.segment_of(self.id.cal_key(), m).map_or(m, |s| s.start) } else { from };
+                let from = if from == GAP_FROM_OPEN { cal.segment_of(self.cal_key(), m).map_or(m, |s| s.start) } else { from };
                 self.mark_gap_span(cal, from.min(m), from.max(m), e.durable_sequence);
             }
         }
         // The minute bar the event belongs to: its stated (or exchange-time) minute, a session's closing publication
         // (13:33) folded into the session's last trading minute (Calendar::bar_minute). Any other minute outside the
         // session stays as it is and is refused as outside the session.
+        let last_trading_day = self.price.reference.is_last_trading_day(&self.id.trading_date);
         let minute_of = |m: i32| {
             let m = if m >= 0 { m } else { partition_local_minute(&e.provider, &e.market, &e.session, e.exchange_ts_ns).map(|(_, m)| m).unwrap_or(-1) };
-            if m < 0 { m } else { cal.bar_minute(self.id.cal_key(), m).unwrap_or(m) }
+            if m < 0 { m } else { cal.bar_minute(self.id.cal_key(last_trading_day), m).unwrap_or(m) }
         };
         match &e.payload {
             Payload::Trade { price, volume, total_volume, side, trade_id, minute, simtrade, total_amount, .. } => {
                 if *simtrade {
                     self.quality.simtrade_skipped += 1;
-                    self.flow.auction_pending = true;
+                    self.note_indicative(e);
                     return;
                 }
                 if *total_amount > 0.0 {
@@ -1566,8 +1460,7 @@ impl Instrument {
                 let minute = minute_of(*minute);
                 let simulated = matches!(status.as_str(), "simulated" | "simtrade");
                 if simulated {
-                    // A 試撮 quote: an auction is collecting orders (see is_auction_print).
-                    self.flow.auction_pending = true;
+                    self.note_indicative(e);
                 }
                 if simulated || *current <= 0 || minute < 0 {
                     return;
@@ -1579,10 +1472,16 @@ impl Instrument {
                     let _ = self.add_trade(cal, rules, e, *current, *volume, 0, "", minute);
                     return;
                 }
-                if *open > 0 && *high > 0 && *low > 0 && self.price.day_quote.is_none_or(|q| e.exchange_ts_ns >= q.ts) {
-                    self.price.day_quote = Some(DayQuote { ts: e.exchange_ts_ns, open: *open, high: *high, low: *low, close: *current, volume: *total_volume });
+                // Before the regular session opens a US quote still carries the previous day's open, high and low.
+                let opened = cal.segments(self.cal_key()).iter().find(|s| s.name == "REGULAR").is_none_or(|s| minute >= s.start);
+                if opened && *open > 0 && *high > 0 && *low > 0 && self.price.day_quote.is_none_or(|q| e.exchange_ts_ns >= q.ts) {
+                    let quote = DayQuote { ts: e.exchange_ts_ns, open: *open, high: *high, low: *low, close: *current, volume: *total_volume };
+                    // The day's daily bar is this quote (kbar_store::daily_bar): after the close only quotes still move it.
+                    if self.price.day_quote.replace(quote) != Some(quote) {
+                        self.projection.dirty.day = true;
+                    }
                 }
-                if !cal.is_trading(self.id.cal_key(), minute) {
+                if !cal.is_trading(self.cal_key(), minute) {
                     self.quality.outside_session += 1;
                     return;
                 }
@@ -1598,7 +1497,11 @@ impl Instrument {
                         m.cum_started = true;
                         m.cum_base = last_cum;
                     }
-                    m.cum_last = Some(*total_volume);
+                    // Published with the minute (`quote_total_volume`): the last quotes of a day come after its last
+                    // print, so nothing else sends the minute again.
+                    if m.cum_last.replace(*total_volume) != Some(*total_volume) {
+                        self.projection.dirty.minutes.insert(minute);
+                    }
                     self.price.last_cum = Some(*total_volume);
                 }
                 if self.price.last_price.is_none_or(|(_, ts, _)| e.exchange_ts_ns >= ts) {
@@ -1608,7 +1511,7 @@ impl Instrument {
             }
             Payload::MinuteBar { minute, open, high, low, close, volume, amount, average } => {
                 let minute = *minute;
-                if minute < 0 || *close <= 0 || !cal.is_trading(self.id.cal_key(), minute) {
+                if minute < 0 || *close <= 0 || !cal.is_trading(self.cal_key(), minute) {
                     return;
                 }
                 // A bar without O/H/L (Futu RT_DATA is a 分時 point) keeps its close as the only known price, never 0.
@@ -1637,15 +1540,14 @@ impl Instrument {
             Payload::OrderBook { bids, asks, .. } => {
                 // The exchange's own book times are not monotonic: an older book never replaces a newer one (equal
                 // times keep durable order), the rule of features.rs. It still proves the instrument is covered.
-                if self.price.book.is_none_or(|(ts, ..)| e.exchange_ts_ns >= ts) {
+                if self.price.book_top.is_none_or(|b| e.exchange_ts_ns >= b.ts) {
                     let bid = bids.first().map(|l| l.price).unwrap_or(0);
                     let ask = asks.first().map(|l| l.price).unwrap_or(0);
-                    self.price.book = Some((e.exchange_ts_ns, bid, ask));
                     self.price.book_top = Some(BookTop { ts: e.exchange_ts_ns, bid, bid_volume: bids.first().map(|l| l.volume).unwrap_or(0.0),
                         ask, ask_volume: asks.first().map(|l| l.volume).unwrap_or(0.0) });
                 }
                 if let Some(m) = partition_local_minute(&e.provider, &e.market, &e.session, e.exchange_ts_ns).map(|(_, m)| m) {
-                    if cal.is_trading(self.id.cal_key(), m) {
+                    if cal.is_trading(self.cal_key(), m) {
                         self.open_coverage(m);
                     }
                 }
@@ -1673,7 +1575,7 @@ impl Instrument {
         if upto < from {
             return;
         }
-        for segment in cal.segments(self.id.cal_key()) {
+        for segment in cal.segments(self.cal_key()) {
             for m in segment.minutes_between(from, upto) {
                 // Minutes before this instrument was ever observed stay MISSING (joined mid-session).
                 let exists = self.minutes.contains_key(&m);
@@ -1699,7 +1601,9 @@ impl Instrument {
 #[cfg(test)]
 pub mod tests {
     use super::*;
-    use crate::rules::{FlowRule, Match};
+    use crate::large_order::LARGE_BY_VOLUME;
+    use crate::rules::reaches;
+    use crate::rules::{AttackRule, FlowRule, Match};
     use market_runtime::event::{days_from_civil, EventFlags};
 
     #[test]
@@ -1741,7 +1645,7 @@ pub mod tests {
     pub fn reference_at(seq: u64, prev_close: i64) -> MarketEvent {
         let mut e = trade_at(seq, 540, 0, 0, 0, 0);
         e.payload = Payload::Reference { limit_up: None, limit_down: None, prev_close: Some(prev_close), prev_volume: None,
-                                         reference_price: None, name: None, reference_source: None };
+                                         reference_price: None, name: None, reference_source: None, last_trading_day: None };
         e
     }
 
@@ -1760,12 +1664,23 @@ pub mod tests {
     pub fn rules() -> RuleSet {
         RuleSet { flow: vec![FlowRule { rule_id: "tw-100".into(), matcher: Match { source: Some("shioaji".into()), market: Some("STK".into()), code: None },
             threshold_type: "volume".into(), threshold: Some(100.0), unit: "lot".into(), unit_size: 1000.0, multiplier: 1.0, currency: "TWD".into(),
-            price_points: Vec::new(), episode_gap_ms: Some(1500), episode_max_ms: None, member_min_fraction: None }],
+            price_points: Vec::new(), attack: Some(AttackRule { episode_gap_ms: 1500, episode_max_ms: 3000, member_min_fraction: 0.1 }) }],
             side_inference: "quote_rule".into(), flow_revision: Some(1), ..Default::default() }
     }
 
 
-    fn book_at(seq: u64, minute: i32, second: i32, bid: (i64, i64), ask: (i64, i64)) -> MarketEvent {
+    /// The user's 大單門檻 (docs/decisions.md): an amount that grows with the reference price, attacks accumulated.
+    pub fn curve_rules() -> RuleSet {
+        let mut r = rules();
+        r.flow[0] = serde_json::from_value(json!({"rule_id": "tw-curve", "match": {"source": "shioaji", "market": "STK"},
+            "threshold_type": "amount_by_price",
+            "price_points": [{"price": 10.0, "amount": 500_000.0}, {"price": 50.0, "amount": 750_000.0},
+                             {"price": 100.0, "amount": 1_000_000.0}, {"price": 2250.0, "amount": 11_250_000.0}],
+            "unit": "lot", "unit_size": 1000, "currency": "TWD", "episode_gap_ms": 1500, "episode_max_ms": 3000, "member_min_fraction": 0.5})).unwrap();
+        r
+    }
+
+    pub fn book_at(seq: u64, minute: i32, second: i32, bid: (i64, i64), ask: (i64, i64)) -> MarketEvent {
         let mut e = trade_at(seq, minute, second, 0, 0, 0);
         e.payload = Payload::OrderBook { bids: vec![market_runtime::event::BookLevel { price: bid.0, volume: bid.1 as f64 }],
             asks: vec![market_runtime::event::BookLevel { price: ask.0, volume: ask.1 as f64 }], simtrade: false };
@@ -2098,7 +2013,7 @@ pub mod tests {
         let image = serde_json::to_value(inst.checkpoint_view()).unwrap();
         let keys: BTreeSet<&str> = image.as_object().unwrap().keys().map(String::as_str).collect();
         let layout: BTreeSet<&str> = ["id", "reference", "minutes", "last_price", "last_cum", "trade_chain",
-            "total_amount", "coverage", "book", "book_top", "day_quote", "episode", "next_episode", "materialized_through", "price_volume",
+            "total_amount", "coverage", "book_top", "day_quote", "episode", "next_episode", "materialized_through", "price_volume",
             "segment_price_volume", "ticks_kept", "ticks_dropped", "outside_session", "simtrade_skipped", "auction_pending",
             "auction_prints", "volume_gaps", "source_gaps", "durable_gaps", "durable_gap_from",
             "last_input_seq", "revisions", "events"].into_iter().collect();
@@ -2231,6 +2146,127 @@ pub mod tests {
         assert_eq!(listed, vec![1]);
     }
 
+    /// The cases 交易模擬's own tape runs too (tests/trade_simulator_tape_contract.mjs): the same prints, the same minutes,
+    /// price ladder and large orders.
+    #[test]
+    fn shared_cases_accumulate_as_the_simulator_does() {
+        let document: Value = serde_json::from_str(include_str!("../../../tests/fixtures/tape_cases.json")).unwrap();
+        let cal = Calendar::default();
+        let scaled = |v: &Value| (v.as_f64().unwrap() * 10_000.0).round() as i64;
+        let ms_of = |clock: &Value| {
+            let part: Vec<f64> = clock.as_str().unwrap().split(':').map(|p| p.parse().unwrap()).collect();
+            ((part[0] * 3600.0 + part[1] * 60.0 + part[2]) * 1000.0).round() as i64
+        };
+        for case in document["cases"].as_array().unwrap() {
+            let name = case["name"].as_str().unwrap();
+            let r = RuleSet { flow: vec![serde_json::from_value(case["rule"].clone()).unwrap()], ..rules() };
+            let mut inst = Instrument::new(id());
+            inst.apply(&cal, &r, &reference_at(0, scaled(&case["reference"])));
+            for (step, line) in case["steps"].as_array().unwrap().iter().enumerate() {
+                let (seq, ms) = (step as u64 + 1, ms_of(&line[1]));
+                let (minute, second, rest) = ((ms / 60_000) as i32, (ms / 1000 % 60) as i32, ms % 1000);
+                let event = if line[0] == "book" {
+                    let best = |side: &Value| (scaled(&side[0][0]), side[0][1].as_i64().unwrap());
+                    book_at(seq, minute, second, best(&line[2]), best(&line[3]))
+                } else {
+                    let (price, volume, side) = (scaled(&line[2]), line[3].as_f64().unwrap(), line[4].as_i64().unwrap() as i8);
+                    match line[5].as_str().unwrap() {
+                        "auction" => auction_at(seq, minute, second, price, volume, side),
+                        "no_last_sale" => no_last_sale_at(seq, minute, second, price, volume, side),
+                        _ => trade_at(seq, minute, second, price, volume, side),
+                    }
+                };
+                inst.apply(&cal, &r, &with_ms(event, rest));
+            }
+            let sides = |flow: &Flow| [&flow.large, &flow.small, &flow.unclassified].iter()
+                .fold((0.0, 0.0, 0.0), |sum, side| (sum.0 + side.buy, sum.1 + side.sell, sum.2 + side.unknown));
+            let minutes: serde_json::Map<String, Value> = inst.minutes.iter().filter(|(_, m)| m.traded()).map(|(minute, m)| {
+                let (money, (buy, sell, unknown)) = (|v: Option<i64>| v.unwrap() as f64 / 10_000.0, sides(&m.flow));
+                (minute.to_string(), json!({"open": money(m.open), "high": money(m.high), "low": money(m.low), "close": money(m.close),
+                    "volume": m.volume.unwrap(), "buy": buy, "sell": sell, "unknown": unknown}))
+            }).collect();
+            let as_floats = |v: &Value| -> Vec<(String, Vec<(String, f64)>)> {
+                v.as_object().unwrap().iter().map(|(k, m)| (k.clone(), m.as_object().unwrap().iter().map(|(f, x)| (f.clone(), x.as_f64().unwrap())).collect())).collect()
+            };
+            assert_eq!(as_floats(&Value::Object(minutes)), as_floats(&case["minutes"]), "{name}");
+            let ladder: Vec<[f64; 4]> = inst.session_ladder(540).iter().map(|(price, b)| [*price as f64 / 10_000.0, b.buy, b.sell, b.unknown]).collect();
+            let wanted: Vec<[f64; 4]> = case["ladder"].as_array().unwrap().iter().map(|row| std::array::from_fn(|i| row[i].as_f64().unwrap())).collect();
+            assert_eq!(ladder, wanted, "{name}: 價量");
+            let mut large: Vec<u64> = inst.session_large_orders(&cal, None, 0, 1440, 100, None).0.iter().map(|x| x["durable_sequence"].as_u64().unwrap()).collect();
+            large.sort_unstable();
+            assert_eq!(large, case["large"].as_array().unwrap().iter().map(|n| n.as_u64().unwrap()).collect::<Vec<_>>(), "{name}: 大單");
+        }
+    }
+
+    /// The rolling windows, the row's 1／3／5-minute bar and 量變 of a moment, the cases 交易模擬's tape.js answers too.
+    #[test]
+    fn shared_windows_read_as_the_simulator_does() {
+        let document: Value = serde_json::from_str(include_str!("../../../tests/fixtures/tape_cases.json")).unwrap();
+        let (cal, r) = (Calendar::default(), rules());
+        let scaled = |v: &Value| (v.as_f64().unwrap() * 10_000.0).round() as i64;
+        let seconds = |clock: &str| clock.split(':').fold(0, |sum, part| sum * 60 + part.parse::<i32>().unwrap()) * if clock.len() == 5 { 60 } else { 1 };
+        let near = |mine: &Value, wanted: &Value, what: String| match wanted.as_f64() {
+            Some(w) => assert!(mine.as_f64().is_some_and(|m| (m - w).abs() < 1e-9), "{what}: {mine} is not {w}"),
+            None => assert!(mine.is_null(), "{what}: {mine} is not null"),
+        };
+        for case in document["windows"].as_array().unwrap() {
+            let (name, us) = (case["name"].as_str().unwrap(), case["market"] == "US");
+            // The day in Taipei minutes; a US case's is 09-30, its minute 720 later on 09-29 in New York, or 1440 of it on 09-30.
+            let place = |second: i32| -> (usize, i32) { let m = second / 60 + 720; if !us { (0, second / 60) } else if m >= 1440 { (1, m - 1440) } else { (0, m) } };
+            let moment = |second: i32| ts(second / 60, second % 60) + if us { 86_400_000_000_000 } else { 0 };
+            let dates = ["2026-09-29", "2026-09-30"];
+            let mut parts: Vec<Instrument> = case["references"].as_array().unwrap().iter().zip(dates).map(|(reference, date)| {
+                let own = InstrumentId { trading_date: date.into(), session: "FULL".into(), ..futu_us() };
+                let mut inst = Instrument::new(if us { own } else { id() });
+                let stated = reference_at(0, scaled(reference));
+                inst.apply(&cal, &r, &if us { MarketEvent { trading_date: date.into(), session: "FULL".into(), ..as_futu(stated) } } else { stated });
+                inst
+            }).collect();
+            for (seq, step) in case["steps"].as_array().unwrap().iter().enumerate() {
+                let second = seconds(step[0].as_str().unwrap());
+                let (part, minute) = place(second);
+                let mut e = trade_at(seq as u64 + 1, minute, 0, scaled(&step[1]), step[2].as_f64().unwrap(), 1);
+                if us {
+                    e = MarketEvent { trading_date: dates[part].into(), session: "FULL".into(), ..as_futu(e) };
+                }
+                e.exchange_ts_ns = moment(second);
+                // Each moment reads the state before the prints after it.
+                parts[part].apply(&cal, &r, &e);
+                let until = case["steps"].get(seq + 1).map_or(i32::MAX, |next| seconds(next[0].as_str().unwrap()));
+                for (clock, wanted) in case["at"].as_object().unwrap().iter().filter(|(clock, _)| (second..until).contains(&seconds(clock))) {
+                    let at = seconds(clock);
+                    let (now, _) = place(at);
+                    let (inst, previous) = (&parts[now], now.checked_sub(1).map(|before| &parts[before]));
+                    let wire = inst.windows_wire(&cal, &r, moment(at), previous);
+                    for (size, change) in wanted["change"].as_object().unwrap() {
+                        near(&wire["windows"][size]["change_pct"], change, format!("{name} {clock} {size} 分"));
+                    }
+                    for (size, change) in wanted["k"].as_object().unwrap() {
+                        near(&wire["k"][size]["change_pct"], change, format!("{name} {clock} {size} 分 K"));
+                    }
+                    let mut day = crate::baseline::Day::default();
+                    day.items.insert(inst.id.code.clone(), case["baseline"].as_object().unwrap().iter()
+                        .map(|(clock, volume)| (place(seconds(clock)), volume.as_f64().unwrap())).filter(|((part, _), _)| *part == now)
+                        .map(|((_, minute), volume)| (minute, volume)).collect());
+                    let compare = inst.volume_compare_wire(&cal, moment(at), Some(&crate::baseline::Lookup::Ready(std::sync::Arc::new(day))));
+                    match wanted["compare"].as_array() {
+                        None => assert!(compare.is_none(), "{name} {clock}: {compare:?}"),
+                        Some(pair) => {
+                            let compare = compare.unwrap();
+                            assert_eq!(compare["minute"].as_i64(), Some(place(seconds(pair[0].as_str().unwrap())).1 as i64), "{name} {clock}: {compare}");
+                            near(&compare["change_pct"], &pair[1], format!("{name} {clock} 量變"));
+                        }
+                    }
+                }
+            }
+        }
+        // Every US session trades on to its last minute, which is compared once it is over: 15:59 New York.
+        let mut inst = Instrument::new(InstrumentId { session: "FULL".into(), ..futu_us() });
+        inst.apply(&cal, &r, &as_futu(trade_at(1, 958, 0, 1_000_000, 5, 1)));
+        let at = |minute: i32| inst.volume_compare_wire(&cal, ts(minute + 720, 30), None).unwrap()["minute"].clone();
+        assert_eq!((at(959), at(961)), (json!(958), json!(960)));
+    }
+
     /// A print Market Runtime flagged as a call-auction match at ingest (Engine::classify_print).
     fn auction_at(seq: u64, minute: i32, second: i32, price: i64, volume: impl Into<f64>, side: i8) -> MarketEvent {
         let mut e = trade_at(seq, minute, second, price, volume, side);
@@ -2251,13 +2287,13 @@ pub mod tests {
     #[test]
     fn every_print_matched_by_a_call_auction_is_never_large_and_never_starts_an_attack() {
         // 2330's opening match (2,573 lots after the 08:30-09:00 試撮) was 大單 and pulled the next
-        // sells into its attack; a 處置股's every match and the match after 緩漲緩跌 follow the same 試撮 -> print.
+        // sells into its attack; a 處置股's every match and the match after 緩漲緩跌 are flagged like it.
         let cal = Calendar::default();
         let r = rules();
         let mut inst = Instrument::new(id());
         inst.apply(&cal, &r, &simtrade_at(1, 535, 0, 1_000_000, 1800));
         inst.apply(&cal, &r, &simtrade_at(2, 539, 50, 1_005_000, 2400));
-        inst.apply(&cal, &r, &trade_at(3, 540, 9, 1_005_000, 2573, -1));
+        inst.apply(&cal, &r, &auction_at(3, 540, 9, 1_005_000, 2573, -1));
         inst.apply(&cal, &r, &trade_at(4, 540, 10, 1_005_000, 12, -1));
         let open = &inst.minutes[&540].ticks[0];
         assert_eq!((open.auction, open.large, open.episode, open.side), (true, None, 0, 0), "the opening match is an auction print, 不分內外盤");
@@ -2266,12 +2302,23 @@ pub mod tests {
         // 瞬間價格穩定措施 / 處置股 mid-session: 試撮, then the match.
         inst.apply(&cal, &r, &trade_at(5, 600, 0, 1_005_000, 500, 1));
         inst.apply(&cal, &r, &simtrade_at(6, 610, 0, 1_050_000, 900));
-        inst.apply(&cal, &r, &trade_at(7, 612, 0, 1_050_000, 900, 1));
+        inst.apply(&cal, &r, &auction_at(7, 612, 0, 1_050_000, 900, 1));
         inst.apply(&cal, &r, &trade_at(8, 612, 5, 1_050_000, 500, 1));
         assert_eq!(inst.minutes[&600].ticks[0].large, Some(true), "the same size in continuous trading is large");
         assert!(inst.minutes[&612].ticks[0].auction && inst.minutes[&612].ticks[0].large.is_none());
         assert_eq!(inst.minutes[&612].ticks[1].large, Some(true), "only the match itself; the next print is continuous");
         assert_eq!(inst.quality.auction_prints, 2);
+        // A restart's gap filled while an auction collects orders: the filled print is continuous trading (its flag
+        // says so, as the model features read it), and the match is the flagged print after it.
+        let mut fill = trade_at(10, 605, 0, 1_005_000, 500, 1);
+        fill.flags.backfill = true;
+        inst.apply(&cal, &r, &simtrade_at(9, 620, 0, 1_050_000, 700));
+        inst.apply(&cal, &r, &fill);
+        inst.apply(&cal, &r, &auction_at(11, 622, 0, 1_050_000, 700, 1));
+        let filled = &inst.minutes[&605].ticks[0];
+        assert_eq!((filled.auction, filled.side, filled.large), (false, 1, Some(true)), "it keeps its side and is judged");
+        assert!(inst.minutes[&622].ticks[0].auction);
+        assert_eq!(inst.quality.auction_prints, 3);
         // Market Runtime keeps no pre-open 試撮: it flags the session's first print as the opening match at ingest.
         let mut bare = Instrument::new(id());
         bare.apply(&cal, &r, &auction_at(1, 540, 9, 1_005_000, 2573, -1));
@@ -2500,7 +2547,7 @@ pub mod tests {
         let mut r = rules();
         let base = r.flow[0].clone();
         r.flow.push(FlowRule { rule_id: "fut-1".into(), matcher: Match { source: Some("shioaji".into()), market: Some("FUT".into()), code: None },
-            threshold: Some(1.0), episode_gap_ms: None, ..base });
+            threshold: Some(1.0), attack: None, ..base });
         r
     }
 
@@ -2627,6 +2674,36 @@ pub mod tests {
         // at 10:08:00 the start moves to 10:05: 10:04's close becomes the base
         let w = inst.windows_wire(&cal, &r, ts(608, 0), None);
         assert_eq!(w["windows"]["3"]["base_minute"], 604);
+    }
+
+    /// 2026-12-16: TXFL6 (TXFR1's DAY partition) traded its last print at 13:30:00 and B finalized 13:31-13:45 as
+    /// no-trade minutes at that price, so the trend ran flat to 13:45. With the provider's Reference naming this date
+    /// the contract's last trading day, the clock closes nothing after 13:30; without it the whole session is kept.
+    #[test]
+    fn an_expiring_futures_month_keeps_no_minute_after_its_1330_close() {
+        let cal = Calendar::default();
+        let r = rules();
+        let fut = |e: &mut MarketEvent| (e.market, e.code, e.symbol) = ("FUT".into(), "TXFR1".into(), "shioaji:FUT:TXFR1".into());
+        let run = |last_trading_day: Option<&str>| {
+            let mut inst = Instrument::new(InstrumentId { source: "shioaji".into(), market: "FUT".into(), code: "TXFR1".into(),
+                trading_date: "2026-09-29".into(), session: "DAY".into() });
+            let mut reference = trade_at(1, 525, 0, 0, 0, 0);
+            fut(&mut reference);
+            reference.payload = Payload::Reference { limit_up: None, limit_down: None, prev_close: None, prev_volume: None,
+                reference_price: None, name: None, reference_source: None, last_trading_day: last_trading_day.map(str::to_owned) };
+            inst.apply(&cal, &r, &reference);
+            let mut print = trade_at(2, 805, 10, 368_260_000, 2, 1);
+            fut(&mut print);
+            inst.apply(&cal, &r, &print);
+            inst.advance(&cal, 826, 3);
+            inst
+        };
+        let expiring = run(Some("2026-09-29"));
+        assert!(expiring.minutes[&810].finalized && expiring.minutes[&810].quality == Quality::NoTradeSynthetic);
+        assert!(expiring.minutes.range(811..).next().is_none(), "no minute after 13:30 on the contract's last trading day");
+        let next_month = run(Some("2026-10-21"));
+        assert_eq!(next_month.minutes[&825].quality, Quality::NoTradeSynthetic, "another day's contract trades to 13:45");
+        assert!(run(None).minutes.contains_key(&825));
     }
 
     #[test]
@@ -2832,9 +2909,9 @@ pub mod tests {
         assert!(!inst.minutes.contains_key(&813) && !inst.minutes.contains_key(&830));
         assert_eq!(inst.price.last_price.map(|p| (p.0, p.2)), Some((201_300_000, 810)));
         assert_eq!(inst.quality.outside_session, 1, "13:50 is no publication of the session");
-        assert_eq!(cal.bar_minute(inst.id.cal_key(), 813), Some(810));
+        assert_eq!(cal.bar_minute(inst.cal_key(), 813), Some(810));
         let stk = Instrument::new(id());
-        assert_eq!(cal.bar_minute(stk.id.cal_key(), 870), None, "14:30 盤後定價 is a match of its own");
+        assert_eq!(cal.bar_minute(stk.cal_key(), 870), None, "14:30 盤後定價 is a match of its own");
     }
 
     /// A restart's index fill: the gap's quotes (flags.backfill) arrive after the live quotes that ended it, the gap's
@@ -3001,10 +3078,9 @@ pub mod tests {
         let mut inst = Instrument::new(id());
         inst.apply(&cal, &r, &book_at(1, 540, 10, (1_000_000, 5), (1_010_000, 6)));
         inst.apply(&cal, &r, &book_at(2, 540, 9, (990_000, 1), (1_000_000, 1)));
-        assert_eq!(inst.price.book, Some((ts(540, 10), 1_000_000, 1_010_000)));
-        assert_eq!(inst.price.book_top.as_ref().map(|b| (b.ts, b.bid_volume)), Some((ts(540, 10), 5.0)));
+        assert_eq!(inst.price.book_top.map(|b| (b.ts, b.bid, b.bid_volume, b.ask)), Some((ts(540, 10), 1_000_000, 5.0, 1_010_000)));
         inst.apply(&cal, &r, &book_at(3, 540, 10, (1_005_000, 2), (1_015_000, 2)));
-        assert_eq!(inst.price.book, Some((ts(540, 10), 1_005_000, 1_015_000)), "the same exchange time keeps durable order");
+        assert_eq!(inst.price.book_top.map(|b| (b.ts, b.bid, b.ask)), Some((ts(540, 10), 1_005_000, 1_015_000)), "the same exchange time keeps durable order");
     }
 
     #[test]
@@ -3160,12 +3236,7 @@ pub mod tests {
         // 50萬 at 10 元, 15 lots at 50 元, 10 lots at 100 元, 5 lots at 2,250 元 (user 12-04); an attack's member is
         // at least half the cutoff.
         let cal = Calendar::default();
-        let mut r = rules();
-        r.flow[0] = serde_json::from_value(json!({"rule_id": "tw-curve", "match": {"source": "shioaji", "market": "STK"},
-            "threshold_type": "amount_by_price",
-            "price_points": [{"price": 10.0, "amount": 500_000.0}, {"price": 50.0, "amount": 750_000.0},
-                             {"price": 100.0, "amount": 1_000_000.0}, {"price": 2250.0, "amount": 11_250_000.0}],
-            "unit": "lot", "unit_size": 1000, "currency": "TWD", "episode_gap_ms": 1500, "member_min_fraction": 0.5})).unwrap();
+        let r = curve_rules();
         let price = 22_500_000; // 2,250 元
         let mut inst = Instrument::new(id());
         inst.apply(&cal, &r, &trade_at(0, 540, 0, price, 1, 0));

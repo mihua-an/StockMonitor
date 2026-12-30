@@ -61,7 +61,7 @@ def test_the_card_follows_the_next_close_through_the_day(tmp_path):
     view = closing_progress(_at(29, 13, 46), jobs_root=jobs, evidence_root=ev)
     assert (view["id"], [s["id"] for s in view["sessions"]], view["stage"]) == ("STK:DAY", ["STK:DAY", "IDX:DAY"], "waiting_close")
     assert view["history"] == [{"id": "FUT:DAY", "trading_date": DATE, "stage": "done", "ended_at": "2026-10-29T05:46:00Z",
-                                "codes": 1, "events": 169257, "backfilled": 0, "gaps": []}]
+                                "codes": 1, "events": 169257, "backfilled": 0, "gaps": [], "repaired": [], "errors": []}]
     # Past 14:40, an unsealed session is waiting for its owner.
     assert closing_progress(_at(29, 14, 41), jobs_root=jobs, evidence_root=ev)["stage"] == "waiting_seal"
 
@@ -100,16 +100,17 @@ def test_a_running_job_carries_the_progress_health_recorded(tmp_path):
     _evidence(ev, "IDX", DATE, sealed=True)
     _ledger(jobs, _record("STK", "running", job_id="stk-a1"), _record("IDX", "succeeded",
             result={"codes_materialized": 15, "total_event_count": 49546, "market_event_count": 49276,
+                    "no_market_data": [{"code": "IX0017", "completeness": "complete"}],
                     "backfill_event_count": 0, "completeness": "complete", "completed_at": "x"}))
-    phases = {"scan": {"done": 9, "total": 9, "elapsed_ms": 800, "started_at": "t0"},
-              "read": {"done": 500, "total": 1000, "elapsed_ms": 4000, "started_at": "t1"}}
+    phases = {"read": {"done": 500, "total": 1000, "elapsed_ms": 4000, "started_at": "t1"}}
     _write(jobs / "progress.json", {"schema": "materialization-progress-v2", "jobs": {
         "stk-a1": {"job_id": "stk-a1", "status": "running", "started_at": "t0", "phase": "read", "phases": phases}}})
     view = closing_progress(_at(29, 14, 42), jobs_root=jobs, evidence_root=ev)
     assert (view["id"], view["stage"]) == ("STK:DAY", "materializing")
     stk, idx = view["sessions"]
     assert (stk["state"], stk["accepted"], stk["job"]["phase"], stk["job"]["phases"]["read"]["done"]) == ("running", 2_900_000, "read", 500)
-    assert idx["job"] is None and idx["result"] == {"codes": 15, "events": 49276, "backfilled": 0, "completeness": "complete", "completed_at": "x"}
+    assert idx["job"] is None and idx["result"] == {"codes": 15, "events": 49276, "backfilled": 0, "no_market_data": ["IX0017"],
+                                                    "completeness": "complete", "completed_at": "x"}
 
 
 def test_a_failure_waiting_for_its_retry_holds_the_card_and_a_terminal_one_does_not(tmp_path):
@@ -127,6 +128,40 @@ def test_a_failure_waiting_for_its_retry_holds_the_card_and_a_terminal_one_does_
     _ledger(jobs, _record("STK", "succeeded"))
     _write(jobs / "settled" / "shioaji.json", {"sessions": {"STK:DAY": {"trading_date": "2026-10-28", "settled_at": "y"}}})
     assert closing_progress(_at(29, 15, 0), jobs_root=jobs, evidence_root=ev)["history"][0]["ended_at"] is None
+
+
+def test_a_failed_close_says_why_and_stays_listed_until_it_is_done(tmp_path):
+    # US 12-23: five timeouts showed as 「0 檔 · -- 筆 失敗 --」, and 12-18's failure was not listed at all.
+    ev, jobs = tmp_path / "ev", tmp_path / "jobs"
+    gave_up = _at(28, 14, 30).timestamp()
+    _ledger(jobs, _record("FUT", "failed_terminal", date="2026-10-27", attempts=5, last_error="timed out", updated_at=gave_up),
+            _record("FUT", "succeeded", date="2026-10-28", result={"completeness": "complete", "completed_at": "d"}),
+            _record("FUT", "succeeded", date=DATE, result={"completeness": "complete", "completed_at": "e"}))
+    for date in ("2026-10-27", "2026-10-28", DATE):
+        _evidence(ev, "FUT", date, sealed=True)
+    history = closing_progress(_at(29, 14, 0), jobs_root=jobs, evidence_root=ev)["history"]
+    assert [(row["trading_date"], row["stage"]) for row in history] == [(DATE, "done"), ("2026-10-27", "failed")], "10-28 repeats a kind"
+    assert history[1]["errors"] == [{"id": "FUT:DAY", "attempts": 5, "error": "timed out"}]
+    assert history[1]["ended_at"] == "2026-10-28T14:30:00+08:00"
+
+
+def test_a_session_filled_from_history_is_repaired_as_its_date_says(tmp_path):
+    ev, jobs = tmp_path / "ev", tmp_path / "jobs"
+    _evidence(ev, "FUT", DATE, sealed=True)
+    codes = lambda *states: [{"code": str(i), "completeness": state} for i, state in enumerate(states)]  # noqa: E731
+    for states, gaps, repaired in ((("repaired", "repaired"), [], ["FUT:DAY"]), (("repaired", "gap_detected"), ["FUT:DAY"], [])):
+        _ledger(jobs, _record("FUT", "succeeded", result={"completeness": "gap_detected", "codes": codes(*states), "completed_at": "x"}))
+        row = closing_progress(_at(29, 14, 0), jobs_root=jobs, evidence_root=ev)["history"][0]
+        assert (row["gaps"], row["repaired"]) == (gaps, repaired), states
+
+
+def test_a_record_of_a_day_without_a_session_is_not_a_close(tmp_path):
+    # 12-25 was a holiday; a broker outage that evening left a FUT NIGHT record and the card waited for its close.
+    ev, jobs = tmp_path / "ev", tmp_path / "jobs"
+    _evidence(ev, "FUT", "2026-12-25", sealed=False, admitted=0, session="NIGHT")
+    view = closing_progress(datetime(2026, 12, 26, 2, 0, tzinfo=TAIPEI), jobs_root=jobs, evidence_root=ev)
+    assert view["id"] is None
+    assert (view["next"]["id"], view["next"]["trading_date"]) == ("FUT:DAY", "2026-12-28")
 
 
 def test_a_label_no_owner_seals_is_not_a_close(tmp_path):
@@ -170,12 +205,12 @@ def test_futu_us_is_a_close_of_its_own_and_crypto_is_not(tmp_path):
     night = next(row for row in view["history"] if row["id"] == "FUT:NIGHT")
     assert (night["events"], night["backfilled"]) == (None, None), night
     assert view["history"][0] == {"id": "US:FULL", "trading_date": DATE, "stage": "done", "ended_at": "u", "codes": 12,
-                                  "events": 1_694_000, "backfilled": 2_718, "gaps": ["US:FULL"]}
+                                  "events": 1_694_000, "backfilled": 2_718, "gaps": ["US:FULL"], "repaired": [], "errors": []}
     assert view["next"]["id"] == "FUT:DAY"
 
 
-# 10-30's real 台股 job (progress.json): read 7,086,938 WAL records in 49.3 s, write 3,113,766 events in 72.2 s.
-STK_1030 = {"scan": (87, 3282), "read": (7_086_938, 49_260), "write": (3_113_766, 72_177), "summary": (1, 38)}
+# A 台股 job: read 5,200 MB of WAL in 49.3 s, write 3,113,766 events in 72.2 s.
+STK_1030 = {"read": (5_200, 49_260), "write": (3_113_766, 72_177), "summary": (1, 38)}
 
 
 def _phases(upto: str, done: int, elapsed_ms: int) -> dict:
@@ -190,7 +225,7 @@ def _phases(upto: str, done: int, elapsed_ms: int) -> dict:
 
 
 def test_the_time_left_is_one_estimate_that_holds_across_phases(tmp_path):
-    """One estimate for the card and the job's row, steady when ``write`` begins (it counts events, as ``read`` does)."""
+    """One estimate for the card and the job's row, steady when ``write`` begins (it counts events, ``read`` counts MB)."""
     ev, jobs = tmp_path / "ev", tmp_path / "jobs"
     _evidence(ev, "STK", "2026-10-30", sealed=True, admitted=3_113_766)
     _evidence(ev, "IDX", "2026-10-30", sealed=True)
@@ -223,18 +258,21 @@ def test_the_time_left_is_one_estimate_that_holds_across_phases(tmp_path):
     assert {phase for _, phase, _ in estimates} >= {"read", "write"}
 
 
-def test_a_market_never_measured_goes_by_the_jobs_own_rate(tmp_path):
+def test_a_market_never_measured_has_an_estimate_once_its_last_phase_runs(tmp_path):
     ev, jobs = tmp_path / "ev", tmp_path / "jobs"
     _evidence(ev, "FUT", DATE, sealed=True, admitted=1000)
     _ledger(jobs, _record("FUT", "running", job_id="fut-1"))
-    entry = {"job_id": "fut-1", "source": "shioaji", "market": "FUT", "status": "running", "started_at": "t", "phase": "scan",
-             "phases": {"scan": {"done": 0, "total": 0, "elapsed_ms": 0}}}
+    entry = {"job_id": "fut-1", "source": "shioaji", "market": "FUT", "status": "running", "started_at": "t", "phase": "read",
+             "phases": {"read": {"done": 0, "total": 0, "elapsed_ms": 0}}}
     _write(jobs / "progress.json", {"schema": "materialization-progress-v2", "jobs": {"fut-1": entry}})
     view = closing_progress(_at(29, 13, 46), jobs_root=jobs, evidence_root=ev)
     assert view["sessions"][0]["remaining_s"] is None and view["estimate"]["remaining_s"] is None, "nothing to go by yet"
-    entry["phase"], entry["phases"]["read"] = "read", {"done": 500, "total": 2000, "elapsed_ms": 1000}
-    entry["phases"]["scan"] = {"done": 3, "total": 3, "elapsed_ms": 100}
+    entry["phases"]["read"] = {"done": 500, "total": 2000, "elapsed_ms": 1000}
     _write(jobs / "progress.json", {"schema": "materialization-progress-v2", "jobs": {"fut-1": entry}})
     view = closing_progress(_at(29, 13, 46), jobs_root=jobs, evidence_root=ev)
-    # read: 1500 left at 500/s; write: the 1000 admitted events at the same rate.
-    assert view["sessions"][0]["remaining_s"] == 5.0
+    assert view["sessions"][0]["remaining_s"] is None, "MB a second say nothing about how fast events are written"
+    entry["phase"], entry["phases"]["write"] = "write", {"done": 250, "total": 1000, "elapsed_ms": 1000}
+    _write(jobs / "progress.json", {"schema": "materialization-progress-v2", "jobs": {"fut-1": entry}})
+    view = closing_progress(_at(29, 13, 46), jobs_root=jobs, evidence_root=ev)
+    # write: 750 left at 250/s.
+    assert view["sessions"][0]["remaining_s"] == 3.0

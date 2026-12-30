@@ -289,7 +289,7 @@ pub(crate) fn cmd_view_snapshot(stream: &mut FrameWriter, hub: &Arc<Hub>, sessio
                 let breadth = core.breadth.wire();
                 wire::snapshot(&hub.identity(), &k.instrument, &k.session.trading_date, &k.session.session, core.engine.state(k),
                     core.projection.entry(k), Some(&breadth), core.view_seq.get(k).copied().unwrap_or(0),
-                    hub.committed(), Value::Null, Value::Null)
+                    hub.committed(), Value::Null, Value::Null, &channels)
             });
             drop(core);
             ws::write_frame(stream, 2, &serde_json::to_vec(&json!({"type": "view.snapshot", "request_id": request_id, "payload": payload})).unwrap_or_default())

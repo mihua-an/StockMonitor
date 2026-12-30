@@ -266,7 +266,7 @@ fn a_replay_shows_its_timeline_s_analysis_of_the_step_it_stands_on_in_its_own_vi
     // B's timeline of the recording: at step p the model says p / 10.
     let dir = historical.join("source=shioaji").join("market=STK").join("trading_date=2026-09-29").join("session=DAY").join("2330");
     let manifest: Value = serde_json::from_str(&std::fs::read_to_string(dir.join("manifest.json")).unwrap()).unwrap();
-    let recording = json!({"events_path": dir.join("events.jsonl").to_string_lossy(), "content_hash": manifest["content_hash_fnv1a64"]});
+    let recording = json!({"partition_dir": dir.to_string_lossy(), "content_hash": manifest["content_hash_fnv1a64"]});
     let identity = json!({"source": "shioaji", "market": "STK", "code": "2330", "trading_date": "2026-09-29", "session": "DAY"});
     let item = |p: usize| json!({"identity": identity, "block": "signals", "input_watermark": p,
         "data": {"authority": "analysis_signal_producer", "model_predictions": {"3m_up": {"probability": p as f64 / 10.0, "status": "OK"}}}});

@@ -18,7 +18,6 @@ assert.equal(matchesStock({ code: "US.AAPL", name: "Apple" }, "PPL"), true, "a F
 
 // Each filter calls the shared rule and keeps no code/name comparison of its own.
 const users = [
-  "js/features/account/paper_order_history_view.js",
   "js/features/history/trade_list.js",
   "js/pages/history.js",
   "js/pages/settings_subscriptions.js",

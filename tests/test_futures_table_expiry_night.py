@@ -102,3 +102,29 @@ def test_the_near_month_moves_on_at_15_00_before_the_table_is_rewritten(monkeypa
     # A reader holding the night's table still answers for the day session it is asked about.
     assert table.on("2026-11-18").near_month("TXF").code == "TXFK6"
     assert table.on("2026-11-19").near_month("TXF").code == "TXFL6"
+
+
+def test_the_next_month_is_listed_before_the_night_it_becomes_the_near_month() -> None:
+    """2027-01-20 is TXFA7's last trading day; TXFB7 is the near month from 15:00. Listed only by the refresh that
+    follows 15:00 (12-16: the table was written at 15:00:02), its first 五檔 of the night were never received."""
+    from service.market.reference import background_demand
+
+    contracts = [_contract("TXFA7", "202701", "2027-01-20"), _contract("TXFB7", "202702", "2027-02-17"),
+                 _contract("TXFC7", "202703", "2027-03-17")]
+    table = FuturesTable(rows_from_contracts(contracts, today=date(2027, 1, 19))[0])
+    product = [{"source": "shioaji", "market": "FUT", "code": "TXF", "kinds": ["trade", "orderbook"]}]
+    chosen = {"instruments": [{"source": "shioaji", "market": "FUT", "code": "TXF", "trade": True, "orderbook": True,
+                               "months": ["202702"]}]}
+
+    def listed(*at: int, prefs: dict | None = None) -> list[str]:
+        items = background_demand.preferred_items(product, prefs or {}, table.on(contract_day(datetime(*at))))
+        assert all(item["kinds"] == ["trade", "orderbook"] for item in items)
+        return [item["code"] for item in items]
+
+    assert listed(2027, 1, 19, 14, 59) == ["TXF202701"]
+    # Trading date 01-20, from its night's open to the expiring month's last session: both months.
+    assert listed(2027, 1, 19, 15, 0) == listed(2027, 1, 20, 14, 59) == ["TXF202701", "TXF202702"]
+    assert listed(2027, 1, 20, 9, 0, prefs=chosen) == ["TXF202701", "TXF202702"], "a chosen next month is not listed twice"
+    assert listed(2027, 1, 20, 15, 0) == ["TXF202702"], "the new near month stays listed through the roll"
+    # What the screens call the near month does not move before 15:00.
+    assert table.on(contract_day(datetime(2027, 1, 20, 14, 59))).near_month("TXF").code == "TXFA7"

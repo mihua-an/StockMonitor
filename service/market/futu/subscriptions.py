@@ -7,6 +7,7 @@ from typing import Any, Callable, Iterable, Mapping
 
 from service.platform import remediation
 from service.platform.api_call_log import record_api_call
+from service.market.futu.instrument_code import market_of
 from service.market.shared.provider import ProviderSubscriptionManager
 from service.market.shared.provider_contract import FUTU_CAPABILITIES, ProviderCapabilities
 
@@ -227,7 +228,7 @@ class FutuSubscriptionManager(ProviderSubscriptionManager):
             held = {code for code, _lane in self.confirmed_pairs if code not in planned}
             for code in [c for c in self._market_of if c not in planned and c not in held]:
                 self._market_of.pop(code, None)
-            return sorted((self._market_of.get(code) or code.split(".", 1)[0], code) for code in held)
+            return sorted((self._market_of.get(code) or market_of(code), code) for code in held)
 
     def planned_codes(self) -> tuple[str, ...]:
         with self._lock:

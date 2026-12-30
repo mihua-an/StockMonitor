@@ -38,8 +38,6 @@ def _owner(**overrides):
         _last_callback_epoch_ns=0,
         _int_value=lambda value: int(value),
         _number=lambda value: value,
-        _exchange_text=lambda value: value,
-        _flag_bits=lambda value: 0,
     )
     base.update(overrides)
     return SimpleNamespace(**base)

@@ -49,8 +49,8 @@ export class MoomooFocusedComponent{
   // viewCode starts as null, not "": the first bind always runs, so a page opened with no Futu product selected draws
   // its empty state (axes, prompt) instead of nothing -- "" === "" returned early and the chart stayed blank.
   constructor(kind){this.kind=kind;this.host=null;this.cleanup=[];this.renderKey=`us-component:${kind}:${++focusedComponentSequence}`;this.lastRenderCode="";this.viewUnsubscribe=null;this.viewCode=null;this.tradeTimeCache=new Map();this.pendingChannels=null;this.lastPrevClose=undefined;}
-  mount({host,actionsHost=null}){
-    this.host=host;this.actionsHost=actionsHost;
+  mount({host,actionsHost=null,slotId=""}){
+    this.host=host;this.actionsHost=actionsHost;this.slotId=String(slotId||"");
     this.renderShell();
     this.cleanup.push(moomooQuoteStore.subscribe((state)=>this.bindRustView(state.selectedCode)));
     // Rust A pushes the US session again whenever it moves (the overnight session opening or ending, a new day).

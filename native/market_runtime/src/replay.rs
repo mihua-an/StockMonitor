@@ -13,10 +13,13 @@
 
 use crate::event::{parse_calendar_date, partition_local_minute, EventFlags, MarketEvent, Payload, Refused, StateKey, CLOCK_CODE, EVENT_SCHEMA_VERSION};
 use crate::historical_store::PartitionKey;
+use crate::partition_events;
 use crate::projection::ProjectionCache;
+use crate::rollover::TradingCalendar;
 use crate::state::{ApplyResult, Changed, Engine};
 use crate::voided::Voided;
 use std::collections::{BTreeMap, HashMap};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock};
@@ -87,9 +90,9 @@ impl Partition {
         Ok(p)
     }
 
-    /// Where the historical materializer wrote this partition.
-    pub fn events_path(&self, historical_dir: &Path) -> PathBuf {
-        PartitionKey::new(&self.source, &self.market, &self.trading_date, &self.session, &self.code).dir(historical_dir).join("events.jsonl")
+    /// This partition's folder in the store at `historical_dir` (its events: partition_events.rs).
+    pub fn dir(&self, historical_dir: &Path) -> PathBuf {
+        PartitionKey::new(&self.source, &self.market, &self.trading_date, &self.session, &self.code).dir(historical_dir)
     }
 }
 
@@ -126,13 +129,13 @@ pub fn fnv1a64(bytes: &[u8]) -> String {
     hash.hex()
 }
 
-/// Whether a line of a partition's events.jsonl is blank (ASCII whitespace only): no event, not counted, though its
+/// Whether a line of a partition's events is blank (ASCII whitespace only): no event, not counted, though its
 /// bytes are hashed. The one rule for every reader that counts or decodes partition lines.
 pub fn is_blank_line(line: &[u8]) -> bool {
     line.iter().all(u8::is_ascii_whitespace)
 }
 
-/// Reads a partition's events.jsonl as a stream: every byte is hashed (FNV-1a 64) and each non-blank line is handed
+/// Reads a partition's events as a stream: every byte is hashed (FNV-1a 64) and each non-blank line is handed
 /// to `each` with its 1-based line number (blank lines counted) and its bytes ('\n' kept). Returns the non-blank line
 /// count and the hash, to check against the manifest (`check_committed`). A read error (`read_error`) or the first
 /// error `each` returns ends the reading.
@@ -155,47 +158,47 @@ pub fn read_lines<E>(mut reader: impl std::io::BufRead, read_error: impl Fn(std:
     Ok((lines, hash.hex()))
 }
 
-/// What a verified partition's manifest committed: its content hash and its line count.
+/// What a verified partition's manifest committed: its content hash and its line count, and the manifest itself, for
+/// what else it says of that content (completeness, volume_gaps). Read again from the disk it may be another one: the
+/// partition can be materialized anew in between.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Committed {
     pub content_hash: String,
     pub lines: u64,
+    pub manifest: serde_json::Value,
 }
 
+/// What was read of the partition in `dir` (its non-blank line count and content hash as measured) against its manifest.
 /// Committed means manifest-first: the materializer writes events -> state -> manifest, so a partition
 /// without `manifest.json` is still being written (or was abandoned) and is not replayed. One whose bytes or line count
 /// differ from what its manifest committed is refused as CORRUPT, never played with lines silently skipped.
-pub fn verify_committed(path: &Path, bytes: &[u8]) -> Result<Committed, String> {
-    let (lines, hash) = read_lines(bytes, |e| format!("CORRUPT: {e}"), |_, _| Ok(()))?;
-    check_committed(path, lines, hash)
-}
-
-/// `verify_committed` for a partition read as a stream: its non-blank line count and content hash as measured.
-pub fn check_committed(path: &Path, lines: u64, hash: String) -> Result<Committed, String> {
-    let manifest = read_manifest(path)?;
+pub fn check_committed(dir: &Path, lines: u64, hash: String) -> Result<Committed, String> {
+    let manifest = read_manifest(dir)?;
     let count = manifest["event_count"].as_u64();
     if count != Some(lines) {
         return Err(format!("CORRUPT: {lines} lines, manifest event_count {count:?}"));
     }
     match manifest["content_hash_fnv1a64"].as_str() {
-        Some(expected) if expected == hash => Ok(Committed { content_hash: hash, lines }),
+        Some(expected) if expected == hash => Ok(Committed { content_hash: hash, lines, manifest }),
         other => Err(format!("CORRUPT: content hash {hash}, manifest {other:?}")),
     }
 }
 
-fn read_manifest(path: &Path) -> Result<serde_json::Value, String> {
-    let text = std::fs::read_to_string(path.with_file_name("manifest.json"))
+fn read_manifest(dir: &Path) -> Result<serde_json::Value, String> {
+    let text = std::fs::read_to_string(dir.join("manifest.json"))
         .map_err(|_| "NOT_COMMITTED: the partition has no manifest yet (materialization pending)".to_string())?;
     serde_json::from_str(&text).map_err(|e| format!("CORRUPT: manifest unreadable: {e}"))
 }
 
 /// The content a partition's manifest commits to (its FNV-1a 64 hash), read without the events: whether a cached
 /// recording of it is still the partition on disk.
-pub fn committed_hash(path: &Path) -> Result<String, String> {
-    if !path.is_file() {
-        return Err(format!("NOT_AVAILABLE: {}: no recorded events", path.display()));
+pub fn committed_hash(dir: &Path) -> Result<String, String> {
+    match partition_events::file_in(dir) {
+        Ok(Some(_)) => {}
+        Ok(None) => return Err(format!("NOT_AVAILABLE: {}: no recorded events", dir.display())),
+        Err(e) => return Err(format!("NOT_AVAILABLE: {}: {e}", dir.display())),
     }
-    read_manifest(path)?["content_hash_fnv1a64"].as_str().map(str::to_string)
+    read_manifest(dir)?["content_hash_fnv1a64"].as_str().map(str::to_string)
         .ok_or_else(|| "CORRUPT: the manifest names no content hash".to_string())
 }
 
@@ -225,7 +228,7 @@ pub fn prune_provisional(out_dir: &Path, historical_dir: &Path) -> usize {
     }
     for partition in level {
         let Ok(relative) = partition.strip_prefix(out_dir) else { continue };
-        if committed_hash(&historical_dir.join(relative).join("events.jsonl")).is_err() {
+        if committed_hash(&historical_dir.join(relative)).is_err() {
             continue;
         }
         match std::fs::remove_dir_all(&partition) {
@@ -246,7 +249,7 @@ pub fn prune_provisional(out_dir: &Path, historical_dir: &Path) -> usize {
 
 /// A partition the materializer has not written yet (台股 seals at 14:40), from Market Runtime's own WAL: its events
 /// selected and cleaned as the materializer will select and clean them (wal_session::session_events), written in the
-/// historical store's format -- one JSON event per line, a manifest naming their count and content hash -- under
+/// historical store's format -- packed events (partition_events.rs), a manifest naming their count and content hash -- under
 /// `out_dir`. A replay then reads it exactly as it reads a committed partition (Market Runtime and Rust B alike), and
 /// the materialized partition replaces it once it exists. The same content already written is not written again.
 ///
@@ -255,18 +258,18 @@ pub fn prune_provisional(out_dir: &Path, historical_dir: &Path) -> usize {
 /// at that same sequence, nothing has come since and it is read again without scanning the WAL (a day's WAL is
 /// several GB); any other value scans it again. The void events (crate::voided) are left out; the manifest names the
 /// list it was written under, and one written under another list is written again.
-pub fn provisional_from_wal(wal_dir: &Path, partition: &Partition, out_dir: &Path, live_through: Option<u64>, voided: &Voided) -> Result<PathBuf, String> {
-    let path = partition.events_path(out_dir);
+pub fn provisional_from_wal(wal_dir: &Path, partition: &Partition, out_dir: &Path, live_through: Option<u64>, voided: &Voided, calendar: &TradingCalendar) -> Result<PathBuf, String> {
+    let dir = partition.dir(out_dir);
     let fingerprint = voided.fingerprint();
     let same_list = |manifest: &Option<serde_json::Value>| manifest.as_ref().and_then(|m| m["voided"].as_str()) == Some(fingerprint.as_str());
     if let Some(through) = live_through {
-        let written = read_manifest(&path).ok();
-        if same_list(&written) && written.as_ref().and_then(|manifest| manifest["live_through"].as_u64()) == Some(through) && committed_hash(&path).is_ok() {
-            return Ok(path);
+        let written = read_manifest(&dir).ok();
+        if same_list(&written) && written.as_ref().and_then(|manifest| manifest["live_through"].as_u64()) == Some(through) && committed_hash(&dir).is_ok() {
+            return Ok(dir);
         }
     }
     let symbol = format!("{}:{}:{}", partition.source, partition.market, partition.code);
-    let (mut by_symbol, _segments) = crate::wal_session::session_events(wal_dir, std::slice::from_ref(&symbol), &partition.trading_date, &partition.session, voided)
+    let (mut by_symbol, _segments) = crate::wal_session::session_events(wal_dir, std::slice::from_ref(&symbol), &partition.trading_date, &partition.session, voided, calendar)
         .map_err(|e| format!("NOT_AVAILABLE: reading the WAL for {symbol} {} {}: {e}", partition.trading_date, partition.session))?;
     let events = by_symbol.remove(&symbol).unwrap_or_default();
     if events.is_empty() {
@@ -278,27 +281,30 @@ pub fn provisional_from_wal(wal_dir: &Path, partition: &Partition, out_dir: &Pat
         bytes.push(b'\n');
     }
     let hash = fnv1a64(&bytes);
-    let written = read_manifest(&path).ok();
+    let written = read_manifest(&dir).ok();
     if written.as_ref().and_then(|manifest| manifest["content_hash_fnv1a64"].as_str()) == Some(hash.as_str())
         && written.as_ref().and_then(|manifest| manifest["live_through"].as_u64()) == live_through && same_list(&written) {
-        return Ok(path);
+        return Ok(dir);
     }
-    let dir = path.parent().ok_or("CORRUPT: the provisional partition has no directory")?;
-    std::fs::create_dir_all(dir).map_err(|e| format!("NOT_AVAILABLE: {}: {e}", dir.display()))?;
+    let failed = |e: std::io::Error| format!("NOT_AVAILABLE: {}: {e}", dir.display());
+    std::fs::create_dir_all(&dir).map_err(failed)?;
     // The old manifest goes first, then the events, then the manifest that commits to them: a reader never takes events
     // under a manifest of other content (the day grew since it was written).
-    match std::fs::remove_file(path.with_file_name("manifest.json")) {
+    let manifest_path = dir.join("manifest.json");
+    match std::fs::remove_file(&manifest_path) {
         Ok(()) => {}
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {} // not an error: nothing was written for this partition yet
-        Err(e) => return Err(format!("NOT_AVAILABLE: {}: the earlier manifest stays: {e}", path.display())),
+        Err(e) => return Err(format!("NOT_AVAILABLE: {}: the earlier manifest stays: {e}", dir.display())),
     }
-    crate::fsutil::atomic_write(&path, &bytes).map_err(|e| format!("NOT_AVAILABLE: {}: {e}", path.display()))?;
+    partition_events::Writer::create_fast(&dir).and_then(|mut writer| {
+        writer.write_all(&bytes)?;
+        writer.finish()
+    }).map_err(failed)?;
     let manifest = serde_json::json!({"event_count": events.len(), "content_hash_fnv1a64": hash, "provisional": true,
         "source": "wal", "trading_date": partition.trading_date, "session": partition.session, "live_through": live_through,
         "voided": fingerprint});
-    crate::fsutil::atomic_write(&path.with_file_name("manifest.json"), manifest.to_string().as_bytes())
-        .map_err(|e| format!("NOT_AVAILABLE: {}: {e}", path.display()))?;
-    Ok(path)
+    crate::fsutil::atomic_write(&manifest_path, manifest.to_string().as_bytes()).map_err(failed)?;
+    Ok(dir)
 }
 
 /// A committed partition as read: its events in recorded order, each one's due time, and what its manifest committed.
@@ -310,83 +316,59 @@ pub struct Loaded {
     pub committed: Committed,
 }
 
-/// A committed partition's bytes, verified against its manifest.
-pub fn read_committed(path: &Path) -> Result<(Vec<u8>, Committed), String> {
-    let bytes = std::fs::read(path).map_err(|e| format!("NOT_AVAILABLE: {}: {e}", path.display()))?;
-    let committed = verify_committed(path, &bytes)?;
-    Ok((bytes, committed))
+/// Why a partition's events are not replayed as they are read. The first one found is kept until the whole partition
+/// was checked against its manifest: damage explains a line that does not decode, and is what is reported then.
+fn refusal(refused: Refused, dir: &Path) -> String {
+    match refused {
+        // A partition of an older format is refused whole, with the reason; never converted.
+        Refused::OldFormat(_) => format!("OLD_FORMAT: {}: {}", dir.display(), refused.reason()),
+        Refused::Undecodable(_) => "CORRUPT: unreadable lines".to_string(),
+    }
 }
 
-/// Decode a verified partition's lines in file order, handing each recorded event (a clock is not one) to `each` with
-/// the byte offset of its line; `each` answering false stops the reading. An unreadable line in a partition whose hash
-/// matched is a format the engine cannot read: the whole partition is refused (after the lines before it were handed
-/// over).
-pub fn decode_events(path: &Path, bytes: &[u8], mut each: impl FnMut(MarketEvent, u64) -> bool) -> Result<usize, String> {
-    let mut count = 0usize;
-    let mut unreadable = 0u64;
-    let mut offset = 0u64;
-    for raw in bytes.split(|b| *b == b'\n') {
-        let at = offset;
-        offset += raw.len() as u64 + 1;
-        if is_blank_line(raw) {
-            continue;
-        }
-        let line = std::str::from_utf8(raw).map_err(|e| format!("CORRUPT: line at byte {at} is not UTF-8: {e}"))?;
-        match MarketEvent::decode_slice(line.trim_end_matches('\r').as_bytes()) {
-            Ok(event) => {
-                if event.code == CLOCK_CODE || matches!(event.payload, Payload::Clock { .. }) {
-                    continue;
-                }
-                count += 1;
-                if count > MAX_EVENTS {
-                    return Err(format!("TOO_LARGE: more than {MAX_EVENTS} events"));
-                }
-                if !each(event, at) {
-                    return Ok(count);
-                }
+/// Read the committed partition in `dir`: its events in recorded order (by durable sequence), with each one's due time.
+/// A clock is not a recorded event. A line the engine cannot read refuses the partition instead of being skipped.
+pub fn load(dir: &Path) -> Result<Loaded, String> {
+    let mut read: Vec<MarketEvent> = Vec::new();
+    let mut refused: Option<String> = None;
+    let committed = partition_events::read(dir, |_, line| {
+        match MarketEvent::decode_slice(line) {
+            Ok(event) if event.code == CLOCK_CODE || matches!(event.payload, Payload::Clock { .. }) => {}
+            Ok(_) if refused.is_some() => {}
+            Ok(_) if read.len() == MAX_EVENTS => return Err(format!("TOO_LARGE: more than {MAX_EVENTS} events")),
+            Ok(event) => read.push(event),
+            Err(e) => {
+                refused.get_or_insert_with(|| refusal(e, dir));
             }
-            // A partition of an older format is refused whole, with the reason; never converted.
-            Err(refused @ Refused::OldFormat(_)) => return Err(format!("OLD_FORMAT: {}: {}", path.display(), refused.reason())),
-            Err(Refused::Undecodable(_)) => unreadable += 1,
         }
+        Ok(())
+    })?;
+    if let Some(reason) = refused {
+        return Err(reason);
     }
-    if unreadable > 0 {
-        return Err(format!("CORRUPT: {unreadable} unreadable lines"));
-    }
-    if count == 0 {
+    if read.is_empty() {
         return Err("NOT_AVAILABLE: the partition holds no events".into());
     }
-    Ok(count)
-}
-
-/// Read a committed, verified partition: its events in recorded order (by durable sequence), with each one's due time.
-pub fn load(path: &Path) -> Result<Loaded, String> {
-    let (bytes, committed) = read_committed(path)?;
-    let mut read = Vec::new();
-    decode_events(path, &bytes, |event, offset| {
-        read.push((event, offset));
-        true
-    })?;
-    drop(bytes);
-    read.sort_by_key(|(e, _)| e.durable_sequence);
-    let events: Vec<MarketEvent> = within_session(read).into_iter().map(|(event, _)| event).collect();
+    read.sort_by_key(|e| e.durable_sequence);
+    let events = within_session(read);
     let due = due_times(&events);
     Ok(Loaded { events, due, unreadable: 0, committed })
 }
 
-/// The events of the partition's session: those after its last trading minute (config/trading_sessions.json) are
-/// left out -- a TW stock's partition also holds the 14:00-14:30 after-hours fixed-price prints, and a replay of the day
-/// ends at 13:30 (the user 11-01). A market the calendar does not name keeps every event.
-pub fn within_session(read: Vec<(MarketEvent, u64)>) -> Vec<(MarketEvent, u64)> {
-    let Some(first) = read.first().map(|(e, _)| e.clone()) else { return read };
+/// The events of the partition's session: through its last trading minute (config/trading_sessions.json), and after it
+/// only the closing publication that belongs to that minute's bar (Calendar::bar_minute: a TW stock's delayed closing
+/// match, the published closing index, both 13:33). A TW stock's partition also holds the 14:30 after-hours fixed-price
+/// prints, which a replay of the day leaves out. A market the calendar does not name keeps every event.
+pub fn within_session(read: Vec<MarketEvent>) -> Vec<MarketEvent> {
+    let Some(first) = read.first().cloned() else { return read };
     let calendar = crate::calendar::Calendar::bundled();
-    let key = crate::calendar::CalKey { source: &first.provider, market: &first.market,
-        session: crate::event::is_session_partitioned(&first.provider, &first.market).then_some(first.session.as_str()),
-        date: Some(&first.trading_date) };
+    let last_trading_day = crate::state::Reference::of_events(read.iter()).is_last_trading_day(&first.trading_date);
+    let key = crate::calendar::CalKey::of_partition(&first.provider, &first.market, &first.session, &first.trading_date, last_trading_day);
     let segments = calendar.segments(key);
     let Some(end) = segments.iter().filter(|s| s.known_market).map(|s| s.end).max() else { return read };
-    read.into_iter().filter(|(e, _)| {
-        e.exchange_ts_ns <= 0 || partition_local_minute(&e.provider, &e.market, &e.session, e.exchange_ts_ns).is_none_or(|(_, m)| m <= end)
+    read.into_iter().filter(|e| {
+        e.exchange_ts_ns <= 0 || partition_local_minute(&e.provider, &e.market, &e.session, e.exchange_ts_ns)
+            .is_none_or(|(_, m)| m <= end || calendar.bar_minute(key, m).is_some())
     }).collect()
 }
 
@@ -408,7 +390,8 @@ pub fn clock_event(partition: &Partition, tag: &str, runtime_epoch: u64, ts_ns: 
 /// (`build_checkpoints`). Shared by the replay playing it and the replay cache; it never changes once loaded.
 pub struct Recording {
     pub partition: Partition,
-    pub events_path: PathBuf,
+    /// The partition folder it was read from.
+    pub dir: PathBuf,
     pub content_hash: String,
     pub events: Vec<MarketEvent>,
     pub due: Vec<i64>,
@@ -431,7 +414,7 @@ pub struct Recording {
 }
 
 impl Recording {
-    pub fn new(partition: Partition, events_path: PathBuf, loaded: Loaded) -> Self {
+    pub fn new(partition: Partition, dir: PathBuf, loaded: Loaded) -> Self {
         let Loaded { events, due, unreadable, committed } = loaded;
         // The market's own span (prints, books, quotes): a partition also holds the source's coverage controls, which
         // may be stamped long before the session (the evening before), and the page's time bar is the market's.
@@ -447,7 +430,7 @@ impl Recording {
             }
         }
         let timeline = RwLock::new(crate::timeline::Timeline::new(steps.len()));
-        Self { partition, events_path, content_hash: committed.content_hash, checkpoint_every: checkpoint_interval(committed.lines as usize),
+        Self { partition, dir, content_hash: committed.content_hash, checkpoint_every: checkpoint_interval(committed.lines as usize),
                events, due, unreadable, span, steps, event_steps, timeline,
                checkpoints: RwLock::new(Vec::new()), built: AtomicUsize::new(0), abandoned: AtomicBool::new(false) }
     }
@@ -489,12 +472,12 @@ impl Recording {
 
     /// What Rust B builds the recording's timeline from (`wire_for_b`).
     pub fn wire_for_b(&self) -> serde_json::Value {
-        wire_for_b(&self.events_path, &self.content_hash)
+        wire_for_b(&self.dir, &self.content_hash)
     }
 
-    /// The recording `wire` names (`replay.timeline`'s): the same partition file and content.
+    /// The recording `wire` names (`replay.timeline`'s): the same partition and content.
     pub fn is(&self, wire: &serde_json::Value) -> bool {
-        wire["events_path"].as_str() == Some(self.events_path.to_string_lossy().as_ref()) && wire["content_hash"].as_str() == Some(self.content_hash.as_str())
+        wire["partition_dir"].as_str() == Some(self.dir.to_string_lossy().as_ref()) && wire["content_hash"].as_str() == Some(self.content_hash.as_str())
     }
 
     /// The steps whose analysis is held, as replay times: the page's time bar draws them (YouTube-like).
@@ -508,8 +491,8 @@ impl Recording {
 
 /// The partition Rust B reads to build its timeline of a replay, and the content it must find there (B reads it with
 /// the same `load`, so its steps are Market Runtime's).
-pub fn wire_for_b(events_path: &Path, content_hash: &str) -> serde_json::Value {
-    serde_json::json!({"events_path": events_path.to_string_lossy(), "content_hash": content_hash})
+pub fn wire_for_b(dir: &Path, content_hash: &str) -> serde_json::Value {
+    serde_json::json!({"partition_dir": dir.to_string_lossy(), "content_hash": content_hash})
 }
 
 struct Cached {
@@ -853,18 +836,24 @@ mod tests {
         trade_event(code, seq, price)
     }
 
-    /// A TW stock's day ends at 13:30: the after-hours fixed-price prints after it are not part of its replay.
+    /// A TW stock's day ends with its closing match, at 13:30 or (delayed) at 13:33: the after-hours fixed-price prints
+    /// after it are not part of its replay. An index's day ends with its published closing index, 13:33.
     #[test]
     fn a_replay_holds_the_session_s_events_only() {
         // 2026-09-29 Taipei: 13:29:50, 13:30:10 (the closing print's minute) and 14:05 (after hours).
         let taipei = |h: i64, m: i64, s: i64| (crate::event::days_from_civil(2026, 9, 29) * 86_400 + h * 3600 + m * 60 + s - 8 * 3600) * 1_000_000_000;
-        let read = vec![(at(trade("2330", 1, 100, false), 1, taipei(13, 29, 50)), 0), (at(trade("2330", 2, 100, false), 2, taipei(13, 30, 10)), 10),
-                        (at(trade("2330", 3, 100, false), 3, taipei(14, 5, 0)), 20)];
-        let kept: Vec<u64> = within_session(read).into_iter().map(|(_, offset)| offset).collect();
-        assert_eq!(kept, vec![0, 10], "13:30 kept, 14:05 left out");
+        let read = vec![at(trade("2330", 1, 100, false), 1, taipei(13, 29, 50)), at(trade("2330", 2, 100, false), 2, taipei(13, 30, 10)),
+                        at(trade("2330", 3, 100, false), 3, taipei(14, 5, 0))];
+        let kept: Vec<u64> = within_session(read).into_iter().map(|e| e.durable_sequence).collect();
+        assert_eq!(kept, vec![1, 2], "13:30 kept, 14:05 left out");
+        let mut delayed = at(trade("2301", 4, 100, false), 4, taipei(13, 33, 0));
+        assert_eq!(within_session(vec![delayed.clone(), at(trade("2301", 5, 100, false), 5, taipei(14, 30, 0))]).len(), 1,
+                   "the delayed closing match kept, the 14:30 print left out");
+        delayed.market = "IDX".into();
+        assert_eq!(within_session(vec![delayed]).len(), 1, "the published closing index");
         let mut us = at(trade("AAPL", 1, 100, false), 1, taipei(14, 5, 0));
         us.provider = "nowhere".into();
-        assert_eq!(within_session(vec![(us, 0)]).len(), 1, "a market the calendar does not name keeps its events");
+        assert_eq!(within_session(vec![us]).len(), 1, "a market the calendar does not name keeps its events");
     }
 
     fn at(mut e: MarketEvent, seq: u64, ts: i64) -> MarketEvent {
@@ -880,7 +869,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("stk-replay-q23-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        let events = dir.join("events.jsonl");
+        let events = dir.join(partition_events::PLAIN);
         let line = serde_json::to_string(&at(trade("2330", 1, 100, false), 1, 1_000)).unwrap();
         let text = format!("{line}\n");
         std::fs::write(&events, &text).unwrap();
@@ -888,18 +877,18 @@ mod tests {
             std::fs::write(dir.join("manifest.json"),
                 serde_json::json!({"event_count": count, "content_hash_fnv1a64": fnv1a64(body.as_bytes())}).to_string()).unwrap();
         };
-        assert!(load(&events).unwrap_err().starts_with("NOT_COMMITTED"));
+        assert!(load(&dir).unwrap_err().starts_with("NOT_COMMITTED"));
         manifest(1, &text);
-        assert_eq!(load(&events).unwrap().events.len(), 1);
+        assert_eq!(load(&dir).unwrap().events.len(), 1);
         manifest(2, &text);
-        assert!(load(&events).unwrap_err().starts_with("CORRUPT"), "count differs");
+        assert!(load(&dir).unwrap_err().starts_with("CORRUPT"), "count differs");
         std::fs::write(&events, format!("{line}\n{line}\n")).unwrap();
         manifest(2, &text);
-        assert!(load(&events).unwrap_err().contains("content hash"), "bytes differ");
+        assert!(load(&dir).unwrap_err().contains("content hash"), "bytes differ");
         let garbled = format!("{line}\nnot json\n");
         std::fs::write(&events, &garbled).unwrap();
         manifest(2, &garbled);
-        assert_eq!(load(&events).unwrap_err(), "CORRUPT: 1 unreadable lines");
+        assert_eq!(load(&dir).unwrap_err(), "CORRUPT: unreadable lines");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -922,15 +911,15 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("mr-blank-lines-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("events.jsonl");
+        std::fs::write(dir.join(partition_events::PLAIN), bytes).unwrap();
         std::fs::write(dir.join("manifest.json"), serde_json::json!({"event_count": 1, "content_hash_fnv1a64": fnv1a64(bytes)}).to_string()).unwrap();
-        assert_eq!(verify_committed(&path, bytes).unwrap().lines, 1);
+        assert_eq!(partition_events::read(&dir, |_, _| Ok::<(), String>(())).unwrap().lines, 1);
         assert_eq!(read_lines(bytes, |e| e.to_string(), |_, _| Ok(())).unwrap(), (1, fnv1a64(bytes)));
         let mut numbers = Vec::new();
         read_lines(bytes, |e| e.to_string(), |number, _| { numbers.push(number); Ok(()) }).unwrap();
         assert_eq!(numbers, vec![3], "line numbers count the blank lines too");
-        let decoded = decode_events(&path, bytes, |_, _| true);
-        assert!(decoded.as_ref().is_err_and(|e| e.contains("unreadable")), "{decoded:?}");
+        let loaded = load(&dir);
+        assert!(loaded.as_ref().is_err_and(|e| e.contains("unreadable")), "{loaded:?}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -941,8 +930,7 @@ mod tests {
         assert!(Partition::new("shioaji", "STK", "2330", "2026-09-29/..", "DAY").is_err());
         assert!(Partition::new("shio/aji", "STK", "2330", "2026-09-29", "DAY").is_err());
         let p = Partition::new("Shioaji", "stk", "2330", "2026-09-29", "day").unwrap();
-        let path = p.events_path(Path::new("H"));
-        assert!(path.ends_with("source=shioaji/market=STK/trading_date=2026-09-29/session=DAY/2330/events.jsonl"));
+        assert!(p.dir(Path::new("H")).ends_with("source=shioaji/market=STK/trading_date=2026-09-29/session=DAY/2330"));
     }
 
     #[test]
@@ -1014,7 +1002,7 @@ mod tests {
 
     fn session(partition: Partition, events: Vec<MarketEvent>, due: Vec<i64>) -> ReplaySession {
         let lines = events.len() as u64;
-        let loaded = Loaded { events, due, unreadable: 0, committed: Committed { content_hash: String::new(), lines } };
+        let loaded = Loaded { events, due, unreadable: 0, committed: Committed { content_hash: String::new(), lines, manifest: serde_json::Value::Null } };
         ReplaySession::new("r1".into(), Arc::new(Recording::new(partition, PathBuf::new(), loaded)), 7)
     }
 
@@ -1073,7 +1061,7 @@ mod tests {
         let events = vec![at(trade(code, 1, 100, false), 1, 1_000)];
         let due = due_times(&events);
         let partition = Partition::new("shioaji", "STK", code, "2026-09-29", "DAY").unwrap();
-        Arc::new(Recording::new(partition, PathBuf::new(), Loaded { events, due, unreadable: 0, committed: Committed { content_hash: hash.into(), lines: 1 } }))
+        Arc::new(Recording::new(partition, PathBuf::new(), Loaded { events, due, unreadable: 0, committed: Committed { content_hash: hash.into(), lines: 1, manifest: serde_json::Value::Null } }))
     }
 
     /// Reopening a day finds it loaded with its checkpoints; one materialized again since is read anew; past the cap the
@@ -1131,12 +1119,12 @@ mod tests {
         let partition = |date: &str, code: &str| Partition { source: "shioaji".into(), market: "STK".into(), code: code.into(),
                                                              trading_date: date.into(), session: "DAY".into() };
         let write = |dir: &Path, partition: &Partition, manifest: bool| {
-            let path = partition.events_path(dir);
-            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-            std::fs::write(&path, b"{}\n").unwrap();
+            let dir = partition.dir(dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join(partition_events::PLAIN), b"{}\n").unwrap();
             if manifest {
                 let body = serde_json::json!({"event_count": 1, "content_hash_fnv1a64": fnv1a64(b"{}\n")});
-                std::fs::write(path.with_file_name("manifest.json"), body.to_string()).unwrap();
+                std::fs::write(dir.join("manifest.json"), body.to_string()).unwrap();
             }
         };
         let (sealed, sealed_other, open, pending) =
@@ -1151,9 +1139,9 @@ mod tests {
         assert_eq!(prune_provisional(&out, &historical), 2);
         let day = |date: &str| out.join("source=shioaji").join("market=STK").join(format!("trading_date={date}"));
         assert!(!day("2026-09-28").exists(), "the day's only partition went, and its directories with it");
-        assert!(!sealed_other.events_path(&out).parent().unwrap().exists());
-        assert!(open.events_path(&out).is_file(), "not materialized: stays");
-        assert!(pending.events_path(&out).is_file(), "no manifest in the historical store yet: stays");
+        assert!(!sealed_other.dir(&out).exists());
+        assert!(open.dir(&out).is_dir(), "not materialized: stays");
+        assert!(pending.dir(&out).is_dir(), "no manifest in the historical store yet: stays");
         assert!(historical.join("source=shioaji").exists(), "the historical store is not touched");
         assert_eq!(prune_provisional(&out, &historical), 0, "nothing more to remove");
 

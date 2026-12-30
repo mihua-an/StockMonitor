@@ -1,7 +1,10 @@
-// 帳務: how money, prices, quantities, percentages and profit read in the market being shown (split out of
-// pages/account.js).
-import { $ } from "../../core/utility.js";
-import { VIEW_META, account, accountReadViews } from "./account_state.js";
+// 帳務: which ledger and market the page shows, and how its figures read there (core/ledger_money.js with the page's market).
+import { MISSING, moneyText, percentText, priceText } from "../../core/ledger_money.js";
+import { signedValueClass } from "../../core/market_color_policy.js";
+import { taipeiDateKey } from "../../market_data/taipei_time.js";
+import { account } from "./account_state.js";
+
+export { MISSING, minutesText, percentText, qtyText, ratioText } from "../../core/ledger_money.js";
 
 export function isPaperWalletMode() {
   return account.mode === "paper";
@@ -42,76 +45,29 @@ export function setMessage(text, isError = false) {
   if (text && !isError) noticeTimer = setTimeout(() => { notice.hidden = true; }, NOTICE_CLEAR_MS);
 }
 
-export function formatMoney(value, market = account.market) {
-  return accountReadViews.money(value, market);
+export const money = (value) => moneyText(value, account.market);
+export const price = (value) => priceText(value, account.market);
+
+/** A figure in its direction's colour (賺紅賠綠). */
+export function profit(value) {
+  return value === null || value === undefined ? MISSING : `<span class="${signedValueClass(value)}">${money(value)}</span>`;
 }
 
-export function formatTradePrice(value, market = account.market) {
-  return accountReadViews.price(value, market);
+/** An amount in a filled cell, where its text has no colour of its own: with its sign. */
+export const signedMoney = (value, text = money) => `${value > 0 ? "+" : value < 0 ? "−" : ""}${text(Math.abs(value))}`;
+
+/** A 0..1 return in its direction's colour. */
+export function returnRate(value) {
+  return value === null || value === undefined ? MISSING : `<span class="${signedValueClass(value)}">${percentText(value, 2)}</span>`;
 }
 
-export function formatSignedMoney(value, market = account.market) {
-  return accountReadViews.signedMoney(value, market);
+/** Today on the ledger's market (the ledger's business date once its dashboard is read). */
+export function ledgerToday() {
+  return String(account.dashboard?.capital?.[account.market]?.today || taipeiDateKey(Date.now()));
 }
 
-export function formatQty(value) {
-  return accountReadViews.qty(value);
-}
-
-export function formatPercent(value, digits = 2) {
-  return accountReadViews.percent(value, digits);
-}
-
-export function formatSignedPercent(value, digits = 2) {
-  return accountReadViews.signedPercent(value, digits);
-}
-
-export function formatRatio(value) {
-  return accountReadViews.ratio(value);
-}
-
-export function formatMetricMoney(value) {
-  if (value === null || value === undefined || value === "") return "-";
-  return accountReadViews.money(value, account.market);
-}
-
-export function profitClass(value) {
-  return accountReadViews.profitClass(value);
-}
-
-export function currentAnalytics() {
-  return account.dashboard?.analytics?.[account.market] || null;
-}
-
-export function dailyActionIcon(kind) {
-  if (kind === "chart") {
-    return `<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 18V6M4 18H20M7 14l4-4 3 3 5-6"></path></svg>`;
-  }
-  return `<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 20h4l11-11-4-4L4 16v4zM13.5 6.5l4 4"></path></svg>`;
-}
-
-export function updateActualAccountPageTitle(view = account.currentView, analytics = currentAnalytics()) {
-  const titleEl = $("actualAccountViewTitle");
-  if (!titleEl) return;
-  const [baseTitle, subtitle = ""] = VIEW_META[view] || VIEW_META.home;
-  if (isPaperWalletMode()) {
-    const paperTitles = {
-      home: "模擬帳務",
-      holdings: "模擬庫存",
-      stockStats: "個股數據",
-      daily: "每日明細",
-      pairs: "配對明細",
-      daytrade: "當沖分析",
-      orders: "委託紀錄",
-      mobile: "手機卡片（只在電腦）",
-      trades: "交易資料",
-      errors: "資料檢查",
-    };
-    titleEl.textContent = paperTitles[view] || "模擬帳務";
-  } else {
-    titleEl.textContent = baseTitle;
-  }
-  // 交易資料's subtitle is its count (renderTrades writes it when the trades are read).
-  const subtitleEl = $("actualAccountSubtitle");
-  if (subtitleEl && view !== "trades") subtitleEl.textContent = subtitle;
+/** A date without its year while it is this year's: "10-02", else "2025-10-02". */
+export function dayText(day) {
+  const text = String(day || "");
+  return text.slice(0, 4) === ledgerToday().slice(0, 4) ? text.slice(5) : text;
 }

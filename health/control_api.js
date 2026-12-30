@@ -56,7 +56,8 @@ function createControllerHttpApi({ host, port, token, identity, supervisor, coll
     if (!authorized(request)) return send(response, 401, { ok: false, error: "CONTROLLER_AUTH_REQUIRED" });
     try {
       if (request.method === "GET" && url.pathname === "/health") {
-        return send(response, 200, { ok: true, protocol: PROTOCOL, ...identity(), stopping: supervisor.stopping });
+        return send(response, 200, { ok: true, protocol: PROTOCOL, ...identity(), stopping: supervisor.stopping,
+          startup_progress_at: supervisor.startupProgressAt() });
       }
       if (request.method === "GET" && url.pathname === "/status") {
         return send(response, 200, { ok: true, protocol: PROTOCOL, ...identity(), services: supervisor.status(), stopping: supervisor.stopping,
@@ -65,6 +66,8 @@ function createControllerHttpApi({ host, port, token, identity, supervisor, coll
       if (request.method === "GET" && url.pathname === "/status/startup") {
         return send(response, 200, { ok: true, schema: "stock-monitor-startup-status-v3",
           attempt: { ...supervisor.attempt, health_instance: identity().instance_id }, services: supervisor.startup, supervisor: supervisor.status(),
+          // The newest progress of a start still being made: a UI waiting for any service extends its wait by it.
+          progress_at: supervisor.startupProgressAt(),
           // The history folder move that holds every service start (health/main.js), while it runs; null otherwise.
           storage_move: storageMove() });
       }
@@ -204,4 +207,4 @@ function createControllerHttpApi({ host, port, token, identity, supervisor, coll
   };
 }
 
-module.exports = { createControllerHttpApi, PROTOCOL };
+module.exports = { createControllerHttpApi };

@@ -11,9 +11,6 @@ export const holdingPages = new Map(HOLDINGS_LEDGERS.map((ledger) => [ledger.pag
 export let activeWatchPageId = "";
 export function setWatchPages(pages, loadError = "") { watchPages = pages; watchPagesLoadError = loadError; }
 export function setActiveWatchPageId(id) { activeWatchPageId = id; }
-// A list too narrow for its table shows 總覽 whatever page is chosen; the choice itself stays.
-export let productListOverviewOnly = false;
-export function setProductListOverviewOnly(on) { productListOverviewOnly = Boolean(on); }
 
 export function overviewPage() {
   const seen = new Set();
@@ -42,7 +39,7 @@ const NO_PAGE_YET = Object.freeze({ id: "", name: "", codes: Object.freeze([]), 
 
 export function activePage() {
   if (!activeWatchPageId) return NO_PAGE_YET;
-  if (productListOverviewOnly || activeWatchPageId === "overview") return overviewPage();
+  if (activeWatchPageId === "overview") return overviewPage();
   if (holdingPages.has(activeWatchPageId)) return holdingPages.get(activeWatchPageId);
   return watchPages.find((page) => String(page?.market || "tw").toLowerCase() !== "us" && String(page.id) === String(activeWatchPageId)) || overviewPage();
 }

@@ -17,6 +17,16 @@
   background: var(--surface-app);
 }
 
+/* 交易模擬 stands in its own place beside the page container (styles/pages/simulator.css). */
+body[data-active-page="simulator"] .main {
+  display: none;
+}
+
+/* A practice has no trade to enter into the ledger. */
+body[data-active-page="simulator"] .dock-add-trade-btn {
+  display: none;
+}
+
 /* ===== Page Layout ===== */
 .page-container {
   height: 100%;

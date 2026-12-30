@@ -6,35 +6,31 @@
 // The usage line is the provider's own report (GET /api/shioaji/status: subscription_connections).
 
 import { apiGet } from "../core/api.js";
-import { inFlight, runSingleFlight } from "../core/user_action.js";
 import { $ } from "../core/utility.js";
-import { setNote, showToast } from "../core/settings_ui.js";
-import { saveVersionedSetting } from "../core/settings_write.js";
+import { createVersionedSection } from "../core/settings_write.js";
 
-const PATH = "/api/config/broker_connections";
-
-// Each visit of the page is a generation: work started for one never writes into the next.
-let generation = 0;
-let config = null;   // GET /api/config/broker_connections
-
-// Every failure this page shows is also a record (the window's console warnings land in the run's error.log).
-function recordFailure(operation, target, detail) {
-  console.warn(`[settings/broker connections: ${operation} ${target}] failed`, detail);
-}
-
-// An error stays left of 儲存 until the next save; a success floats.
-function setMessage(text, isError = false) {
-  setNote($("brokerConnectionsMessage"), text, isError);
-}
+const section = createVersionedSection({
+  path: "/api/config/broker_connections", name: "broker connections", button: "brokerConnectionsSaveBtn", message: "brokerConnectionsMessage",
+  savedText: "已儲存並生效：增加的連線與訂閱數立即可用；比使用中少時會重新登入重新分配",
+  values: () => ({ shioaji: draft() }),
+  problem() {
+    if (choices()) return "";
+    section.recordFailure("reading", "GET /api/config/broker_connections", "the response holds no choices");
+    return "讀取失敗：設定服務沒有提供可選的值";
+  },
+  render,
+  update: updateSave,
+  loaded: loadUsage,
+});
 
 function choices() {
-  const shioaji = config?.choices?.shioaji;
-  return shioaji?.connections && shioaji?.per_connection_limit ? config.choices : null;
+  const answered = section.config?.choices, shioaji = answered?.shioaji;
+  return shioaji?.connections && shioaji?.per_connection_limit ? answered : null;
 }
 
 // The saved values, or the domain's defaults while nothing was saved.
 function saved() {
-  const entry = config?.latest?.values?.shioaji || choices()?.defaults?.shioaji || {};
+  const entry = section.config?.latest?.values?.shioaji || choices()?.defaults?.shioaji || {};
   return { connections: Number(entry.connections), per_connection_limit: Number(entry.per_connection_limit) };
 }
 
@@ -61,7 +57,7 @@ function updateSave() {
   const button = $("brokerConnectionsSaveBtn");
   if (!button) return;
   const dirty = s.connections !== d.connections || s.per_connection_limit !== d.per_connection_limit;
-  button.disabled = !choices() || inFlight(button) || !dirty;
+  button.disabled = !choices() || section.saving || !dirty;
 }
 
 function render() {
@@ -84,69 +80,25 @@ export function usageText(status) {
   return `${open.length} 條・${status.active_subscription_count} 個（${rows}）`;
 }
 
-async function loadUsage(gen) {
+async function loadUsage(shown) {
   let status = null;
   try {
     status = await apiGet("/api/shioaji/status");
   } catch (error) {
-    recordFailure("reading", "GET /api/shioaji/status", error);
+    section.recordFailure("reading", "GET /api/shioaji/status", error);
   }
-  if (gen !== generation) return;
-  if (status?.ok === false) recordFailure("reading", "GET /api/shioaji/status", status.error ?? status);
+  if (!shown()) return;
+  if (status?.ok === false) section.recordFailure("reading", "GET /api/shioaji/status", status.error ?? status);
   const node = $("brokerConnectionsUsage");
   if (node) node.textContent = usageText(status);
 }
 
-async function load(gen) {
-  const result = await apiGet(PATH);
-  if (gen !== generation) return;
-  config = result?.ok ? result : null;
-  if (!config) {
-    recordFailure("reading", `GET ${PATH}`, result?.error ?? result);
-    setMessage(`讀取失敗：${result?.error || "設定服務沒有回應"}`, true);
-  } else if (!choices()) {
-    recordFailure("reading", `GET ${PATH}`, "the response holds no choices");
-    setMessage("讀取失敗：設定服務沒有提供可選的值", true);
-  }
-  render();
-  await loadUsage(gen);
-}
-
-// One save of the page visit `gen` (the click's): its outcome and the reload after it are shown only while that visit
-// is still the page on screen.
-async function save(gen) {
-  const outcome = await saveVersionedSetting({ path: PATH, expectedRevision: config?.pointer?.latest, values: { shioaji: draft() }, recordFailure });
-  if (gen !== generation) return;
-  if (outcome.ok) showToast("已儲存並生效：增加的連線與訂閱數立即可用；比使用中少時會重新登入重新分配");
-  else setMessage(outcome.text, true);
-  await load(gen);
-}
-
 export function initBrokerConnectionSettings() {
-  generation += 1;
-  const gen = generation;
   $("brokerConnectionsMax")?.addEventListener("change", updateSave);
   $("brokerConnectionsLimit")?.addEventListener("change", updateSave);
-  const button = $("brokerConnectionsSaveBtn");
-  // One save at a time: a second click while one is on its way joins it instead of sending the same revision again.
-  button?.addEventListener("click", () => {
-    const clicked = generation;
-    setMessage("");
-    const flight = runSingleFlight(button, () => save(clicked));
-    updateSave();
-    flight
-      .catch((error) => {
-        recordFailure("reloading after saving", "broker connection settings", error);
-        if (clicked === generation) setMessage(`讀取失敗：${error?.message || error}`, true);
-      })
-      .then(() => { if (clicked === generation) updateSave(); });
-  });
-  load(gen).catch((error) => {
-    recordFailure("reading", "broker connection settings", error);
-    if (gen === generation) setMessage(`讀取失敗：${error?.message || error}`, true);
-  });
+  section.open();
 }
 
 export function disposeBrokerConnectionSettings() {
-  generation += 1;
+  section.close();
 }

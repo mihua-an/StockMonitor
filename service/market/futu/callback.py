@@ -7,6 +7,7 @@ import time
 from datetime import datetime
 from typing import Any, Callable, Mapping
 
+from service.market.futu.instrument_code import market_of
 from service.market.shared.callback_queue import CallbackQueueMeter
 from service.market.shared.native_values import DEFAULT_PRICE_SCALE
 from service.market.shared.provider import ProviderThinCallbackAdapter
@@ -109,6 +110,10 @@ _LABEL_TIMED = frozenset({"quote", "minute_bar"})
 _TIME_LABEL = {"time_label": True}
 
 
+# A kind.reason not rejected for this long has stopped: its total is written (settle_rejections).
+REJECTIONS_SETTLED_SECONDS = 10.0
+
+
 class FutuThinCallbackAdapter(ProviderThinCallbackAdapter):
     """Decode OpenD callbacks and directly admit immutable events to Rust."""
 
@@ -146,6 +151,8 @@ class FutuThinCallbackAdapter(ProviderThinCallbackAdapter):
         self._cached_book_last: dict[str, Any] | None = None
         # Rejections by kind.reason: what decides when a repeat is written to the log (_record_rejection).
         self._rejected_by: dict[str, int] = {}
+        # kind.reason -> (count last written to the log, when the newest one came): settle_rejections writes the total.
+        self._rejections_open: dict[str, tuple[int, float]] = {}
         # How far the SDK callback queue is behind, and the backlog verdict (OpenD queues pushes without bound).
         self._queue = CallbackQueueMeter("futu", log=_failure_log)
 
@@ -156,9 +163,26 @@ class FutuThinCallbackAdapter(ProviderThinCallbackAdapter):
             self._last_rejection = {"kind": kind, "ret_code": ret_code, "message": str(data)[:200]}
             count = self._rejected_by.get(key, 0) + 1
             self._rejected_by[key] = count
-        # Written on the 1st, 10th, 100th ... rejection of a kind.reason, so a broken feed cannot flood the log.
-        if count == 1 or math.log10(count).is_integer():
+            # Written on the 1st, 10th, 100th ... rejection of a kind.reason, so a broken feed cannot flood the log.
+            written = count == 1 or math.log10(count).is_integer()
+            logged = count if written else self._rejections_open.get(key, (0, 0.0))[0]
+            self._rejections_open[key] = (logged, time.monotonic())
+        if written:
             _failure_log.warning("[FUTU] %s row rejected (%s): %s (%d so far)", kind, ret_code, str(data)[:200], count)
+
+    def settle_rejections(self, now: float | None = None) -> None:
+        """Write the total of every kind.reason that stopped being rejected: the log otherwise ends at the last power
+        of ten, up to ten times short. Called with the shard's reports; ``now`` None: at the end, whatever is open."""
+        totals = []
+        with self._publish_lock:
+            for key, (logged, newest) in list(self._rejections_open.items()):
+                if now is not None and now - newest < REJECTIONS_SETTLED_SECONDS:
+                    continue
+                del self._rejections_open[key]
+                if self._rejected_by[key] > logged:
+                    totals.append((key, self._rejected_by[key]))
+        for key, count in totals:
+            _failure_log.warning("[FUTU] %s rejections stopped: %d in all since this process started", key, count)
 
     def _book_side(self, values: Any) -> list[dict[str, Any]]:
         """Book levels with a readable price and size; a level without one is left out and counted."""
@@ -180,13 +204,14 @@ class FutuThinCallbackAdapter(ProviderThinCallbackAdapter):
             result.append({"price": level_price, "volume": level_volume})
         return result
 
-    def _publish(self, kind: str, raw: Any) -> dict[str, Any]:
+    def _publish(self, kind: str, raw: Any, arrival_ns: int | None = None) -> dict[str, Any]:
+        """Publish one push's rows. ``arrival_ns``: when the push reached this provider (now, when it is decoded here)."""
         # One bad row (NaN, a non-numeric level) must not raise out of the loop: the rest of the batch would be lost, the
         # lane already marked alive, and nothing would count the loss. Each row stands alone.
         accepted, rejected = 0, {}
         for row in _rows(raw):
             try:
-                reason = self._publish_row(kind, row)
+                reason = self._publish_row(kind, row, arrival_ns or time.time_ns())
             except Exception as exc:
                 record_failure(_failure_log, f"decoding a Futu {kind} row", exc)
                 self._record_rejection(kind, "decode_error", f"{type(exc).__name__}: {exc}")
@@ -258,16 +283,15 @@ class FutuThinCallbackAdapter(ProviderThinCallbackAdapter):
                         "total_amount": number("turnover", "amount"), "status": str(row.get("market_state") or "live"),
                         "average": price("avg_price", "average_price")})
 
-    def _publish_row(self, kind: str, row: Mapping[str, Any]) -> str | None:
+    def _publish_row(self, kind: str, row: Mapping[str, Any], arrival_ns: int) -> str | None:
         """None when the row entered the Rust sink; otherwise why it did not."""
         # A row names its own instrument; one without a code is refused, never attributed to a guessed product.
         code = str(row.get("code") or "").strip().upper()
         if not code:
             self._record_rejection(kind, "missing_code", row)
             return "missing_code"
-        market = code.split(".", 1)[0] if "." in code else "US"
+        market = market_of(code)
         key = (code, kind)
-        arrival_ns = time.time_ns()
         if _cached_book(kind, row):
             # not an error: OpenD's cached replay names no time, so no partition; dropped and counted (cached_books).
             with self._publish_lock:
@@ -297,7 +321,8 @@ class FutuThinCallbackAdapter(ProviderThinCallbackAdapter):
             sequence = self._sequences.get(key, 0) + 1
             self._sequences[key] = sequence
             if kind == "trade" and not data["trade_id"]:
-                data["trade_id"] = str(sequence)
+                # Labelled as our own row, never a number: Market Runtime compares OpenD's numbers to know a copy.
+                data["trade_id"] = f"row:{sequence}"
             accepted = self._sink.publish(RustLiveEvent(
                 source="futu", market=market, code=code, generation=max(0, int(self._generation())),
                 sequence=sequence, event_type=kind, exchange_ts_ns=exchange_ns, arrival_ns=arrival_ns, data=data,
@@ -320,7 +345,7 @@ class FutuThinCallbackAdapter(ProviderThinCallbackAdapter):
         where the live stream takes over (accum.rs). Returns (published, skipped). A 分時 point of a minute that has
         not traded (is_blank, no price) is skipped, not an error."""
         code = str(code).strip().upper()
-        market = code.split(".", 1)[0] if "." in code else "US"
+        market = market_of(code)
         cutoff = int(cutoff_ns)
         flags = {"time_label": True, "backfill": True, "backfill_cutoff_ns": cutoff}
         published = skipped = 0
@@ -361,7 +386,7 @@ class FutuThinCallbackAdapter(ProviderThinCallbackAdapter):
         It is instrument data asked of OpenD, not a print: stamped with the time it was read, like Shioaji's. Returns
         whether the queue to Market Runtime took it; Market Runtime's own answer goes to ``on_verdict``."""
         code = str(code).strip().upper()
-        market = code.split(".", 1)[0] if "." in code else "US"
+        market = market_of(code)
         now_ns = time.time_ns()
         with self._publish_lock:
             key = (code, "reference")

@@ -25,7 +25,7 @@
 
 use crate::calendar::{CalKey, Calendar};
 use crate::event::{
-    days_from_civil, is_session_partitioned, market_offset_seconds, parse_calendar_date, wal_partition, ClockScope, EventFlags,
+    days_from_civil, market_offset_seconds, parse_calendar_date, wal_partition, ClockScope, EventFlags,
     MarketEvent, Payload, COVERAGE_CONTROL, EVENT_SCHEMA_VERSION, LOSS_CONTROL, SOURCE_GAP,
 };
 use serde::{Deserialize, Serialize};
@@ -382,7 +382,8 @@ struct LossDetail {
 
 /// Whether the exchange-time span [from_ns, to_ns] touches a trading minute or a print instant of a partition
 /// (config/trading_sessions.json; minutes past 1440 are the next calendar day's, a FUT NIGHT after midnight).
-pub fn covers_trading(calendar: &Calendar, id: &PartitionId, from_ns: i64, to_ns: i64) -> bool {
+/// `last_trading_day`: whether what is asked about trades for the last time on the partition's date.
+pub fn covers_trading(calendar: &Calendar, id: &PartitionId, last_trading_day: bool, from_ns: i64, to_ns: i64) -> bool {
     let Some((y, m, d)) = parse_calendar_date(&id.trading_date) else { return false };
     let day_start_ns = days_from_civil(y, m, d) as i128 * 86_400 * 1_000_000_000;
     // Exchange-local nanoseconds since the partition date's midnight.
@@ -392,17 +393,19 @@ pub fn covers_trading(calendar: &Calendar, id: &PartitionId, from_ns: i64, to_ns
     };
     let (start, end) = (local(from_ns), local(to_ns));
     let minute = |m: i32| m as i128 * 60_000_000_000;
-    let key = CalKey { source: &id.source, market: &id.market,
-        session: is_session_partitioned(&id.source, &id.market).then_some(id.session.as_str()), date: Some(&id.trading_date) };
+    let key = CalKey::of_partition(&id.source, &id.market, &id.session, &id.trading_date, last_trading_day);
     calendar.segments(key).iter().any(|segment| {
         segment.intervals.iter().any(|(open, close)| start < minute(*close + 1) && end >= minute(*open))
             || segment.print_instants.iter().any(|instant| start <= minute(*instant) && minute(*instant) <= end)
     })
 }
 
-/// Whether `id` can be a session at all: a Shioaji partition other than a NIGHT (dated by the day it opened) exists
-/// only on a trading day.
+/// Whether `id` can be a session at all: a Shioaji partition exists only on a trading day, a NIGHT by the day it opened
+/// (it opens on the evening of a trading day, also of the last one before a holiday).
 pub type TradingDay<'a> = &'a dyn Fn(&str) -> bool;
+
+/// Whether a code's contract trades for the last time on the date of its partition (state::Engine::is_last_trading_day).
+pub type LastTradingDay<'a> = &'a dyn Fn(&PartitionId, &str) -> bool;
 
 /// The partition records Market Runtime keeps (in `Core`, folded under the lock events are sequenced under).
 #[derive(Debug, Default)]
@@ -698,15 +701,17 @@ impl Ledger {
     /// process recorded gets a restart: from the last moment that process is known to have been recording it (its
     /// newest stored exchange time, or the last stamp of its connection, whichever is later) to now. The same process
     /// reconnecting (its ingest connection dropped, or Market Runtime restarted) restarts nothing: it kept what it
-    /// could not send and reports what it dropped. Returns the records that got a restart.
-    pub fn hello(&mut self, source: &str, instance: &str, now_ns: i64) -> Vec<PartitionId> {
+    /// could not send and reports what it dropped. `ends_early`: whether everything in the partition trades for the last
+    /// time on its date (state::Engine::is_every_last_trading_day), so its trading ends with the expiring contracts.
+    /// Returns the records that got a restart.
+    pub fn hello(&mut self, source: &str, instance: &str, ends_early: &dyn Fn(&PartitionId) -> bool, now_ns: i64) -> Vec<PartitionId> {
         self.instances.insert(source.to_owned(), instance.to_owned());
         let mut restarted = Vec::new();
         for (id, row) in self.rows.iter_mut().filter(|(id, row)| id.source == source && row.open()) {
             if row.instance != instance && !row.instance.is_empty() && row.stored.accepted > 0 {
                 // Exchange times and this machine's clock are two clocks: the start is never past the end.
                 let from_ns = row.stored.last_ts_ns.max(row.recorded_until_ns).min(now_ns);
-                let during_trading = covers_trading(&self.calendar, id, from_ns, now_ns);
+                let during_trading = covers_trading(&self.calendar, id, ends_early(id), from_ns, now_ns);
                 row.restarts.push(Restart { from_ns, to_ns: now_ns, during_trading, backfill: BTreeMap::new() });
                 restarted.push(id.clone());
             }
@@ -750,9 +755,10 @@ impl Ledger {
         true
     }
 
-    /// Whether the partition trades (or prints) at `now_ns` or later: false once its trading is over.
-    pub fn trades_after(&self, id: &PartitionId, now_ns: i64) -> bool {
-        covers_trading(&self.calendar, id, now_ns, now_ns + 3 * 86_400 * 1_000_000_000)
+    /// Whether a code of the partition trades (or prints) at `now_ns` or later: false once its trading is over.
+    /// `last_trading_day`: whether its contract trades for the last time on the partition's date.
+    pub fn trades_after(&self, id: &PartitionId, last_trading_day: bool, now_ns: i64) -> bool {
+        covers_trading(&self.calendar, id, last_trading_day, now_ns, now_ns + 3 * 86_400 * 1_000_000_000)
     }
 
     /// Whether the first print of `code` in `id` (at `first_ns`) is a late join, recorded as such when it is: its
@@ -764,7 +770,8 @@ impl Ledger {
         let Some((y, m, d)) = parse_calendar_date(&id.trading_date) else { return false };
         // The day before the partition's date: earlier than any of its trading (a NIGHT counts from its evening).
         let before_ns = (days_from_civil(y, m, d) - 1) * 86_400 * 1_000_000_000;
-        if since_ns <= before_ns || !covers_trading(&self.calendar, id, before_ns, since_ns) {
+        // Whether trading had begun: a contract's last trading day ends early and begins like any other.
+        if since_ns <= before_ns || !covers_trading(&self.calendar, id, false, before_ns, since_ns) {
             return false;
         }
         let code = code.to_uppercase();
@@ -830,9 +837,10 @@ impl Ledger {
     /// The SOURCE_GAP records an `ingest.loss` report is written as, one per partition it touches, each at an
     /// exchange time inside it (the report's start, or its end for the partition it ends in). Events the provider
     /// dropped are always a loss. A broker outage is one only for a partition whose trading (or a print instant) it
-    /// touches, of a day that is a session; its count is unknown to the provider and is written as at least one, the
+    /// touches (`last_trading_day`: the code's own hours that day), of a day that is a session; its count is unknown to the provider and is written as at least one, the
     /// least B must mark. `template` carries the provider's identity fields (generation, arrival, epoch).
-    pub fn loss_records(&self, source: &str, report: &LossReport, trading_day: TradingDay<'_>, template: &MarketEvent) -> Vec<MarketEvent> {
+    pub fn loss_records(&self, source: &str, report: &LossReport, trading_day: TradingDay<'_>, last_trading_day: LastTradingDay<'_>,
+                        template: &MarketEvent) -> Vec<MarketEvent> {
         let (from_ns, to_ns) = (report.from_ns.min(report.to_ns), report.from_ns.max(report.to_ns));
         let mut touched: Vec<(PartitionId, i64)> = Vec::new();
         for ts in [from_ns, to_ns] {
@@ -849,13 +857,16 @@ impl Ledger {
         // A closed session loses nothing any more: its record and its history are final.
         touched.into_iter().filter(|(id, _)| !self.is_closed(id)).filter(|(id, _)| {
             report.reason == LOSS_DROPPED
-                || (covers_trading(&self.calendar, id, from_ns, to_ns)
-                    && (id.source != "shioaji" || id.session == "NIGHT" || trading_day(&id.trading_date)))
+                || (covers_trading(&self.calendar, id, last_trading_day(id, &report.code), from_ns, to_ns)
+                    && (id.source != "shioaji" || trading_day(&id.trading_date)))
         }).map(|(id, ts)| {
             let detail = serde_json::to_string(&LossDetail { reason: report.reason.clone(), to_ns, connection: report.connection.clone() })
                 .unwrap_or_default();
             MarketEvent {
-                schema_version: EVENT_SCHEMA_VERSION, event_id: format!("loss:{}:{}:{}:{}:{}", id.source, id.market, report.code, report.reason, ts),
+                // Each report is its own event: reports that follow each other can start at one exchange time (a minute
+                // bar carries its minute's), and a reader keeps an event_id once -- the later reports' counts were lost.
+                schema_version: EVENT_SCHEMA_VERSION, event_id: format!("loss:{}:{}:{}:{}:{}:{}", id.source, id.market, report.code, report.reason, ts,
+                                                                        template.a_received_ns),
                 durable_sequence: 0, symbol: format!("{}:{}:{}", id.source, id.market, report.code.to_uppercase()),
                 provider: id.source.clone(), market: id.market.clone(), code: report.code.to_uppercase(), session: id.session.clone(),
                 trading_date: id.trading_date.clone(), exchange_ts_ns: if ts == to_ns { to_ns } else { from_ns }, time_quality: LOSS_CONTROL.into(),
@@ -982,12 +993,41 @@ mod tests {
     fn a_span_covers_trading_when_it_touches_a_trading_minute_or_a_print_instant() {
         let cal = Calendar::default();
         let stk = id("STK", "2026-09-29", "DAY");
-        assert!(covers_trading(&cal, &stk, taipei((2026, 9, 29), 600), taipei((2026, 9, 29), 601)));
-        assert!(!covers_trading(&cal, &stk, taipei((2026, 9, 29), 820), taipei((2026, 9, 29), 860)), "13:40-14:20: nothing trades");
-        assert!(covers_trading(&cal, &stk, taipei((2026, 9, 29), 860), taipei((2026, 9, 29), 875)), "14:30 盤後定價 is a print instant");
+        assert!(covers_trading(&cal, &stk, false, taipei((2026, 9, 29), 600), taipei((2026, 9, 29), 601)));
+        assert!(!covers_trading(&cal, &stk, false, taipei((2026, 9, 29), 820), taipei((2026, 9, 29), 860)), "13:40-14:20: nothing trades");
+        assert!(covers_trading(&cal, &stk, false, taipei((2026, 9, 29), 860), taipei((2026, 9, 29), 875)), "14:30 盤後定價 is a print instant");
         let night = id("FUT", "2026-09-29", "NIGHT");
-        assert!(covers_trading(&cal, &night, taipei((2026, 9, 30), 60), taipei((2026, 9, 30), 70)), "01:00 the next day is the night's");
-        assert!(!covers_trading(&cal, &night, taipei((2026, 9, 29), 600), taipei((2026, 9, 29), 700)), "the DAY's minutes are not the NIGHT's");
+        assert!(covers_trading(&cal, &night, false, taipei((2026, 9, 30), 60), taipei((2026, 9, 30), 70)), "01:00 the next day is the night's");
+        assert!(!covers_trading(&cal, &night, false, taipei((2026, 9, 29), 600), taipei((2026, 9, 29), 700)), "the DAY's minutes are not the NIGHT's");
+    }
+
+    /// decisions.md 期貨結算日的日盤只到 13:30: a broker outage at 13:32-13:40 of 2027-01-20 is a hole in the February
+    /// contract, which trades to 13:45, and none in the expiring month's, whose trading was over; a restart then
+    /// interrupts the partition only while something in it still trades.
+    #[test]
+    fn on_a_settlement_day_only_what_still_trades_after_1330_loses_anything() {
+        let at = |minute| taipei((2027, 1, 20), minute);
+        let day = id("FUT", "2027-01-20", "DAY");
+        let mut ledger = Ledger::default();
+        ledger.fold(&print("FUT", at(600), "TXFR1"), true);
+        let template = print("FUT", at(600), "TXFR1");
+        let expiring = |_: &PartitionId, code: &str| code == "TXFR1";
+        let report = |code: &str, from: i64| LossReport { market: "FUT".into(), code: code.into(), from_ns: at(from), to_ns: at(820), count: 0,
+            reason: LOSS_BROKER_OUTAGE.into(), connection: "c1".into() };
+        assert!(ledger.loss_records("shioaji", &report("TXFR1", 812), &|_: &str| true, &expiring, &template).is_empty());
+        assert_eq!(ledger.loss_records("shioaji", &report("TXF202702", 812), &|_: &str| true, &expiring, &template).len(), 1);
+        assert_eq!(ledger.loss_records("shioaji", &report("TXFR1", 805), &|_: &str| true, &expiring, &template).len(), 1, "it touched 13:25-13:30");
+        assert!(!ledger.trades_after(&day, true, at(812)) && ledger.trades_after(&day, false, at(812)));
+
+        let restarted = |ends_early: bool| {
+            let mut ledger = Ledger::default();
+            ledger.hello("shioaji", "p1", &|_| false, at(500));
+            ledger.fold(&print("FUT", at(600), "TXFR1"), true);
+            ledger.stamp("shioaji", at(812));
+            ledger.hello("shioaji", "p2", &|_| ends_early, at(820));
+            ledger.row(&day).unwrap().restarts[0].during_trading
+        };
+        assert_eq!((restarted(true), restarted(false)), (false, true));
     }
 
     /// 1104-C06-07: after a US half day's 17:00 close nothing trades until the overnight session.
@@ -998,12 +1038,12 @@ mod tests {
         let new_york = |day: i64, minute: i64| (days_from_civil(2026, 11, day) * 86_400 + minute * 60 + 5 * 3600) * 1_000_000_000;
         let partition = |date: &str| PartitionId { source: "futu".into(), market: "US".into(), trading_date: date.into(), session: "FULL".into() };
         let (half, whole) = (partition("2026-11-27"), partition("2026-11-26"));
-        assert!(!covers_trading(&cal, &half, new_york(27, 1050), new_york(27, 1140)), "17:30-19:00 of the half day");
-        assert!(covers_trading(&cal, &half, new_york(27, 1000), new_york(27, 1010)), "16:40: the shortened session still trades");
-        assert!(covers_trading(&cal, &whole, new_york(26, 1050), new_york(26, 1140)), "the same span of a whole day");
-        assert!(covers_trading(&cal, &half, new_york(27, 1250), new_york(27, 1260)), "the overnight session is not shortened");
-        assert!(covers_trading(&cal, &half, new_york(27, 800), new_york(27, 810)), "13:20: the half day's after-hours session trades from 13:00");
-        assert!(covers_trading(&cal, &half, new_york(27, 700), new_york(27, 710)), "11:40: the shortened regular session");
+        assert!(!covers_trading(&cal, &half, false, new_york(27, 1050), new_york(27, 1140)), "17:30-19:00 of the half day");
+        assert!(covers_trading(&cal, &half, false, new_york(27, 1000), new_york(27, 1010)), "16:40: the shortened session still trades");
+        assert!(covers_trading(&cal, &whole, false, new_york(26, 1050), new_york(26, 1140)), "the same span of a whole day");
+        assert!(covers_trading(&cal, &half, false, new_york(27, 1250), new_york(27, 1260)), "the overnight session is not shortened");
+        assert!(covers_trading(&cal, &half, false, new_york(27, 800), new_york(27, 810)), "13:20: the half day's after-hours session trades from 13:00");
+        assert!(covers_trading(&cal, &half, false, new_york(27, 700), new_york(27, 710)), "11:40: the shortened regular session");
     }
 
     #[test]
@@ -1029,14 +1069,14 @@ mod tests {
     fn a_minute_bar_filed_under_its_end_does_not_move_a_restart_past_the_moment_it_came() {
         let mut ledger = Ledger::default();
         let now = taipei((2026, 9, 29), 600);
-        ledger.hello("shioaji", "p1", now - 120_000_000_000);
+        ledger.hello("shioaji", "p1", &|_| false, now - 120_000_000_000);
         let mut bar = print("STK", now + 30_000_000_000, "2330");
         bar.flags.time_label = true;
         bar.arrival_ns = (now - 30_000_000_000) as u64;
         ledger.fold(&bar, true);
         let stk = id("STK", "2026-09-29", "DAY");
         assert_eq!(ledger.row(&stk).unwrap().stored.last_ts_ns, bar.arrival_ns as i64, "the label says no more than that it had arrived");
-        assert_eq!(ledger.hello("shioaji", "p2", now), vec![stk.clone()]);
+        assert_eq!(ledger.hello("shioaji", "p2", &|_| false, now), vec![stk.clone()]);
         let restart = &ledger.row(&stk).unwrap().restarts[0];
         assert_eq!((restart.from_ns, restart.to_ns), (bar.arrival_ns as i64, now));
     }
@@ -1045,9 +1085,9 @@ mod tests {
     fn a_restart_starts_no_later_than_it_ends_when_the_exchange_clock_runs_ahead() {
         let mut ledger = Ledger::default();
         let now = taipei((2026, 9, 29), 600);
-        ledger.hello("shioaji", "p1", now - 120_000_000_000);
+        ledger.hello("shioaji", "p1", &|_| false, now - 120_000_000_000);
         ledger.fold(&print("STK", now + 1_000_000_000, "2330"), true);
-        ledger.hello("shioaji", "p2", now);
+        ledger.hello("shioaji", "p2", &|_| false, now);
         let restart = &ledger.row(&id("STK", "2026-09-29", "DAY")).unwrap().restarts[0];
         assert_eq!((restart.from_ns, restart.to_ns), (now, now));
     }
@@ -1055,11 +1095,11 @@ mod tests {
     #[test]
     fn a_new_process_is_a_restart_of_its_open_partitions_and_the_same_one_reconnecting_is_not() {
         let mut ledger = Ledger::default();
-        ledger.hello("shioaji", "p1", taipei((2026, 9, 29), 530));
+        ledger.hello("shioaji", "p1", &|_| false, taipei((2026, 9, 29), 530));
         ledger.fold(&print("STK", taipei((2026, 9, 29), 600), "2330"), true);
         let stk = id("STK", "2026-09-29", "DAY");
-        assert!(ledger.hello("shioaji", "p1", taipei((2026, 9, 29), 610)).is_empty(), "the same process: it kept what it held");
-        assert_eq!(ledger.hello("shioaji", "p2", taipei((2026, 9, 29), 620)), vec![stk.clone()]);
+        assert!(ledger.hello("shioaji", "p1", &|_| false, taipei((2026, 9, 29), 610)).is_empty(), "the same process: it kept what it held");
+        assert_eq!(ledger.hello("shioaji", "p2", &|_| false, taipei((2026, 9, 29), 620)), vec![stk.clone()]);
         let row = ledger.row(&stk).unwrap();
         assert_eq!(row.restarts, vec![Restart { from_ns: taipei((2026, 9, 29), 610), to_ns: taipei((2026, 9, 29), 620), during_trading: true,
             backfill: BTreeMap::new() }]);
@@ -1100,13 +1140,13 @@ mod tests {
         assert!(ledger.backfill_reported("shioaji", &unstated));
         assert_eq!(ledger.row(&stk).unwrap().restarts[0].backfill["2330"].state, FILL_UNVERIFIED, "a live end states the volume after it");
         ledger.seal(&stk);
-        assert!(ledger.hello("shioaji", "p3", taipei((2026, 9, 29), 700)).is_empty(), "a sealed partition is frozen");
+        assert!(ledger.hello("shioaji", "p3", &|_| false, taipei((2026, 9, 29), 700)).is_empty(), "a sealed partition is frozen");
     }
 
     #[test]
     fn a_code_subscribed_once_trading_began_is_a_late_join_recorded_once_and_its_fill_verified() {
         let mut ledger = Ledger::default();
-        ledger.hello("shioaji", "p1", taipei((2026, 9, 29), 500));
+        ledger.hello("shioaji", "p1", &|_| false, taipei((2026, 9, 29), 500));
         ledger.fold(&print("STK", taipei((2026, 9, 29), 540), "2330"), true);
         let stk = id("STK", "2026-09-29", "DAY");
         let first = taipei((2026, 9, 29), 601);
@@ -1124,7 +1164,7 @@ mod tests {
         assert_eq!(ledger.row(&stk).unwrap().late_joins["2317"].fill.state, FILL_FILLED);
         assert!(!ledger.backfill_reported("shioaji", &FillReport { code: "2603".into(), ..report(1.0) }), "never asked");
         // A code a restart already asked for is filled from the open by that restart.
-        ledger.hello("shioaji", "p2", taipei((2026, 9, 29), 620));
+        ledger.hello("shioaji", "p2", &|_| false, taipei((2026, 9, 29), 620));
         ledger.backfill_requested(&stk, taipei((2026, 9, 29), 620), ["2603".to_owned()]);
         assert!(!ledger.late_join(&stk, "2603", taipei((2026, 9, 29), 620), taipei((2026, 9, 29), 621)));
         let night = id("FUT", "2026-09-29", "NIGHT");
@@ -1139,7 +1179,7 @@ mod tests {
         let mut ledger = Ledger::default();
         let night = id("FUT", "2026-09-29", "NIGHT");
         let at = |minute| taipei((2026, 9, 30), minute);
-        ledger.hello("shioaji", "p1", at(110));
+        ledger.hello("shioaji", "p1", &|_| false, at(110));
         ledger.fold(&print("FUT", at(111), "TXFR1"), true);
         assert!(ledger.late_join(&night, "TXFR1", at(110), at(111)));
         let join = json!({"cause": "late_join", "market": "FUT", "code": "TXFR1", "trading_date": "2026-09-29", "session": "NIGHT",
@@ -1147,7 +1187,7 @@ mod tests {
         assert!(ledger.gap_answered("shioaji", &join));
         // p2: its hello asks for the restart gap; its first live print after the start ends it; it stops unreported.
         let p2 = at(112);
-        assert_eq!(ledger.hello("shioaji", "p2", p2), vec![night.clone()]);
+        assert_eq!(ledger.hello("shioaji", "p2", &|_| false, p2), vec![night.clone()]);
         assert!(ledger.unfilled_gaps(&night, p2).contains(&join), "the late join p1 never filled goes to p2");
         ledger.backfill_requested(&night, p2, ["TXFR1".to_owned()]);
         let restart = json!({"cause": "restart", "market": "FUT", "code": "TXFR1", "trading_date": "2026-09-29", "session": "NIGHT",
@@ -1160,7 +1200,7 @@ mod tests {
         ledger.fold(&print("FUT", at(113), "TXFR1"), true);
         // p3: answered with the late join (still unfilled) and p2's restart gap, ended at p2's first live print.
         let p3 = at(114);
-        ledger.hello("shioaji", "p3", p3);
+        ledger.hello("shioaji", "p3", &|_| false, p3);
         let gaps = ledger.unfilled_gaps(&night, p3);
         assert_eq!(gaps.len(), 2);
         assert_eq!(gaps[1]["restart_to_ns"], json!(p2));
@@ -1174,11 +1214,11 @@ mod tests {
         assert!(ledger.unfilled_gaps(&night, p3).iter().all(|gap| gap["cause"] != "late_join"));
         // A restart's gap whose process stored no live print of the code is closed: the next restart starts there.
         let p4 = at(115);
-        ledger.hello("shioaji", "p4", p4);
+        ledger.hello("shioaji", "p4", &|_| false, p4);
         ledger.backfill_requested(&night, p4, ["MXFR1".to_owned()]);
         assert!(ledger.gap_answered("shioaji", &json!({"cause": "restart", "market": "FUT", "code": "MXFR1", "trading_date": "2026-09-29",
             "session": "NIGHT", "after_ns": at(100), "restart_to_ns": p4})));
-        ledger.hello("shioaji", "p5", at(116));
+        ledger.hello("shioaji", "p5", &|_| false, at(116));
         assert!(ledger.unfilled_gaps(&night, at(116)).iter().all(|gap| gap["code"] != "MXFR1"));
         assert_eq!(ledger.row(&night).unwrap().restarts[2].backfill["MXFR1"].state, FILL_FAILED);
     }
@@ -1191,8 +1231,8 @@ mod tests {
         let weekday = |_: &str| true;
         let report = |from: i64, to: i64| LossReport { market: "STK".into(), code: "2317".into(), from_ns: taipei((2026, 9, 29), from),
             to_ns: taipei((2026, 9, 29), to), count: 0, reason: LOSS_BROKER_OUTAGE.into(), connection: "c2".into() };
-        assert!(ledger.loss_records("shioaji", &report(830, 840), &weekday, &template).is_empty(), "13:50-14:00 trades nothing");
-        let records = ledger.loss_records("shioaji", &report(610, 615), &weekday, &template);
+        assert!(ledger.loss_records("shioaji", &report(830, 840), &weekday, &|_, _| false, &template).is_empty(), "13:50-14:00 trades nothing");
+        let records = ledger.loss_records("shioaji", &report(610, 615), &weekday, &|_, _| false, &template);
         assert_eq!(records.len(), 1);
         assert_eq!((records[0].flags.gap_before, records[0].code.as_str()), (1, "2317"), "an unknown count is at least one");
         for record in &records {
@@ -1201,11 +1241,42 @@ mod tests {
         let row = ledger.row(&id("STK", "2026-09-29", "DAY")).unwrap();
         assert_eq!((row.gap_codes(), row.completeness()), (vec!["2317".to_owned()], "complete"));
         let dropped = LossReport { reason: LOSS_DROPPED.into(), count: 3, ..report(830, 831) };
-        for record in ledger.loss_records("shioaji", &dropped, &weekday, &template) {
+        for record in ledger.loss_records("shioaji", &dropped, &weekday, &|_, _| false, &template) {
             ledger.fold(&record, true);
         }
         let row = ledger.row(&id("STK", "2026-09-29", "DAY")).unwrap();
         assert_eq!((row.stored.dropped, row.completeness()), (3, "gap_detected"), "dropped events are always a loss");
+    }
+
+    #[test]
+    fn two_reports_of_one_exchange_time_are_two_losses_to_every_reader() {
+        // US 12-21 open: rejected minute bars all carry their minute's time, so report after report started at 22:30:00;
+        // the partitions' producer_dropped_count missed about 35,000 of 121,000.
+        let ledger = Ledger::default();
+        let mut template = print("STK", taipei((2026, 9, 29), 600), "2330");
+        let report = LossReport { market: "STK".into(), code: "2330".into(), from_ns: taipei((2026, 9, 29), 600), to_ns: taipei((2026, 9, 29), 600),
+            count: 40, reason: LOSS_DROPPED.into(), connection: "ingest".into() };
+        let mut records = Vec::new();
+        for (n, received) in [(1u64, 1_000u64), (2, 2_000)] {
+            template.a_received_ns = received;
+            for mut record in ledger.loss_records("shioaji", &report, &|_: &str| true, &|_, _| false, &template) {
+                record.durable_sequence = n;
+                records.push(record);
+            }
+        }
+        assert_eq!(crate::wal_session::dedupe(records).1.producer_dropped, 80);
+    }
+
+    #[test]
+    fn an_outage_on_a_holidays_evening_is_no_night_session() {
+        // 12-25 was closed: two short outages that evening made a FUT NIGHT record, and the card waited for its close.
+        let ledger = Ledger::default();
+        let template = print("FUT", taipei((2026, 12, 25), 1100), "TXFR1");
+        let trading = |date: &str| date != "2026-12-25";
+        let report = |day: i64| LossReport { market: "FUT".into(), code: "TXFR1".into(), from_ns: taipei((2026, 12, day), 1100),
+            to_ns: taipei((2026, 12, day), 1101), count: 0, reason: LOSS_BROKER_OUTAGE.into(), connection: "c1".into() };
+        assert!(ledger.loss_records("shioaji", &report(25), &trading, &|_, _| false, &template).is_empty());
+        assert_eq!(ledger.loss_records("shioaji", &report(24), &trading, &|_, _| false, &template).len(), 1, "the evening before the holiday trades");
     }
 
     #[test]
@@ -1246,7 +1317,7 @@ mod tests {
         let template = print("STK", taipei((2026, 9, 29), 600), "2330");
         let dropped = LossReport { market: "STK".into(), code: "2317".into(), from_ns: taipei((2026, 9, 29), 610),
             to_ns: taipei((2026, 9, 29), 611), count: 2, reason: LOSS_DROPPED.into(), connection: String::new() };
-        assert!(ledger.loss_records("shioaji", &dropped, &|_: &str| true, &template).is_empty());
+        assert!(ledger.loss_records("shioaji", &dropped, &|_: &str| true, &|_, _| false, &template).is_empty());
 
         // An earlier day still open is not closed by a later seal; a later day opens as usual.
         assert!(ledger.is_closed(&id("STK", "2026-09-28", "DAY")), "no record and before the newest sealed day: closed");

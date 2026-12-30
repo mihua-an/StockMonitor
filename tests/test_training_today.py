@@ -23,7 +23,7 @@ def run(clock: str, *, day="2026-10-07", state=None, schedule=None, running=Fals
     available = available if available is not None else ["2026-10-02", "2026-10-05", "2026-10-06"]
     return training_today(now, schedule=schedule or {}, window_days=3, state=state or {}, job=None, running=running,
                           available=available, window=window or (available[-3:], []),
-                          materialized=ready, is_trading=weekdays, data_of=lambda d: DATA[d],
+                          materialized_of=ready if callable(ready) else lambda _day: ready, is_trading=weekdays, data_of=lambda d: DATA[d],
                           session_span=session_minute_span("shioaji", "STK", "DAY"))
 
 
@@ -53,6 +53,32 @@ def test_a_failed_attempt_shows_its_retry_time():
     assert out["seconds_until_next_run"] == 23 * 60
     stale = run("14:50", schedule={"trading_date": "2026-10-06", "state": "WAITING", "next_due_at": "2026-10-06T07:13:00+00:00"})
     assert stale["phase"] == "WAITING_SEAL", "another date's retry is not today's"
+
+
+def test_an_ended_attempt_says_how_it_ended_and_whether_it_is_tried_again():
+    # A run ended for standing still read as 中斷, then as 「資料已封存，即將開始訓練」.
+    entry = {"trading_date": "2026-10-07", "state": "WAITING", "attempts": 2, "next_due_at": "2026-10-07T07:13:00+00:00",
+             "last_result": {"state": "TIMED_OUT", "reason": "no progress for 15 minutes"}}
+    out = run("14:50", ready=(True, "materialized"), schedule=entry)
+    assert out["phase"] == "RETRY_WAIT"
+    assert out["unfinished"] == {"trading_date": "2026-10-07", "state": "TIMED_OUT", "reason": "no progress for 15 minutes",
+                                 "gave_up": False, "attempts": 2}
+    out = run("14:50", ready=(True, "materialized"), schedule={**entry, "state": "GAVE_UP", "next_due_at": None})
+    assert out["phase"] == "GAVE_UP" and out["unfinished"]["gave_up"] and out["next_run_at"] is None
+    trained = run("14:50", ready=(True, "materialized"), schedule=entry, state={"last_trained_trading_date": "2026-10-07"})
+    assert trained["phase"] == "TRAINED" and trained["unfinished"] is None, "a manual run trained it"
+
+
+def test_a_date_not_trained_yet_is_still_shown_after_midnight():
+    # Friday's close failed and is due again at 00:40: Saturday 00:20 read 「今天休市」, Monday 08:00 「尚未開盤」.
+    entry = {"trading_date": "2026-10-09", "state": "WAITING", "attempts": 1, "next_due_at": "2026-10-09T16:40:00+00:00",
+             "last_result": {"state": "FAILED"}}
+    settled = lambda day: (day == "2026-10-09", "")  # noqa: E731
+    night = run("00:20", day="2026-10-10", schedule=entry, ready=settled)
+    assert night["phase"] == "RETRY_WAIT" and night["seconds_until_next_run"] == 20 * 60 and night["unfinished"]["trading_date"] == "2026-10-09"
+    assert run("08:00", day="2026-10-12", schedule={**entry, "state": "GAVE_UP", "next_due_at": None}, ready=settled)["phase"] == "GAVE_UP"
+    session = run("10:00", day="2026-10-12", schedule=entry, ready=settled)
+    assert session["phase"] == "IN_SESSION" and session["unfinished"], "the day's own phase from the open on"
 
 
 def test_the_session_is_the_stock_day_of_trading_sessions_json_through_its_last_minute():
@@ -98,7 +124,7 @@ def _partition(root, day, code, events):
 def _totals(root, day, partitions):
     """The date's index as Rust B writes it (historical_totals.rs): (code, events, bytes) per DAY partition."""
     _date_dir(root, day).mkdir(parents=True, exist_ok=True)
-    doc = {"schema": "historical-date-totals-v3", "trading_date": day, "partitions": [
+    doc = {"schema": "historical-date-totals-v4", "trading_date": day, "partitions": [
         {"session": "DAY", "code": code, "stamp_ns": 1, "events": events, "events_bytes": size // 2, "bytes": size,
          "lanes": {"trade": events}} for code, events, size in partitions]}
     (_date_dir(root, day) / "totals.json").write_text(json.dumps(doc), encoding="utf-8")

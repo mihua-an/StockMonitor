@@ -43,6 +43,10 @@ class Deferred:
     daemon clients. Routers only call methods at request time, so they get this stand-in; after the process is ready
     ``Components.warm`` builds the ones a window's start reads (STARTUP_COMPONENTS) on a background thread, so those
     first requests do not pay for it either.
+
+    Its own public names (resolve, built, is_built, build_state, close_build) are about the build and none of them is a
+    component's: a name both have would answer for the stand-in, never reaching the component (a ``status`` here
+    answered the product catalog's status with the build's, without the catalog revision).
     """
 
     __slots__ = ("_name", "_factory", "_value", "_lock", "_build", "_state", "_attempts", "_error", "_retry_at", "_recovery")
@@ -56,7 +60,7 @@ class Deferred:
         self._factory = factory
         self._value: Any = None
         # Two locks: `_build` lets one caller run the factory while the others wait for its outcome; `_lock` only
-        # guards the state fields and is never held while the factory runs, so status() never waits on a build.
+        # guards the state fields and is never held while the factory runs, so build_state() never waits on a build.
         self._lock = threading.Lock()
         self._build = threading.Lock()
         self._state = "PENDING"            # PENDING -> BUILDING -> READY | FAILED
@@ -103,7 +107,7 @@ class Deferred:
             self._recovery = Recovery(component="api_components", mechanism_id="api.component_build_retry")
         return self._recovery
 
-    def close(self) -> None:
+    def close_build(self) -> None:
         """The process is ending: a recovery still open (the build kept failing) ends as abandoned, so the
         ledger never shows an operation no process will finish."""
         with self._lock:
@@ -112,7 +116,7 @@ class Deferred:
         if recovery is not None and state != "READY":
             recovery.finish("abandoned", detail={"component": self._name, "attempts": attempts, "reason": "process shutdown"})
 
-    def status(self) -> dict[str, Any]:
+    def build_state(self) -> dict[str, Any]:
         with self._lock:
             return {"state": self._state, "attempts": self._attempts,
                     "error": f"{type(self._error).__name__}: {self._error}"[:300] if self._error else None}
@@ -184,7 +188,7 @@ class Components:
             deferred = list(self._deferred.values())
         for item in deferred:
             try:
-                item.close()
+                item.close_build()
             except Exception as exc:
                 record_failure(_failure_log, f"closing the {item._name} component's recovery at shutdown", exc)
 
@@ -217,7 +221,7 @@ class Components:
         """Each deferred component's build state (PENDING / BUILDING / READY / FAILED), attempts and last error."""
         with self._lock:
             deferred = dict(self._deferred)
-        return {name: item.status() for name, item in sorted(deferred.items())}
+        return {name: item.build_state() for name, item in sorted(deferred.items())}
 
     def failed(self) -> list[str]:
         return [name for name, state in self.states().items() if state["state"] == "FAILED"]
@@ -310,6 +314,41 @@ class Components:
                                                                    security_master_path=process_market_layout().shioaji_security_master,
                                                                    traded_codes_path=process_market_layout().traded_codes_root / "paper.json"))
 
+    def trade_day_bars(self) -> Any:
+        """The day-traded days' minute bars, one store for both ledgers."""
+        from service.account.daytrade_ticks import rows_of_events
+        from service.account.trade_day_bars import TradeDayBars
+        from service.market.history.kbar_import import kbar_root
+        from service.market.history.rust_historical_store_reader import iter_events
+        from service.market.history.technical_history import TechnicalHistoryReader
+
+        def build():
+            reader = TechnicalHistoryReader(kbar_root())
+            return TradeDayBars(
+                process_market_layout().trade_day_bars_file,
+                fetch=lambda _market, code, dates: self.shioaji_provider().post_json("/v1/history/kbars/days", {"code": code, "dates": dates}, timeout=120.0),
+                local=lambda market, code, day: reader.minutes_of(market, "DAY", code, day),
+                prints=lambda code, day: list(rows_of_events(iter_events(source="shioaji", market="STK", logical_code=code, trading_date=day, session="DAY"))))
+        return self._get("trade_day_bars", build)
+
+    def daytrade_review(self, ledger: str) -> Any:
+        """The page 當沖 of `ledger` ("actual_account" / "paper_wallet")."""
+        from service.account.daytrade_review import Industry
+        from service.account.daytrade_review_service import DaytradeReview
+        from service.account.daytrade_rules import RuleBook
+        from service.market.projection.analysis_event_archive import AnalysisEventArchive
+        from service.market.reference.sector_indexes import industry_label, stock_industry_index
+
+        def industry(code: str) -> Industry:
+            link = stock_industry_index(code, self.security_master().find_by_code(code))
+            return Industry(name=industry_label(link["industry_code"], link["market"]), index=(link["index"] or {}).get("code", ""))
+
+        archive, layout = self._get("analysis_event_archive", AnalysisEventArchive), process_market_layout()
+        root = {"actual_account": layout.actual_accounts_root, "paper_wallet": layout.paper_accounts_root}[ledger]
+        return self._get(f"{ledger}.daytrade_review", lambda: DaytradeReview(
+            getattr(self, ledger)(), self.trade_day_bars(), industry=industry, model_records=archive.model_records, model_signature=archive.day_signature,
+            rules=RuleBook(root / "daytrade_rules.json")))
+
     def paper_orders(self) -> Any:
         """模擬下單's 委託台 over the paper ledger; Rust B matches its orders (docs/system-architecture/11)."""
         from service.account.paper_orders import PaperOrderDesk
@@ -346,12 +385,29 @@ class Components:
 
     def history_replay(self) -> Any:
         from service.market.history.history_replay_service import HistoryReplayService
+        from service.market.lifecycle.calendar import MarketSessionCalendar
 
         return self._get("history_replay", lambda: HistoryReplayService(
             lambda: self.history_repository(),
             code_provider=lambda: self.watch_pages().all_codes(),
             metadata_provider=lambda code: self.security_master().find_by_code(code),
+            previous_trading_day=lambda day: MarketSessionCalendar().previous_trading_date(day)[0],
         ))
+
+    def simulator_days(self) -> Any:
+        """交易模擬's recorded days, with the names, trade terms and own trades a round on one needs."""
+        from service.market.reference.sector_indexes import stock_industry_index
+        from service.trade_simulator.days import default_root
+        from service.trade_simulator.reads import SimulatorReads
+
+        return self._get("simulator_days", lambda: SimulatorReads(
+            default_root, catalog=self.product_catalog(), actual=self.actual_account(), paper=self.paper_wallet(),
+            industry_index=lambda code: stock_industry_index(code, self.security_master().find_by_code(code))["index"]))
+
+    def practice_rounds(self) -> Any:
+        from service.trade_simulator.rounds import PracticeRounds
+
+        return self._get("practice_rounds", lambda: PracticeRounds(process_market_layout().practice_rounds_file))
 
     def data_center(self) -> Any:
         from service.market.query.data_center_service import DataCenterService

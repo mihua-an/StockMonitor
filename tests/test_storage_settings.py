@@ -7,9 +7,10 @@ from config.config_revisions import ConfigRevisionStore
 from config import storage_settings as ss
 
 
-def test_defaults_keep_shioaji_three_trading_dates_and_futu_none():
-    assert ss.DEFAULT_RETENTION["sources"] == {"shioaji": {"persist": True, "retention_days": 3},
-                                               "futu": {"persist": False, "retention_days": None}}
+def test_both_sources_are_kept_forever_by_default():
+    """A recorded print or book cannot be asked for later: only the user's own choice removes it."""
+    forever = {"persist": True, "retention_days": None}
+    assert ss.DEFAULT_RETENTION["sources"] == {"shioaji": forever, "futu": forever}
     assert ss.validate_retention(ss.DEFAULT_RETENTION) == []
 
 
@@ -69,10 +70,10 @@ def test_the_historical_root_is_the_active_location_only(tmp_path):
 
 def test_retention_falls_back_per_source(tmp_path):
     store = ConfigRevisionStore(tmp_path, "storage_retention")
-    store.save({"sources": {"shioaji": {"persist": True, "retention_days": None}, "futu": {"persist": False, "retention_days": None}}},
+    store.save({"sources": {"shioaji": {"persist": True, "retention_days": 5}, "futu": {"persist": False, "retention_days": None}}},
                expected_revision=None, source="test", activate=True)
-    assert ss.retention(tmp_path)["sources"]["shioaji"] == {"persist": True, "retention_days": None}
-    assert ss.retention(tmp_path / "empty")["sources"]["shioaji"] == {"persist": True, "retention_days": 3}
+    assert ss.retention(tmp_path)["sources"]["shioaji"] == {"persist": True, "retention_days": 5}
+    assert ss.retention(tmp_path / "empty")["sources"]["shioaji"] == {"persist": True, "retention_days": None}
 
 
 def test_settings_api_seeds_and_serves_both_domains(tmp_path):
@@ -83,7 +84,7 @@ def test_settings_api_seeds_and_serves_both_domains(tmp_path):
     endpoint = {(route.path, method): route.endpoint for route in router.routes for method in route.methods}
     get, put = endpoint[("/api/config/{domain}", "GET")], endpoint[("/api/config/{domain}", "PUT")]
     retention = get("storage_retention")
-    assert retention["active"]["values"]["sources"]["futu"] == {"persist": False, "retention_days": None}
+    assert retention["active"]["values"]["sources"]["futu"] == {"persist": True, "retention_days": None}
     assert retention["effect"]["mode"] == "runtime_apply"
     location = get("storage_location")
     assert location["effect"]["mode"] == "full_restart_bootstrap" and location["activate_on_save"] is False

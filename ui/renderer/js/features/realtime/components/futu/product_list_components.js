@@ -5,14 +5,13 @@ import { numberOrNull } from "../../../../core/numbers.js";
 import { refitColumnTitle } from "../../../../core/column_title.js";
 import { mountShell } from "../../../../core/component_shell.js";
 import { canonicalMoomooCode, formatMoomooDisplaySymbol } from "../../../../market_data/moomoo_symbol.js";
-import { disposeProductPageTabs, enableSharedProductListScroll, productListShellMarkup, renderProductPageTabs } from "../../product_list.js";
+import { disposeProductPageTabs, enableSharedProductListScroll, productListShellMarkup, productPageMenu, renderProductPageTabs } from "../../product_list.js";
 import { mountProductListTools } from "../../product_list_tools.js";
 import { moomooQuoteStore } from "../../moomoo_quote_store.js";
 import { subscribeTaiwanProductListView, subscribeTaiwanProductPages, taiwanProductListSnapshot } from "../../taiwan_product_list_store.js";
 import { US_HOLDINGS_LEDGERS } from "../../ledger_holdings.js";
 import { renderExternalRealtimeQuoteTable } from "../realtime_quote_table.js";
 import { renderProductCards, watchProductListWidth } from "../product_cards.js";
-import { setProductListOverviewOnly } from "../../product_pages.js";
 import { futuName, product } from "./futu_product.js";
 import { onInstrumentNamesLearned } from "../../../../core/instrument_names.js";
 import { FUTU_WATCH_PAGE_SAVED } from "./futu_watch_page.js";
@@ -36,9 +35,10 @@ let taiwanProductFragment=null;
 function showCardView(host,on){const shell=host?.querySelector?.(".product-list");if(shell)shell.dataset.listView=on?"cards":"table";}
 
 export class UnifiedProductListComponent{
-  constructor(){this.host=null;this.cleanup=[];this.productRowSnap=null;this.activePageId="overview";this.cardView=false;this.publishedPages=null;this.renderView=null;}
-  mount({host,hydrate,actionsHost=null}){
+  constructor(){this.host=null;this.cleanup=[];this.productRowSnap=null;this.activePageId="overview";this.cardView=false;this.publishedPages=null;this.renderView=null;this.setTabMenu=null;}
+  mount({host,hydrate,actionsHost=null,setTabMenu=null}){
     this.host=host;
+    this.setTabMenu=setTabMenu;
     // The list destroy() parked (ComponentHost cleared the slot for another tab) comes back as the same bound nodes;
     // whatever the host holds is kept only when it is the product-list shell (core/component_shell.js).
     const parked=taiwanProductFragment;
@@ -64,27 +64,30 @@ export class UnifiedProductListComponent{
     };
     this.renderView=render;
     this.cleanup.push(subscribeTaiwanProductListView(render));
-    render(taiwanProductListSnapshot());
+    this.renderWhole();
     // The page tabs, drawn whenever the list is mounted (subscribing hands over the current ones).
     this.cleanup.push(subscribeTaiwanProductPages((pages)=>{
       this.publishedPages=pages;
       this.activePageId=pages.activePageId;
       const tabs=this.host?.querySelector?.('[data-role="product-list-pages"][data-provider="shioaji"]');
       if(tabs)renderProductPageTabs(tabs,pages);
-      this.syncOverviewOnly();
+      this.syncPageMenu();
     }));
   }
-  // Narrow: the cards and 總覽. The page store answers by publishing the rows of the page it now shows.
-  setCardView(on){if(on===this.cardView)return;this.cardView=on;showCardView(this.host,on);this.syncOverviewOnly();const snapshot=taiwanProductListSnapshot();if(snapshot&&this.publishedPages?.overviewOnly===on)this.renderView?.(snapshot);if(!on)this.resize();}
-  syncOverviewOnly(){const pages=this.publishedPages;if(pages&&pages.overviewOnly!==this.cardView)pages.onOverviewOnly?.(this.cardView);}
+  // Every row of the page shown, whatever the last publish said had changed.
+  renderWhole(){this.renderView?.({...(taiwanProductListSnapshot()||{}),changedCodes:null,topologyChanged:true});}
+  // Narrow: the cards, and the page tabs as the slot tab's menu.
+  syncPageMenu(){this.setTabMenu?.(this.cardView&&this.publishedPages?productPageMenu(this.publishedPages):null);}
+  setCardView(on){if(on===this.cardView)return;this.cardView=on;showCardView(this.host,on);this.syncPageMenu();this.renderWhole();if(!on)this.resize();}
   resize(){refitColumnTitle(this.host?.querySelector?.('[data-role="product-list-table"]'));}
-  destroy(){if(this.cardView)setProductListOverviewOnly(false);this.cardView=false;this.publishedPages=null;this.cleanup.splice(0).forEach((fn)=>fn());this.productRowSnap?.destroy?.();this.productRowSnap=null;if(!this.host)return;taiwanProductFragment=document.createDocumentFragment();while(this.host.firstChild)taiwanProductFragment.appendChild(this.host.firstChild);this.host=null;}
+  destroy(){this.cardView=false;this.publishedPages=null;this.setTabMenu=null;this.cleanup.splice(0).forEach((fn)=>fn());this.productRowSnap?.destroy?.();this.productRowSnap=null;if(!this.host)return;taiwanProductFragment=document.createDocumentFragment();while(this.host.firstChild)taiwanProductFragment.appendChild(this.host.firstChild);this.host=null;}
 }
 
 export class MoomooProductListComponent{
-  constructor(){this.host=null;this.cleanup=[];this.pages=[];this.holdingPages=new Map(US_HOLDINGS_LEDGERS.map((ledger)=>[ledger.pageIds.us,ledger.pages().us]));this.productRowSnap=null;this.activePageId=localStorage.getItem("moomooWatchPageActiveV1")||"overview";this.watchlistHash="";this.tabsSignature="";this.pageMembershipSignature="";this.cardView=false;}
-  mount({host,actionsHost=null}){
+  constructor(){this.host=null;this.cleanup=[];this.pages=[];this.holdingPages=new Map(US_HOLDINGS_LEDGERS.map((ledger)=>[ledger.pageIds.us,ledger.pages().us]));this.productRowSnap=null;this.activePageId=localStorage.getItem("moomooWatchPageActiveV1")||"overview";this.watchlistHash="";this.tabsSignature="";this.pageMembershipSignature="";this.cardView=false;this.pageTabs=null;this.setTabMenu=null;}
+  mount({host,actionsHost=null,setTabMenu=null}){
     this.host=host;
+    this.setTabMenu=setTabMenu;
     host.innerHTML=productListShellMarkup({ariaLabel:"富途 Futu 商品頁",provider:"futu"});
     this.cleanup.push(mountProductListTools(host,{activePageId:()=>this.activePageId,actionsHost}));
     showCardView(host,false);
@@ -144,8 +147,10 @@ export class MoomooProductListComponent{
     this.pages.forEach((page)=>this.normalizedItems(page).forEach((item)=>{if(!seen.has(item.code)){seen.add(item.code);items.push(item);}}));
     return{id:"overview",name:"總覽",items,codes:items.map((item)=>item.code),count:items.length,virtual:true};
   }
-  setCardView(on){if(on===this.cardView)return;this.cardView=on;showCardView(this.host,on);this.render(moomooQuoteStore.snapshot());if(!on)this.resize();}
-  activePage(){if(this.cardView||this.activePageId==="overview")return this.overviewPage();if(this.holdingPages.has(this.activePageId))return this.holdingPages.get(this.activePageId);return this.pages.find((page)=>String(page.id)===this.activePageId)||this.overviewPage();}
+  // Narrow: the cards, and the page tabs as the slot tab's menu.
+  syncPageMenu(){this.setTabMenu?.(this.cardView&&this.pageTabs?productPageMenu(this.pageTabs):null);}
+  setCardView(on){if(on===this.cardView)return;this.cardView=on;showCardView(this.host,on);this.syncPageMenu();this.render(moomooQuoteStore.snapshot());if(!on)this.resize();}
+  activePage(){if(this.activePageId==="overview")return this.overviewPage();if(this.holdingPages.has(this.activePageId))return this.holdingPages.get(this.activePageId);return this.pages.find((page)=>String(page.id)===this.activePageId)||this.overviewPage();}
   // A row is the store's catalog row joined with its view's live fields (moomooQuoteStore owns the one view
   // subscription per code and says which codes moved).
   realtimeRow(row, live=true){
@@ -162,7 +167,9 @@ export class MoomooProductListComponent{
     const tabsSignature=JSON.stringify([this.activePageId,[...this.holdingPages.values()].map((page)=>[page.id,page.count]),overview.count,this.pages.map((page)=>[page.id,page.name,page.count??page.codes?.length])]);
     if(tabsSignature!==this.tabsSignature){
       this.tabsSignature=tabsSignature;
-      renderProductPageTabs(this.host.querySelector('[data-role="product-list-pages"]'),{systemPages:[...this.holdingPages.values()],overview,pages:this.pages,activePageId:this.activePageId,onSelect:(key)=>{this.activePageId=key;this.tabsSignature="";localStorage.setItem("moomooWatchPageActiveV1",key);this.render(moomooQuoteStore.snapshot());}});
+      this.pageTabs={systemPages:[...this.holdingPages.values()],overview,pages:this.pages,activePageId:this.activePageId,onSelect:(key)=>{this.activePageId=key;this.tabsSignature="";localStorage.setItem("moomooWatchPageActiveV1",key);this.render(moomooQuoteStore.snapshot());}};
+      renderProductPageTabs(this.host.querySelector('[data-role="product-list-pages"]'),this.pageTabs);
+      this.syncPageMenu();
     }
     const activeItems=this.normalizedItems(this.activePage());
     const codes=new Set(activeItems.map((item)=>item.code));

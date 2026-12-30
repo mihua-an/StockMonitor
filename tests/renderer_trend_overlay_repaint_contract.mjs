@@ -30,7 +30,7 @@ const canvas = { dataset: {}, getBoundingClientRect: () => ({ width: 400, height
   addEventListener() {}, removeEventListener() {}, closest: () => null };
 const component = Object.create(TrendChartComponent.prototype);
 Object.assign(component, {
-  host: null, canvas, lastVm: null, cleanup: [],
+  host: null, canvas, lastVm: null, lineShown: true, timeframes: null, cleanup: [],
   context: { mode: "live", services: { trendOverlays: {
     build: () => ({ points: overlayPoints.map((minute) => ({ minute, price: 100 })), strokeStyle: "#6f86a4" }),
   } } },

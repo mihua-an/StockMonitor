@@ -16,11 +16,11 @@ Nothing here decides anything: ``stage`` names the first unfinished step of what
 (close -> seal -> materialize -> settle).
 
 The time left is estimated here and only here (the card's 預估剩餘 and the 執行紀錄 row of a running job show the
-same value). A job's phases count events (``read``: WAL records, ``write``: the session's events written), so a
-phase's time is its events over a rate: the running phase's own rate once it has one, otherwise the rate the newest
-finished job of the same market measured for that phase (a phase's cost per event differs, and by market), otherwise
-the job's own latest rate. A phase not started yet takes its events from what is known: ``write``
-the session's accepted events, ``scan`` and ``read`` the measured job's totals.
+same value). A job's phases count their work (``read``: MB of WAL, ``write``: the session's events written), so a
+phase's time is its count over a rate: the running phase's own rate once it has one, otherwise the rate the newest
+finished job of the same market measured for that phase (the phases count different things, so one's rate never stands
+for another's). A phase not started yet takes its count from what is known: ``write`` the session's accepted events,
+``read`` the measured job's total.
 """
 from __future__ import annotations
 
@@ -36,7 +36,9 @@ from service.market.shared.materialization_ledger import (
 from service.market.lifecycle.calendar import MarketSessionCalendar
 from service.market.shared.partition_evidence import default_evidence_root
 from service.market.shared.session_identity_contract import never_stored, wal_session
-from service.market.shared.wal_retention import TAIPEI, evidence_rows, ledger_records, retired_session_label, session_end
+from service.market.shared.wal_retention import (
+    TAIPEI, evidence_rows, ledger_records, non_business_sessions, retired_session_label, session_end,
+)
 import logging
 from service.platform.atomic_files import read_text_shared
 from service.platform.failure_record import record_failure
@@ -51,7 +53,7 @@ PROGRESS_SCHEMA = "materialization-progress-v2"
 SHIOAJI_CLOSES = ((("FUT", "DAY"),), (("STK", "DAY"), ("IDX", "DAY")), (("FUT", "NIGHT"),))
 # A materialization job's phases in order (native/analysis_runtime/src/materialize.rs); only Shioaji STK and IDX write
 # the daily summary.
-PHASES = ("scan", "read", "write", "summary")
+PHASES = ("read", "write", "summary")
 SUMMARIZED = {(SHIOAJI, "STK"), (SHIOAJI, "IDX")}
 # States of a sealed session whose materialization is still to come or under way ("none": not submitted yet).
 ACTIVE = {PENDING, RUNNING, "intent_pending", "none"}
@@ -105,7 +107,7 @@ def _instant(value: Any) -> datetime | None:
 
 
 def _rate(figures: Any) -> float | None:
-    """Events a second of a phase's figures (None before it has done any)."""
+    """What a phase does in a second by its figures (None before it has done any)."""
     if not isinstance(figures, dict):
         return None
     done, elapsed_ms = _number(figures.get("done")), _number(figures.get("elapsed_ms"))
@@ -128,13 +130,11 @@ def _measured(progress: dict[str, dict[str, Any]]) -> dict[tuple[str, str, str],
 def _job_remaining(source: str, market: str, accepted: int, entry: dict[str, Any] | None, now: datetime,
                    measured: dict[tuple[str, str, str], dict[str, float]]) -> float | None:
     """Seconds left of one session's job at ``now`` (None when some phase has neither a rate nor a size to go by)."""
-    phases = PHASES if (source, market) in SUMMARIZED else PHASES[:3]
+    phases = PHASES if (source, market) in SUMMARIZED else PHASES[:2]
     entry = entry or {}
     figures = entry.get("phases") or {}
     current = entry.get("phase") if entry.get("phase") in phases else None
     at = phases.index(current) if current else -1
-    # The job's own latest rate: the running phase's, else the last finished one's.
-    own = next((r for r in (_rate(figures.get(p)) for p in reversed(phases[:at + 1])) if r), None)
     left = 0.0
     for index, phase in enumerate(phases):
         if index < at:
@@ -143,7 +143,7 @@ def _job_remaining(source: str, market: str, accepted: int, entry: dict[str, Any
         known = measured.get((source, market, phase))
         total = _number((mine or {}).get("total")) or (float(accepted) if phase == "write" and accepted else None) \
             or (known or {}).get("total")
-        rate = _rate(mine) or (known or {}).get("rate") or own
+        rate = _rate(mine) or (known or {}).get("rate")
         if total is None or not rate:
             return None
         done = _number((mine or {}).get("done")) or 0.0
@@ -180,7 +180,19 @@ def _result_view(result: Any) -> dict[str, Any] | None:
     # coverage and loss records Market Runtime also writes into the partitions, which its evidence does not count.
     return {"codes": result.get("codes_materialized"), "events": result.get("market_event_count"),
             "backfilled": result.get("backfill_event_count"),
-            "completeness": result.get("completeness"), "completed_at": result.get("completed_at")}
+            # The codes that were subscribed and sent nothing: no partition is written for them (Rust B materialize.rs).
+            "no_market_data": [str(row.get("code") or "") for row in result.get("no_market_data") or []],
+            "completeness": _completeness(result), "completed_at": result.get("completed_at")}
+
+
+def _completeness(result: dict[str, Any]) -> Any:
+    """What the session's partitions are together. The job says ``gap_detected`` for anything short of complete; a
+    session whose worst partition was filled from the broker's history is ``repaired``, as 資料中心's date says."""
+    states = {str(code.get("completeness") or "") for code in result.get("codes") or [] if isinstance(code, dict)}
+    states |= {str(row.get("completeness") or "") for row in result.get("no_market_data") or [] if isinstance(row, dict)}
+    if result.get("completeness") == "gap_detected" and "repaired" in states and "gap_detected" not in states:
+        return "repaired"
+    return result.get("completeness")
 
 
 def _stage(now: datetime, sessions: list[dict[str, Any]], settled_at: str | None) -> str:
@@ -249,12 +261,18 @@ def _total(results: list[dict[str, Any]], field: str) -> int | None:
 def _history_row(close: dict[str, Any]) -> dict[str, Any]:
     results = [s.get("result") or {} for s in close["sessions"]]
     ends = [str(r.get("completed_at") or "") for r in results]
+    failed = [s for s in close["sessions"] if s["state"] == FAILED_TERMINAL]
+    gave_up = max((float(s["updated_at"] or 0) for s in failed), default=0.0)
     return {"id": close["id"], "trading_date": close["trading_date"], "stage": close["stage"],
-            "ended_at": close["settled_at"] or max(ends) or None,
+            # When the close was over: settled, its last job's end, or -- failed -- when the last try gave up.
+            "ended_at": (datetime.fromtimestamp(gave_up, TAIPEI).isoformat(timespec="seconds") if gave_up
+                         else close["settled_at"] or max(ends) or None),
+            "errors": [{"id": s["id"], "attempts": s["attempts"], "error": s["last_error"]} for s in failed],
             "codes": sum(int(r.get("codes") or 0) for r in results), "events": _total(results, "events"),
             "backfilled": _total(results, "backfilled"),
             # The sessions whose history has a gap (a close is complete only when every one of its sessions is).
-            "gaps": [s["id"] for s in close["sessions"] if (s.get("result") or {}).get("completeness") not in (None, "complete")]}
+            "gaps": [s["id"] for s in close["sessions"] if (s.get("result") or {}).get("completeness") not in (None, "complete", "repaired")],
+            "repaired": [s["id"] for s in close["sessions"] if (s.get("result") or {}).get("completeness") == "repaired"]}
 
 
 def _source_closes(source: str, now: datetime, evidence: list[dict[str, Any]], ledger: list[dict[str, Any]],
@@ -292,7 +310,7 @@ def closing_progress(now: datetime | None = None, *, jobs_root: Path | None = No
     that ended, whole (執行紀錄 shows it until the shown close reaches its seal time); ``next``: the next close to
     start (the earliest recorded close still before its seal time, or the trading calendar's next Shioaji close if
     that seals first); and ``history``: the closes that ended, newest first, one of each kind (it stops where a kind
-    would repeat)."""
+    would repeat), then every earlier close that failed: its data is still missing."""
     now = now or datetime.now(TAIPEI)
     jobs_root = jobs_root or default_jobs_root()
     evidence_dir = evidence_root or default_evidence_root()
@@ -301,7 +319,11 @@ def closing_progress(now: datetime | None = None, *, jobs_root: Path | None = No
     stk = ((settled or {}).get("sessions") or {}).get("STK:DAY") if isinstance(settled, dict) else None
     closes: list[dict[str, Any]] = []
     for source in SOURCES:
-        evidence = [row for row in evidence_rows(evidence_dir, (source,)) if not retired_session_label(row)]
+        rows = [row for row in evidence_rows(evidence_dir, (source,)) if not retired_session_label(row)]
+        # A record of a day its market had no session (a broker outage on a holiday's evening) is no close.
+        none = {tuple(key) for key in non_business_sessions(rows)}
+        evidence = [row for row in rows if (str(row.get("source")), str(row.get("market")), str(row.get("trading_date")),
+                                            str(row.get("session"))) not in none]
         closes += _source_closes(source, now, evidence, ledger_records(jobs_root, (source,)), progress, stk, _measured(progress))
     closes.sort(key=lambda c: c["seal_due_at"] or "")
     evaluated = now.isoformat(timespec="seconds")
@@ -319,9 +341,10 @@ def closing_progress(now: datetime | None = None, *, jobs_root: Path | None = No
     scheduled = _scheduled_after(after, date.fromisoformat(shown["trading_date"]))
     upcoming = min([*waiting, scheduled], key=lambda close: datetime.fromisoformat(close["seal_due_at"]))
     history: list[dict[str, Any]] = []
+    newest_of_each = True
     for close in reversed(ended):
-        if any(row["id"] == close["id"] for row in history):
-            break
-        history.append(_history_row(close))
+        newest_of_each = newest_of_each and not any(row["id"] == close["id"] for row in history)
+        if newest_of_each or close["stage"] == "failed":
+            history.append(_history_row(close))
     return {"ok": True, **shown, "last": ended[-1] if ended else None, "next": upcoming, "history": history,
             "evaluated_at": evaluated}

@@ -25,7 +25,7 @@ export function currentLineHtml(current = {}) {
     return `目前 <b class="industry-index-list-current-name">${escapeHtml(current.index.name)}</b>${by}`;
   }
   if (current.status === "unmapped") return `目前 <b class="industry-index-list-current-name">${stock}</b> 無對應產業指數`;
-  if (current.status === "failed") return `讀取 ${stock} 的產業指數失敗`;
+  if (current.status === "failed") return `讀取 ${stock} 的產業指數失敗：${escapeHtml(current.reason)}`;
   return "";
 }
 

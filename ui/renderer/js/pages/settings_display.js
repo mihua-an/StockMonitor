@@ -88,7 +88,7 @@ function bindTrendFooterHorizonSettings() {
         setTrendFooterHorizons(selects.map((node) => Number(node.value)));
         setNote(message, "");
       } catch (error) {
-        setNote(message, userFacingMessage(error, "套用走勢預測時間失敗，請稍後再試", { context: "SETTINGS_TREND_FOOTER_HORIZONS" }), true);
+        setNote(message, userFacingMessage(error, "套用波動機率時間失敗，請稍後再試", { context: "SETTINGS_TREND_FOOTER_HORIZONS" }), true);
       }
     });
   });

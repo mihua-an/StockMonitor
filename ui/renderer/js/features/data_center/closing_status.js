@@ -54,6 +54,6 @@ export function closingStatusView(item) {
   if (state === "failed_terminal") return { text: "失敗", tone: "fail" };
   if (state === "intent_pending" || state === "pending" || state === "running") return { text: "整理中", tone: "" };
   if (state === "no_input") return { text: "沒有資料", tone: "" };
-  return { text: "—", tone: "" };
+  return { text: "--", tone: "" };
 }
 

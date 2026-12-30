@@ -7,5 +7,8 @@ extend-exclude = ["packaging", "native", "dist", "var", "node_modules"]
 select = ["F", "E9"]
 
 [lint.per-file-ignores]
-# Its `store` fixture is imported at the top and named as each test's parameter, which is what pytest asks for.
+# Their `store` fixture is imported at the top and named as each test's parameter, which is what pytest asks for.
 "tests/test_online_training.py" = ["F811"]
+"tests/test_training_go_live_rule.py" = ["F811"]
+"tests/test_training_shards_and_resume.py" = ["F811"]
+"tests/test_training_year_of_dates.py" = ["F811"]

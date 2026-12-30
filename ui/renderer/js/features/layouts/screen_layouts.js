@@ -1,7 +1,7 @@
 // 即時報價's screens: 標準 / 完整 / 專業 / 台股 and any the user adds, each a named pane tree (core/pane_tree.js), and which
 // one is shown. One record for every window: the 版型 editor window changes it and the main window follows at once.
 import { layoutStateStore } from "../../core/layout_state_store.js";
-import { emptyTree } from "../../core/pane_tree.js";
+import { emptyTree, replaceTreeComponent } from "../../core/pane_tree.js";
 
 const STORAGE_KEY = "monitorScreenLayouts";
 const OWN_WRITE = "screen-layouts";
@@ -17,7 +17,7 @@ const BUILT_IN = Object.freeze({
       pane("pane-default-tl", 0.4937, "productList", "productListA"),
       pane("pane-default-tr", 0.5063, "marketTrend", "futuresTrend", "eventFeed")),
     split("default-bottom", "row", 0.4616,
-      pane("pane-default-bl1", 0.2255, "stockTrend", "technicalAnalysis", "priceFlow"),
+      pane("pane-default-bl1", 0.2255, "stockTrend", "priceFlow"),
       pane("pane-default-bl2", 0.2532, "orderbook", "orderbookA"),
       pane("pane-default-br2", 0.2207, "tickDetails", "tickDetailsA"),
       pane("pane-default-br1", 0.3005, "tradeFlow", "stockTrendA"))) },
@@ -28,7 +28,7 @@ const BUILT_IN = Object.freeze({
       pane("topAuxiliary", 0.1941, "marketTrend", "futuresTrend", "tradeFlow"),
       pane("liveInfo", 0.316, "productListA", "eventFeed")),
     split("full-bottom", "row", 0.4911,
-      pane("analysisPrimary", 0.1776, "stockTrend", "technicalAnalysis"),
+      pane("analysisPrimary", 0.1776, "stockTrend"),
       pane("analysisSecondary", 0.169, "orderbook"),
       pane("analysisTertiary", 0.1089, "tickDetails"),
       pane("analysisQuaternary", 0.1089, "tickDetailsA"),
@@ -69,6 +69,8 @@ function usable(record) {
 function readRecord() {
   const stored = layoutStateStore.read(STORAGE_KEY, null);
   const record = usable(stored) ? stored : firstRunRecord();
+  // 技術分析 is 個股走勢's K 棒 timeframes here: a saved screen that has its tab shows 個股走勢 in its place.
+  for (const item of record.items) item.tree = replaceTreeComponent(item.tree, "technicalAnalysis", "stockTrend");
   if (!record.items.some((item) => item.id === record.activeId)) record.activeId = record.items[0].id;
   return record;
 }

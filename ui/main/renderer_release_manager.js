@@ -6,6 +6,8 @@ const { prepareRendererAssets, pruneRendererAssets } = require("./renderer_asset
 
 const TRUSTED_PAGES = Object.freeze(["index.html", "startup_error.html", "trade_window.html", "watch_pages_window.html",
   "detached_view.html", "workspace_view.html"]);
+// 交易模擬's page inside a frame: no preload reaches it, it may use no channel and its requests get no credential.
+const SIMULATOR_FRAME = "simulator_frame.html";
 
 // Loads each [window, page] from `fileFor(page)` and waits for every load: a rejected load is logged and named in
 // the result, never counted as reloaded.
@@ -31,16 +33,26 @@ function createRendererReleaseManager({ app, BrowserWindow, uiMainDir, connectSo
     return { preload: path.join(uiMainDir, "preload.js"), contextIsolation: true, nodeIntegration: false, sandbox: true };
   }
 
-  function trustedRendererPage(url) {
+  /** The page of the captured release a URL is, or null. */
+  function releasePage(url) {
     if (!rendererReleaseDir) return null;
     try {
       const value = new URL(url);
       if (value.protocol !== "file:" || value.host || value.search) return null;
       const resolved = path.resolve(fileURLToPath(value));
       const page = path.basename(resolved);
-      if (!TRUSTED_PAGES.includes(page)) return null;
       return resolved === path.join(rendererReleaseDir, page) ? page : null;
-    } catch { /* not an error: an unparsable URL is not a trusted renderer page */ return null; }
+    } catch { /* not an error: an unparsable URL is not a page of the release */ return null; }
+  }
+
+  function trustedRendererPage(url) {
+    const page = releasePage(url);
+    return TRUSTED_PAGES.includes(page) ? page : null;
+  }
+
+  /** Whether a frame of the page at `pageUrl` may load `url`: 交易模擬's own page, in the pages that show a round. */
+  function trustedFrame(url, pageUrl) {
+    return releasePage(url) === SIMULATOR_FRAME && ["index.html", "detached_view.html"].includes(trustedRendererPage(pageUrl));
   }
 
   function releaseInUse(releaseDir) {
@@ -80,7 +92,7 @@ function createRendererReleaseManager({ app, BrowserWindow, uiMainDir, connectSo
     return reloadWindowPages(pages, rendererFile);
   }
 
-  return { webPreferences, trustedRendererPage, rendererFile, reloadForEndpointChange };
+  return { webPreferences, trustedRendererPage, trustedFrame, rendererFile, reloadForEndpointChange };
 }
 
-module.exports = { createRendererReleaseManager, reloadWindowPages, TRUSTED_PAGES };
+module.exports = { createRendererReleaseManager, reloadWindowPages, SIMULATOR_FRAME, TRUSTED_PAGES };

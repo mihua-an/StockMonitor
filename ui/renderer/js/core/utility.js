@@ -76,20 +76,20 @@ export function formatNumber(value) {
 // against 0.38us for .format() on a cached one -- 52x. formatQuantity runs once
 // per quantity cell, so the 成交量 column alone cost +1.95ms per 74-row product
 // list render, ~13x the next most expensive column. The locale and useGrouping
-// are fixed, and minimum/maximum are both clamped to 0..12 below, so this map
+// are fixed and minimum/maximum are small digit counts (0..12), so this map
 // holds at most a few dozen entries and never grows with data.
-const QUANTITY_FORMATTERS = new Map();
+const FRACTION_FORMATTERS = new Map();
 
-function quantityFormatter(minimum, maximum) {
+export function fractionFormatter(minimum, maximum) {
   const key = `${minimum}:${maximum}`;
-  let formatter = QUANTITY_FORMATTERS.get(key);
+  let formatter = FRACTION_FORMATTERS.get(key);
   if (formatter === undefined) {
     formatter = new Intl.NumberFormat("en-US", {
       useGrouping: true,
       minimumFractionDigits: minimum,
       maximumFractionDigits: maximum,
     });
-    QUANTITY_FORMATTERS.set(key, formatter);
+    FRACTION_FORMATTERS.set(key, formatter);
   }
   return formatter;
 }
@@ -117,12 +117,12 @@ export function formatQuantity(value, { quantityScale = null, maxFractionDigits 
     : Number(maxFractionDigits);
   // A volume shows whole units, the fraction cut (user 11-09); below one unit the fraction is all there is, so it stays.
   if (!Number.isFinite(requestedDigits) && scaleDigits === null && Math.abs(numberValue) >= 1) {
-    return quantityFormatter(0, 0).format(Math.trunc(numberValue));
+    return fractionFormatter(0, 0).format(Math.trunc(numberValue));
   }
   const maximum = Number.isFinite(requestedDigits)
     ? Math.max(0, Math.min(12, Math.trunc(requestedDigits)))
     : (scaleDigits ?? 8);
-  return quantityFormatter(0, maximum).format(numberValue);
+  return fractionFormatter(0, maximum).format(numberValue);
 }
 
 const VOLUME_UNIT_LABELS = { lot: "張", contract: "口", share: "股", coin: "顆", index_lot: "張" };

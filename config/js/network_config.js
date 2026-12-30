@@ -105,11 +105,6 @@ function serviceProblems(spec, low, high, reserved, ids) {
   return problems;
 }
 
-// The services a renderer may address, in manifest order (manifest "renderer_client": true).
-function rendererServices(manifest) {
-  return (manifest.services || []).filter((spec) => spec.renderer_client === true).map((spec) => spec.service_id);
-}
-
 // The service graph the manifest declares (its "topology" note): managed services with an entry, their start order,
 // who reads whose address at start, and which endpoints are Health's own. Same result as config/network_config.py.
 function topologyOf(manifest) {
@@ -362,7 +357,6 @@ function effectiveFromDisk({ env = process.env, configRoot, manifestFile = MANIF
 }
 
 module.exports = {
-  EFFECTIVE_SCHEMA, MANIFEST_SCHEMA, OVERRIDE_ENV, REVISION_ENV, LOOPBACK_HOST, isLoopbackHost, RENDERER_PROTOCOLS, rendererServices,
-  manifestProblems, loadManifest, services, topology, validateValues, parseEnvOverrides, resolve, endpoint, baseUrl,
+  LOOPBACK_HOST, isLoopbackHost, manifestProblems, loadManifest, services, topology, validateValues, resolve, endpoint, baseUrl,
   listeners, rendererProjection, connectSources, effectiveFromDisk,
 };

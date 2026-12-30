@@ -1,25 +1,35 @@
-// The date dropdown (日期 button + listbox of dates) shared by 歷史事件 and the 歷史回放 sidebar: one open/close,
-// outside-click, Escape and selection behaviour, one option markup (.event-feed-date-*). Escape closes only an open
+// The dropdown (a button + listbox) shared by the date pickers (歷史事件, the 歷史回放 sidebar) and a slot tab's menu
+// (tabbed_component_host.js: the product lists' pages): one open/close, outside-click, Escape and selection behaviour,
+// one option markup (.event-feed-date-*). Escape closes only an open
 // menu -- both pickers listen on the document, so one that reacted to every Escape stole focus from the other.
 import { escapeHtml } from "../utility.js";
 
-// The listed dates, the active one marked. `attribute` is the data-* the menu reads the picked date from.
-export function dateOptionsHtml(dates, current, attribute) {
-  return dates.map((value) => {
-    const date = String(value);
-    const active = date === current;
-    return `<button type="button" role="option" data-morph-key="${escapeHtml(date)}" data-${attribute}="${escapeHtml(date)}" class="event-feed-date-option${active ? " active" : ""}" aria-selected="${active ? "true" : "false"}">${escapeHtml(date)}</button>`;
+// The options { key, label, count }, the one whose key is `current` marked. `attribute` is the data-* the menu reads the
+// picked key from; a count, when given, follows the label as on a tab.
+export function menuOptionsHtml(options, current, attribute) {
+  return options.map(({ key, label, count = null }) => {
+    const value = String(key);
+    const active = value === String(current);
+    const countHtml = count === null ? "" : ` <span class="panel-tab-count">${escapeHtml(count)}</span>`;
+    return `<button type="button" role="option" data-morph-key="${escapeHtml(value)}" data-${attribute}="${escapeHtml(value)}" class="event-feed-date-option${active ? " active" : ""}" aria-selected="${active ? "true" : "false"}">${escapeHtml(label)}${countHtml}</button>`;
   }).join("");
 }
 
-// A portalled menu under (or, when there is no room, above) its button, kept inside the window.
-function positionPortal(menu, button) {
+/** The listed dates as options, each its own label. */
+export function dateOptionsHtml(dates, current, attribute) {
+  return menuOptionsHtml(dates.map((date) => ({ key: date, label: String(date) })), current, attribute);
+}
+
+// A portalled menu under (or, when there is no room, above) its button, kept inside the window: its right edge on the
+// button's, or its left edge with `align` "start".
+function positionPortal(menu, button, align) {
   if (!menu || !button || menu.hidden || menu.parentElement !== document.body) return;
   const rect = button.getBoundingClientRect();
   const viewportWidth = Math.max(document.documentElement?.clientWidth || 0, window.innerWidth || 0);
   const viewportHeight = Math.max(document.documentElement?.clientHeight || 0, window.innerHeight || 0);
   const width = Math.max(132, Math.round(rect.width || 0));
-  const left = Math.max(4, Math.min(Math.round(rect.right - width), Math.max(4, viewportWidth - width - 4)));
+  const wanted = Math.round(align === "start" ? rect.left : rect.right - width);
+  const left = Math.max(4, Math.min(wanted, Math.max(4, viewportWidth - width - 4)));
   menu.style.setProperty("--event-feed-date-menu-width", `${width}px`);
   menu.style.setProperty("--event-feed-date-menu-left", `${left}px`);
   menu.style.setProperty("--event-feed-date-menu-top", `${Math.round(rect.bottom + 1)}px`);
@@ -32,11 +42,11 @@ function positionPortal(menu, button) {
 }
 
 /**
- * Binds one date menu. `attribute`: the options' data-* (dateOptionsHtml). `portal`: move the open menu to <body>
- * (a menu inside an overflow:hidden card would be clipped). `onOpen` runs before the menu shows (refresh the list);
- * `onSelect(date)` gets the picked date. Returns { close, reposition, destroy }.
+ * Binds one menu. `attribute`: the options' data-* (menuOptionsHtml). `portal`: move the open menu to <body>
+ * (a menu inside an overflow:hidden card would be clipped), `align` its edge on the button's ("end" or "start").
+ * `onOpen` runs before the menu shows (refresh the list); `onSelect(key)` gets the picked date or key. Returns { close, reposition, destroy }.
  */
-export function bindDateMenu({ picker, button, menu, list, attribute, portal = false, onOpen = null, onSelect }) {
+export function bindDateMenu({ picker, button, menu, list, attribute, portal = false, align = "end", onOpen = null, onSelect }) {
   const optionSelector = `button[data-${attribute}]`;
   const datasetKey = attribute.replace(/-([a-z])/g, (_match, letter) => letter.toUpperCase());
   const restoreHome = () => {
@@ -54,7 +64,7 @@ export function bindDateMenu({ picker, button, menu, list, attribute, portal = f
         menu.classList.add("event-feed-date-menu-portal");
       }
       menu.hidden = false;
-      positionPortal(menu, button);
+      positionPortal(menu, button, align);
     } else if (menu) {
       menu.hidden = true;
       restoreHome();
@@ -83,7 +93,7 @@ export function bindDateMenu({ picker, button, menu, list, attribute, portal = f
     setOpen(false);
     button?.focus?.();
   };
-  const reposition = () => { if (isOpen()) positionPortal(menu, button); };
+  const reposition = () => { if (isOpen()) positionPortal(menu, button, align); };
   button?.addEventListener?.("click", onButtonClick);
   list?.addEventListener?.("click", onListClick);
   document.addEventListener("pointerdown", onDocumentPointerDown, true);

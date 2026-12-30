@@ -12,6 +12,9 @@ import { formatMoomooDisplaySymbol, futuCanonicalViewSpec } from "../../../../ma
 import { moomooQuoteStore } from "../../moomoo_quote_store.js";
 import { rowsInUsTrendWindow, usTrendPartitionDates, usTrendWindow } from "../../futu_us_trend_window.js";
 import { usShownOpen, usWindowFigures, usWindowMoves, usWindowReference, withWindowAverage } from "../../futu_us_session_stats.js";
+import { liveMarketDataGateway } from "../../live_page_state.js";
+import { futuTechnicalService } from "../../technical_window_service.js";
+import { trendTimeframes } from "../../trend_timeframes.js";
 import { MoomooFocusedComponent } from "./focused_view_base.js";
 import { focusedProduct } from "./futu_product.js";
 import { CRYPTO_TIME_AXIS, US_TIME_AXES, currentUsSession, isCryptoCode, usDayNote, usTrendTab } from "./us_session_policy.js";
@@ -55,12 +58,13 @@ export class MoomooTrendComponent extends MoomooFocusedComponent{
     // The Futu 個股走勢 surface is the trend component's own "us-stock" shell: header with the Futu code box, the
     // chart and the two lines of four; the session buttons go to the slot's tab bar, and stay in their
     // own row above the chart only where there is no tab bar.
-    this.sharedTrend=new TrendChartComponent({manual:true,variant:"us-stock"});
+    this.sharedTrend=new TrendChartComponent({manual:true,variant:"us-stock",
+      timeframes:(surface)=>trendTimeframes(surface,{service:futuTechnicalService(liveMarketDataGateway)})});
     this.sharedTrend.mount({
       host:this.host,
       context:{mode:"live",services:{}},
       hydrate:false,
-      slotId:"analysisPrimaryA",
+      slotId:this.slotId||"analysisPrimaryA",
     });
     ensureProductQuoteSearch(this.host.querySelector(".product-quote-header"),"futu");
     const row=this.host.querySelector('[data-role="trend-control-row"]');
@@ -262,12 +266,13 @@ export class MoomooTrendComponent extends MoomooFocusedComponent{
       view_error:this.presentation?.view_error??null,
       points,
       marketRead,
+      symbol:String(code||"").toUpperCase(),
       displayCode:formatMoomooDisplaySymbol(code),
       displayName:p?.name||formatMoomooDisplaySymbol(code),
       // The header's 漲跌 / 漲幅: Market Runtime's (futu_product.js).
       metrics:window?{change:window.change,changePct:window.changePct}:{change:p?.change??null,changePct:p?.changePct??null},
       session,
-      prevClose:window?.reference??p?.prev??points[0]?.price??null,
+      prevClose:window?.reference??p?.prev??null,
       emptyOverlayText:crypto?"尚無 Crypto 24H 走勢資料":"尚無 Futu 美股走勢資料",
       options:{
         adapterType:"equity",

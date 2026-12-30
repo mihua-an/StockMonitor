@@ -38,16 +38,17 @@ async function scenario(base) {
     if (resolution === "minute") return { ok: true, days: [], next_before: null, horizons: { "1": day(11), "3": day(11), "5": day(5), "15": day(1), "30": day(0), "60": day(0) } };
     return { ok: true, bars: held, next_before: null };
   };
-  let answer = { state: "RUNNING" }, status = { state: "RUNNING" };
+  // The download as technical_history_api.js downloadOlderBars answers it: once, when it has ended.
+  let end = null, answer = new Promise((resolve) => { end = resolve; });
   const service = {
     key: (code) => `${code}|${day(20)}`, sessionDate: () => day(20), history,
     watchPages: async () => ({ ok: true, pages: [{ id: "a", market: "tw", codes: ["2330", "2344"],
       items: [{ code: "2330", name: "台積電" }, { code: "2344", name: "華邦電" }] }] }),
     onKeyChange: () => () => {},
-    subscribe: (code, fn) => { fn({ trend: [], day: { open: 1230, high: 1240.25, low: 1220, close: 1234.5, volume: 5, fixed_k: {} } }); return () => {}; },
+    subscribe: (code, fn) => { fn({ trend: [], day: { daily_bar: { open: 1230, high: 1240.25, low: 1220, close: 1234.5, volume: 5 }, fixed_k: {} } }); return () => {}; },
     subscribeQuote: () => () => {},
     quoteRead: (code) => ({ identity: { code }, revision: {}, channels: { summary: { data: { code, label: null } }, quote: { data: { lastPrice: 110, prevClose: 100, dayHigh: 112, dayLow: 99, openPrice: 101 } } } }),
-    older: { request: async (code, before) => { requests.push({ code, before }); return answer; }, status: async () => status },
+    downloadOlder: async (code, before, { signal }) => { requests.push({ code, before, signal }); return answer; },
   };
   let selected = "2330";
   const context = { mode: "live", services: { technicalAnalysis: service },
@@ -99,15 +100,15 @@ async function scenario(base) {
   // Done: the older bars join, the view stays on the bar it showed, the state goes away.
   const viewed = chart.bars[chart.bars.length - 1 - chart.offset].key;
   older = [row(day(8), 90), row(day(9), 95)];
-  status = { state: "DONE", start_date: day(8), end_date: day(9), rows: 500 };
-  await tick(1300);
+  end({ state: "DONE", startDate: day(8) });
+  await tick();
   if (chart.bars[0].key !== day(8)) fail(`older bars join: ${chart.bars[0].key}`);
   if (chart.bars[chart.bars.length - 1 - chart.offset].key !== viewed) fail("the download moved the view");
   if (!older_node.hidden) fail("the loading state stays");
 
   // Quota full: shown, and not asked again.
   chart.offset = chart.bars.length - 1;
-  answer = { state: "QUOTA_FULL" };
+  answer = { state: "QUOTA_FULL", startDate: "" };
   wheel(); await tick();
   if (older_node.textContent !== "額度額滿，無法下載") fail(`quota: ${older_node.textContent}`);
   const afterQuota = requests.length;
@@ -119,7 +120,8 @@ async function scenario(base) {
   await tick(150);
   if (selected !== "2344" || chart.bars[0].key !== day(11)) fail(`changing product: ${selected} ${chart.bars[0]?.key}`);
   if (!older_node.hidden) fail("the quota message belongs to the last product");
-  answer = { state: "END" };
+  if (!requests.every((request) => request.code !== "2330" || request.signal.aborted)) fail("the last product's download is still followed");
+  answer = { state: "END", startDate: "" };
   chart.offset = chart.bars.length - 1;
   wheel(); await tick();
   const atEnd = requests.length;
@@ -130,10 +132,12 @@ async function scenario(base) {
   // A failure is shown and is not the end: the next scroll asks again.
   component.select("2330");
   await tick(150);
-  answer = { state: "FAILED", error: "broker down" };
+  answer = { state: "FAILED", startDate: "", reason: "連不上服務" };
   chart.offset = chart.bars.length - 1;
   wheel(); await tick();
-  if (older_node.textContent !== "下載失敗") fail(`failure: ${older_node.textContent}`);
+  if (older_node.textContent !== "下載失敗：連不上服務") fail(`failure: ${older_node.textContent}`);
+  const older_box = older_node.getBoundingClientRect(), chart_box = older_node.parentElement.getBoundingClientRect();
+  if (older_box.right > chart_box.right || older_box.bottom > chart_box.bottom) fail("the reason stays inside the chart");
   const afterFailure = requests.length;
   wheel(); await tick();
   if (requests.length !== afterFailure + 1) fail("a failure is not retried on the next scroll");

@@ -538,17 +538,14 @@ fn recorded(seq: u64, minute: i64, second: i64, price: i64, volume: i64) -> Valu
             "average": price, "total_amount": 0.0, "amount": 0.0}})
 }
 
-/// A committed partition as the historical materializer leaves it: events.jsonl, then manifest.json with the line count
+/// A committed partition as the historical materializer leaves it: its packed events, then manifest.json with the line count
 /// and FNV-1a 64 hash A verifies before it replays anything (no manifest = not committed).
 fn write_partition(dir: &Path, events: &str) {
-    std::fs::write(dir.join("events.jsonl"), events).unwrap();
-    let mut hash: u64 = 0xcbf29ce484222325;
-    for byte in events.as_bytes() {
-        hash ^= *byte as u64;
-        hash = hash.wrapping_mul(0x100000001b3);
-    }
+    let mut writer = market_runtime::partition_events::Writer::create(dir).unwrap();
+    std::io::Write::write_all(&mut writer, events.as_bytes()).unwrap();
+    let hash = writer.finish().unwrap().content_hash;
     let count = events.lines().filter(|l| !l.trim().is_empty()).count();
-    std::fs::write(dir.join("manifest.json"), json!({"event_count": count, "content_hash_fnv1a64": format!("{hash:016x}")}).to_string()).unwrap();
+    std::fs::write(dir.join("manifest.json"), json!({"event_count": count, "content_hash_fnv1a64": hash}).to_string()).unwrap();
 }
 
 #[test]

@@ -41,9 +41,9 @@
 //! `write` (samples written). `elapsed_ms` is the time spent in that phase so far.
 
 use std::cmp::Reverse;
-use std::collections::{BinaryHeap, HashMap};
+use std::collections::{BTreeSet, BinaryHeap, HashMap};
 use std::fs::File;
-use std::io::{BufRead, BufReader, BufWriter, Write};
+use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -51,7 +51,8 @@ use market_runtime::event::{MarketEvent, Payload, Refused, CLOCK_CODE};
 use serde_json::{json, Value};
 
 use market_runtime::historical_store::PartitionKey;
-use market_runtime::replay::{check_committed, is_blank_line, read_lines, Committed, Fnv1a64};
+use market_runtime::partition_events::{self, Events};
+use market_runtime::replay::{is_blank_line, Fnv1a64};
 use crate::contract::SpecIdentity;
 use crate::day_context::ContextSource;
 use crate::features::{FeatureSnapshot, FeatureStore, Folded, KeyId, CATEGORY_COLUMNS, FOLD_VERSION, NUMERIC_COLUMNS};
@@ -129,23 +130,15 @@ pub struct ExportArgs {
     pub context: ContextSource,
 }
 
-/// The partition's bytes and line count match what its manifest committed (the same check replay makes). Checked
-/// before anything is folded, so a refused partition contributes nothing.
-fn verify(events: &Path) -> Result<Committed, String> {
-    let file = File::open(events).map_err(|e| format!("open: {e}"))?;
-    let (lines, hash) = read_lines(BufReader::with_capacity(1 << 20, file), |e| format!("read: {e}"), |_, _| Ok(()))?;
-    check_committed(events, lines, hash)
-}
-
 /// One verified partition, read lazily line by line.
 struct Partition {
     path: String,
-    reader: BufReader<File>,
+    events: Events,
     unreadable: u64,
     /// Lines of an older event format: refused (reported), never converted.
     old_format: u64,
     buf: Vec<u8>,
-    /// What `verify` counted and hashed, and the same over the bytes this reader folds.
+    /// What was counted and hashed when it was verified, and the same over the bytes this reader folds.
     verified_lines: u64,
     verified_hash: String,
     lines: u64,
@@ -156,9 +149,8 @@ impl Partition {
     /// The next event; `Ok(None)` only at the end of the very bytes that were verified.
     fn next_event(&mut self) -> Result<Option<MarketEvent>, String> {
         loop {
-            self.buf.clear();
-            match self.reader.read_until(b'\n', &mut self.buf) {
-                Ok(0) => {
+            match self.events.next_line(&mut self.buf) {
+                Ok(false) => {
                     let hash = self.hash.hex();
                     if self.lines != self.verified_lines || hash != self.verified_hash {
                         return Err(format!("{}: changed after verification ({} lines, hash {hash}; verified {} lines, hash {})",
@@ -166,11 +158,11 @@ impl Partition {
                     }
                     return Ok(None);
                 }
-                Ok(_) => {}
+                Ok(true) => {}
                 Err(e) => return Err(format!("{}: read after {} lines: {e}", self.path, self.lines)),
             }
             self.hash.update(&self.buf);
-            // The same blank-line rule `verify` counted with (replay::read_lines).
+            // The same blank-line rule it was verified with (replay::read_lines).
             if is_blank_line(&self.buf) {
                 continue;
             }
@@ -217,7 +209,8 @@ fn partitions(args: &ExportArgs, date: &str, problems: &mut Vec<Value>) -> Vec<P
                 continue;
             }
         };
-        for session in sessions {
+        // The date's folder also holds its index file (historical_totals.rs), which is no session.
+        for session in sessions.into_iter().filter(|s| s.file_name().is_some_and(|name| name.to_string_lossy().starts_with("session="))) {
             let codes = match list(&session) {
                 Ok(codes) => codes,
                 Err(reason) => {
@@ -226,10 +219,11 @@ fn partitions(args: &ExportArgs, date: &str, problems: &mut Vec<Value>) -> Vec<P
                 }
             };
             for dir in codes.into_iter().filter(|d| !market_runtime::historical_store::is_hidden(d)) {
-                match (is_file(&dir.join("events.jsonl")), is_file(&dir.join("manifest.json"))) {
-                    (Ok(false), _) => {}
-                    (Ok(true), Ok(true)) => dirs.push(dir),
-                    (Ok(true), Ok(false)) => refuse(&dir, "no manifest: not committed".into()),
+                let events = partition_events::file_in(&dir).map_err(|e| format!("events: {e}"));
+                match (events, is_file(&dir.join("manifest.json"))) {
+                    (Ok(None), _) => {}
+                    (Ok(Some(_)), Ok(true)) => dirs.push(dir),
+                    (Ok(Some(_)), Ok(false)) => refuse(&dir, "no manifest: not committed".into()),
                     (Err(reason), _) | (_, Err(reason)) => refuse(&dir, reason),
                 }
             }
@@ -324,22 +318,18 @@ fn export_date(args: &ExportArgs, date: &str, progress: &mut Progress) -> DateRe
     let mut parts: Vec<Partition> = Vec::new();
     let dirs = partitions(args, date, &mut problems);
     let partition_count = dirs.len() as u64;
+    let codes: BTreeSet<String> = dirs.iter().filter(|dir| args.sample_markets.iter().any(|m| dir.components().any(|c| c.as_os_str() == format!("market={m}").as_str())))
+        .filter_map(|dir| Some(dir.file_name()?.to_string_lossy().to_uppercase())).collect();
     progress.start(date, "verify", partition_count);
     for (checked, dir) in dirs.into_iter().enumerate() {
         progress.tick(date, "verify", checked as u64, partition_count);
         let path = relative(&args.historical_root, &dir);
-        let manifest = std::fs::read_to_string(dir.join("manifest.json")).ok()
-            .and_then(|text| serde_json::from_str::<Value>(&text).ok());
-        let Some(manifest) = manifest else {
-            problems.push(json!({"partition": path, "refused": "manifest unreadable"}));
-            continue;
-        };
-        let events = dir.join("events.jsonl");
-        match verify(&events).and_then(|committed| File::open(&events).map(|f| (committed, f)).map_err(|e| e.to_string())) {
-            Ok((committed, file)) => {
+        // Checked against its manifest before anything is folded, so a refused partition contributes nothing.
+        match partition_events::read(&dir, |_, _| Ok::<(), String>(())).and_then(|committed| Ok((committed, Events::open(&dir)?))) {
+            Ok((committed, events)) => {
                 files.push(json!({"partition": path, "event_count": committed.lines, "content_hash_fnv1a64": committed.content_hash,
-                                  "completeness": manifest["completeness"]}));
-                parts.push(Partition { path, reader: BufReader::with_capacity(1 << 20, file), unreadable: 0, old_format: 0, buf: Vec::new(),
+                                  "completeness": committed.manifest["completeness"]}));
+                parts.push(Partition { path, events, unreadable: 0, old_format: 0, buf: Vec::new(),
                     verified_lines: committed.lines, verified_hash: committed.content_hash, lines: 0, hash: Fnv1a64::default() });
             }
             Err(reason) => problems.push(json!({"partition": path, "refused": reason})),
@@ -415,7 +405,7 @@ fn export_date(args: &ExportArgs, date: &str, progress: &mut Progress) -> DateRe
     }).collect();
     samples.sort_by_key(|(sequence, _)| *sequence);
     let report = json!({"trading_date": date, "partitions": files, "problems": problems, "events_applied": applied,
-                        "day_context": args.context.fingerprint(&args.source, date),
+                        "day_context": args.context.fingerprint(&args.source, date, &codes),
                         "unreadable_lines": unreadable, "old_format_lines": old_format, "out_of_order": out_of_order,
                         "samples": samples.len(), "keys": store.key_count()});
     progress.end(date, "labels", sample_count);
@@ -482,6 +472,12 @@ mod tests {
     use crate::accum::tests::trade_at;
     use crate::contract::online_v3_feature_spec;
 
+    fn write_events(dir: &Path, text: &[u8]) {
+        let mut writer = partition_events::Writer::create(dir).unwrap();
+        writer.write_all(text).unwrap();
+        writer.finish().unwrap();
+    }
+
     fn write_partition(root: &Path, market: &str, code: &str, events: &[MarketEvent], manifest_count: Option<usize>) -> PathBuf {
         let dir = root.join("source=shioaji").join(format!("market={market}")).join("trading_date=2026-09-29")
             .join("session=DAY").join(code);
@@ -491,7 +487,7 @@ mod tests {
             serde_json::to_writer(&mut buf, e).unwrap();
             buf.push(b'\n');
         }
-        std::fs::write(dir.join("events.jsonl"), &buf).unwrap();
+        write_events(&dir, &buf);
         if let Some(count) = manifest_count {
             std::fs::write(dir.join("manifest.json"), json!({"event_count": count, "content_hash_fnv1a64": market_runtime::replay::fnv1a64(&buf),
                                                              "completeness": "complete"}).to_string()).unwrap();
@@ -511,12 +507,13 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
         let events = [with_code(trade_at(1, 540, 1, 1_000_000, 1, 1), "A"), with_code(trade_at(2, 541, 1, 1_000_100, 1, 1), "A")];
         let dir = write_partition(&root, "STK", "A", &events, Some(events.len()));
-        let path = dir.join("events.jsonl");
         let manifest: Value = serde_json::from_str(&std::fs::read_to_string(dir.join("manifest.json")).unwrap()).unwrap();
-        let lines = verify(&path).unwrap().lines;
+        let lines = partition_events::read(&dir, |_, _| Ok::<(), String>(())).unwrap().lines;
         // The file the fold reads is not the one that was verified (appended to in between).
-        std::fs::OpenOptions::new().append(true).open(&path).unwrap().write_all(b"{\"late\": 1}\n").unwrap();
-        let mut part = Partition { path: "A".into(), reader: BufReader::new(File::open(&path).unwrap()), unreadable: 0, old_format: 0,
+        let mut text: Vec<u8> = events.iter().flat_map(|e| serde_json::to_vec(e).unwrap().into_iter().chain([b'\n'])).collect();
+        text.extend_from_slice(b"{\"late\": 1}\n");
+        write_events(&dir, &text);
+        let mut part = Partition { path: "A".into(), events: Events::open(&dir).unwrap(), unreadable: 0, old_format: 0,
             buf: Vec::new(), verified_lines: lines, verified_hash: manifest["content_hash_fnv1a64"].as_str().unwrap().into(), lines: 0,
             hash: Fnv1a64::default() };
         let mut read = 0;
@@ -533,7 +530,7 @@ mod tests {
         let mut buf = Vec::new();
         serde_json::to_writer(&mut buf, &events[0]).unwrap();
         buf.extend_from_slice(b"\nnot an event\n");
-        std::fs::write(&path, &buf).unwrap();
+        write_events(&dir, &buf);
         std::fs::write(dir.join("manifest.json"), json!({"event_count": 2, "content_hash_fnv1a64": market_runtime::replay::fnv1a64(&buf)}).to_string()).unwrap();
         let spec = SpecIdentity::of(&online_v3_feature_spec());
         let args = ExportArgs { historical_root: root.clone(), dates: vec!["2026-09-29".into()], out: root.join("out"),
@@ -624,6 +621,24 @@ mod tests {
         write_partition(&root, "STK", "B", &b[..b.len() - 1], Some(b.len()));
         let manifest = export(&args, &spec, &mut Progress::new(&mut std::io::sink(), PROGRESS_INTERVAL)).unwrap();
         assert!(manifest["dates"][0]["problems"].to_string().contains("manifest event_count"));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn the_date_s_index_file_is_no_refused_partition() {
+        let root = std::env::temp_dir().join(format!("ar-dataset-index-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let events = [with_code(trade_at(1, 540, 1, 1_000_000, 1, 1), "A"), with_code(trade_at(2, 541, 1, 1_000_100, 1, 1), "A")];
+        let partition = write_partition(&root, "STK", "A", &events, Some(events.len()));
+        let date = partition.parent().unwrap().parent().unwrap();
+        std::fs::write(date.join("totals.json"), b"{}").unwrap();
+        let args = ExportArgs { historical_root: root.clone(), dates: vec!["2026-09-29".into()], out: root.join("out"),
+                                source: "shioaji".into(), markets: vec!["STK".into()], sample_markets: vec!["STK".into()],
+                                horizons_minutes: vec![3], context: ContextSource::default() };
+        let spec = SpecIdentity::of(&online_v3_feature_spec());
+        let manifest = export(&args, &spec, &mut Progress::new(&mut std::io::sink(), PROGRESS_INTERVAL)).unwrap();
+        assert_eq!((&manifest["degraded"], &manifest["dates"][0]["problems"]), (&json!(false), &json!([])), "{manifest}");
+        assert_eq!(manifest["dates"][0]["partitions"].as_array().unwrap().len(), 1);
         let _ = std::fs::remove_dir_all(&root);
     }
 

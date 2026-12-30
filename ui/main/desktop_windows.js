@@ -96,16 +96,11 @@ function createDesktopWindows({ app, BrowserWindow, screen, uiMainDir, getProjec
     mainWindow.setMinimumSize(minimum.width, minimum.height);
   }
 
+  // The page being left no longer holds the window to its own minimum. No maximum size is ever set: on a scaled display
+  // Windows takes it as physical pixels, and a maximized window reopened from the taskbar comes back at a part of the screen.
   function releasePageContentWidthLock() {
     if (!mainWindow || mainWindow.isDestroyed()) return false;
     pageMinimumMode = "normal";
-    const display = getDisplayForWindow();
-    const workArea = display?.workArea || {};
-    // 只把舊版本曾經設定過的 max-width 解開；目前所有頁面都允許使用者自由放大。
-    mainWindow.setMaximumSize(
-      Number(workArea.width) || 100000,
-      Number(workArea.height) || 100000
-    );
     applyWindowMinimumSize();
     return true;
   }
@@ -232,7 +227,8 @@ function createDesktopWindows({ app, BrowserWindow, screen, uiMainDir, getProjec
       nextX !== currentBounds.x ||
       nextY !== currentBounds.y;
 
-    if (changed) {
+    // A maximized or minimized window has the size the system gives it; only a normal one is fitted.
+    if (changed && !mainWindow.isMaximized() && !mainWindow.isMinimized()) {
       mainWindow.setBounds(
         { x: nextX, y: nextY, width: nextWidth, height: nextHeight },
         true
@@ -257,9 +253,10 @@ function createDesktopWindows({ app, BrowserWindow, screen, uiMainDir, getProjec
       clearTimeout(windowStateTimer);
       windowStateTimer = setTimeout(() => saveWindowState(window), 250);
     };
+    // Minimized, a window stands outside every display: which one it is on is asked again once it is back.
     const scheduleUiScaleRefresh = () => {
       clearTimeout(uiScaleTimer);
-      uiScaleTimer = setTimeout(() => applyAdaptiveUiScale(false, window), 120);
+      uiScaleTimer = setTimeout(() => { if (!window.isMinimized()) applyAdaptiveUiScale(false, window); }, 120);
     };
     window.on("closed", () => {
       clearTimeout(windowStateTimer);
@@ -279,6 +276,10 @@ function createDesktopWindows({ app, BrowserWindow, screen, uiMainDir, getProjec
       scheduleUiScaleRefresh();
     });
     window.on("unmaximize", () => {
+      scheduleWindowStateSave();
+      scheduleUiScaleRefresh();
+    });
+    window.on("restore", () => {
       scheduleWindowStateSave();
       scheduleUiScaleRefresh();
     });
@@ -361,7 +362,7 @@ function createDesktopWindows({ app, BrowserWindow, screen, uiMainDir, getProjec
   }
 
   return {
-    trustedRendererPage: release.trustedRendererPage, reloadForEndpointChange: release.reloadForEndpointChange,
+    trustedRendererPage: release.trustedRendererPage, trustedFrame: release.trustedFrame, reloadForEndpointChange: release.reloadForEndpointChange,
     createWindow, saveWindowState, applyAdaptiveUiScale, fitWindowToRendererContent, releasePageContentWidthLock,
     createOrShowTradeWindow: secondary.createOrShowTradeWindow, fitTradeWindowToContent: secondary.fitTradeWindowToContent,
     createOrShowWatchPageEditor: secondary.createOrShowWatchPageEditor, createOrShowWorkspaceWindow: secondary.createOrShowWorkspaceWindow,

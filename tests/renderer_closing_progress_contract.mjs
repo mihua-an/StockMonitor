@@ -68,8 +68,8 @@ assert.match(log, /job-log-phase done">read<\/span><span class="job-log-phase no
 assert.match(log, /1\.50M\/3\.11M  44\.1k\/s  0:00:34  eta 0:01:01/, "write's rate in events a second; eta = the card's 預估剩餘");
 // No estimate yet (no rate to go by): both say so.
 const unknown = { ...running, estimate: { elapsed_s: 2, remaining_s: null, fraction: null },
-  sessions: [{ ...running.sessions[0], remaining_s: null, job: { ...running.sessions[0].job, phase: "scan",
-    phases: { scan: { done: 0, total: 0, elapsed_ms: 1000 } } } }, running.sessions[1]] };
+  sessions: [{ ...running.sessions[0], remaining_s: null, job: { ...running.sessions[0].job, phase: "read",
+    phases: { read: { done: 0, total: 0, elapsed_ms: 1000 } } } }, running.sessions[1]] };
 assert.match(view.renderClosingNext(unknown), /預估剩餘<\/small><b>--/);
 assert.match(view.renderClosingLog(unknown), /0\/0  --  0:00:01  eta --/, "a phase that has done nothing has no rate yet");
 assert.match(log, /指數 15 檔 · 49\.3k 筆 · 完整（第 2 次）/);
@@ -86,20 +86,23 @@ assert.match(view.renderClosingSteps(retry), /等待重試/);
 // Done: every step done, the settlement listed; 上次物化 lists each kind once, a failure in the error colour.
 const done = { ...running, stage: "done", settled_at: iso(14, 43, 26), estimate: null, sessions: running.sessions.map((s) => s.id === "STK:DAY"
   ? { ...s, state: "succeeded", remaining_s: null, job: { ...s.job, status: "materialized", ended_at: iso(14, 43, 20) },
-      result: { codes: 76, events: 2_895_390, completeness: "complete", completed_at: iso(14, 43, 20) } } : s),
+      result: { codes: 76, events: 2_895_390, no_market_data: ["2603", "3008"], completeness: "complete", completed_at: iso(14, 43, 20) } } : s),
   history: [{ id: "STK:DAY", trading_date: "2026-10-29", stage: "done", ended_at: iso(14, 43, 26), codes: 91, events: 2_944_666, gaps: [] },
-    futDay, { id: "FUT:NIGHT", trading_date: "2026-10-28", stage: "failed", ended_at: null, codes: 0, events: 0, gaps: [] }] };
+    futDay, { id: "FUT:NIGHT", trading_date: "2026-10-28", stage: "failed", ended_at: iso(14, 30), codes: 0, events: null, gaps: [], repaired: [],
+      errors: [{ id: "FUT:NIGHT", attempts: 5, error: "timed out <900 s>" }] }] };
 steps = view.renderClosingSteps(done, at(15, 0));
 assert.equal((steps.match(/job-step done/g) || []).length, 4);
 assert.match(steps, /14:43 完成，交給自動訓練/);
 assert.equal(view.renderClosingBar(done), "");
 log = view.renderClosingLog(done, at(15, 0));
 assert.match(log, /收盤資料已就緒，自動訓練從這裡開始/);
-assert.match(log, /股票 76 檔 · 2\.90M 筆 · 完整<\/span><span class="job-log-dur">3 分 15 秒/);
+assert.match(log, /股票 76 檔 · 2\.90M 筆 · 完整 · 沒有收到行情 2603、3008<\/span><span class="job-log-dur">3 分 15 秒/);
 history = view.renderClosingLast(done);
-assert.equal((history.match(/data-morph-key/g) || []).length, 3);
+assert.equal((history.match(/class="settings-item" data-morph-key/g) || []).length, 3);
 assert.match(history, /<small>台股 10\/29<\/small><b>91 檔 · 2\.94M 筆 <span class="settings-badge is-pass">完整<\/span> 10\/29 14:43<\/b>/);
-assert.match(history, /<small>期貨夜盤 10\/28<\/small><b>[^<]*<span class="settings-badge is-fail">失敗<\/span>/);
+assert.match(history, /<small>期貨夜盤 10\/28<\/small><b>試了 5 次 <span class="settings-badge is-fail">失敗<\/span> 10\/29 14:30<\/b><\/div><div class="settings-item-sub"[^>]*>原因：timed out &lt;900 s&gt;<\/div>/,
+  "a failed close says why and when it gave up");
+assert.match(view.renderClosingLast({ history: [{ ...done.history[0], repaired: ["FUT:DAY"] }] }), /is-info">已修復<\/span>/);
 
 // 執行紀錄 keeps the last close until the next one reaches its seal time; the steps and 下次物化 are the next one's.
 const night = { id: "FUT:NIGHT", trading_date: "2026-10-29", stage: "waiting_close", settled_at: null,

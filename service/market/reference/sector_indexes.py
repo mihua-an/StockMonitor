@@ -35,6 +35,14 @@ def industry_indexes() -> list[dict[str, str]]:
     return [dict(item) for item in _indexes()]
 
 
+def industry_label(industry_code: str, market: str) -> str:
+    """An industry's name, 上市 and 上櫃 alike: the broker's contracts carry only its code, so its index names it (the 上市
+    one first). "" for 00 (no industry) and an industry without an index."""
+    names = {item["code"]: item["name"] for item in _indexes()}
+    index = index_for(industry_code, "tse") or index_for(industry_code, market)
+    return names.get(index, "").removeprefix("櫃買").removesuffix("指數").removesuffix("類")
+
+
 def stock_industry_index(code: str, info: Any | None) -> dict[str, Any]:
     """The 產業指數 of one stock (即時報價: a Shioaji product row picked) from its security-master row `info`;
     `index` is None for an unknown stock, 00 (no industry) and an industry without an index."""

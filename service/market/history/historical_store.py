@@ -8,7 +8,8 @@ native/analysis_runtime/src/materialize.rs; folded by B's canonical engine):
 
   <root>/source=<s>/market=<M>/trading_date=<D>/session=<S>/<CODE>/
       manifest.json   completeness + counts (the "verified/promoted" marker)
-      events.jsonl    every admitted MarketEvent, durable_sequence order
+      events.jsonl.gz every admitted MarketEvent, durable_sequence order (opened only by
+                      rust_historical_store_reader.py)
       state.json      B's fold of the partition (summary, minute trend with
                       quality/amount/average, final book)
 
@@ -22,11 +23,11 @@ from __future__ import annotations
 import json
 import logging
 from pathlib import Path
-from typing import Any, Iterator
+from typing import Any
 
 import pandas as pd
 
-from service.market.history.rust_historical_store_reader import default_historical_root, partition_dir
+from service.market.history.rust_historical_store_reader import default_historical_root, events_file, partition_dir
 from service.platform.native_binaries import NativeJobError, analysis_runtime_job_binary, run_job
 
 logger = logging.getLogger(__name__)
@@ -57,12 +58,9 @@ class HistoricalStore:
         # Rust B checks a partition against its manifest (hash, count, event schema): the writer's own rules. Without
         # an explicit one, each check runs the current build's job copy (native_binaries.analysis_runtime_job_binary).
         self.verifier = Path(verifier) if verifier else None
-        # events.jsonl path -> lines of its current content that do not decode (skipped one by one, never the rest
-        # of the partition). Set from the file each time it is read, never added up across reads.
-        self.unreadable_lines: dict[str, int] = {}
-        # events.jsonl path -> (size, mtime_ns of the content checked, what is wrong with it; "" = intact). One entry
-        # per path, replaced when the file changes and dropped when it is gone.
-        self._artifact_checks: dict[str, tuple[int, int, str]] = {}
+        # Partition folder -> (name, size and mtime_ns of the events file checked, what is wrong with it; "" = intact).
+        # One entry per partition, replaced when its events file changes and dropped when it is gone.
+        self._artifact_checks: dict[str, tuple[tuple[str, int, int], str]] = {}
 
     # -- discovery ------------------------------------------------------------------
 
@@ -107,53 +105,53 @@ class HistoricalStore:
             return {"completeness": None, "loss_evidence": [], "partitions": 0, "fingerprint": ""}
         states = {str(m.get("completeness") or "gap_detected") for m in manifests}
         loss = [item for m in manifests for item in (m.get("loss_evidence") or [])]
-        # The manifest describes what was written; the file is what a replay reads. A damaged events.jsonl is a gap
+        # The manifest describes what was written; the file is what a replay reads. A damaged events file is a gap
         # whatever the manifest says (its bytes must hash to the manifest's content hash).
         checks = self._artifact_problems(paths)
         for path in paths:
-            problem = checks[path][1]
+            problem = checks[path]
             if problem:
                 states.add("gap_detected")
                 loss.append(problem)
-        # The fingerprint names the content checked and the verdict, so a cache built before the file was damaged
-        # (or repaired) is stale even though no manifest changed.
-        content = "|".join(f"{path}:{checks[path][0]}:{checks[path][1]}" for path in paths)
+        # The fingerprint names the content (the manifests' hashes) and the verdict on it, so a cache built before the file
+        # was damaged (or repaired) is stale even though no manifest changed -- and one built before the events were
+        # packed is not: they are the same content.
+        content = "|".join(f"{path}:{checks[path]}" for path in paths)
         return {"completeness": "complete" if states == {"complete"} else "gap_detected", "loss_evidence": loss,
                 "partitions": len(manifests), "fingerprint": f"{self._fingerprint(manifests)}#{content}"}
 
-    def _artifact_problems(self, paths: list[Path]) -> dict[Path, tuple[str, str]]:
-        """Per partition: (the signature of its events.jsonl, what is wrong with it; "" = intact). Rust B checks each
-        content once (verify.rs); a partition it cannot check is reported, never taken as intact."""
-        result: dict[Path, tuple[str, str]] = {}
-        pending: dict[Path, tuple[int, int]] = {}
+    def _artifact_problems(self, paths: list[Path]) -> dict[Path, str]:
+        """Per partition: what is wrong with its events file ("" = intact). Rust B checks each file once (verify.rs); a
+        partition it cannot check is reported, never taken as intact."""
+        result: dict[Path, str] = {}
+        pending: dict[Path, tuple[str, int, int]] = {}
         for path in paths:
-            events_path = path / "events.jsonl"
             try:
+                events_path = events_file(path)
+                if events_path is None:
+                    raise FileNotFoundError(f"{path} has no recorded events")
                 stat = events_path.stat()
             except OSError as exc:
                 record_failure(logger, "checking a historical events file", exc)
-                self._artifact_checks.pop(str(events_path), None)
-                result[path] = ("missing", f"{events_path.name} of {path.name} is unreadable")
+                self._artifact_checks.pop(str(path), None)
+                result[path] = f"the events of {path.name} are unreadable"
                 continue
-            known = self._artifact_checks.get(str(events_path))
-            if known and known[:2] == (stat.st_size, stat.st_mtime_ns):
-                result[path] = (f"{stat.st_size}:{stat.st_mtime_ns}", known[2])
+            signature = (events_path.name, stat.st_size, stat.st_mtime_ns)
+            known = self._artifact_checks.get(str(path))
+            if known and known[0] == signature:
+                result[path] = known[1]
             else:
-                pending[path] = (stat.st_size, stat.st_mtime_ns)
+                pending[path] = signature
         if not pending:
             return result
         verdicts = self._verify([str(path) for path in pending])
-        for path, (size, mtime) in pending.items():
+        for path, signature in pending.items():
             verdict = verdicts.get(str(path))
-            signature = f"{size}:{mtime}"
             if verdict is None:
-                result[path] = (signature, f"{path.name} could not be verified")
+                result[path] = f"{path.name} could not be verified"
                 continue
-            events_path = str(path / "events.jsonl")
-            problem = str(verdict.get("problem") or "")
-            self.unreadable_lines[events_path] = int(verdict.get("bad") or 0)
-            self._artifact_checks[events_path] = (size, mtime, problem)
-            result[path] = (signature, problem)
+            result[path] = str(verdict.get("problem") or "")
+            self._artifact_checks[str(path)] = (signature, result[path])
         return result
 
     def _verify(self, dirs: list[str]) -> dict[str, dict[str, Any]]:
@@ -212,7 +210,7 @@ class HistoricalStore:
         checks = self._artifact_problems(paths)
         events = 0
         for path in paths:
-            problem = checks[path][1]
+            problem = checks[path]
             if problem:
                 logger.warning(f"[HISTORICAL STORE] artifact of {market}:{trading_date}:{session} invalid: {problem}")
                 return {"valid": False, "reason": "ARTIFACT_DAMAGED", "detail": problem, "partitions": len(manifests),
@@ -278,40 +276,6 @@ class HistoricalStore:
             record_failure(logger, "reading a historical store JSON file", exc)
             return None
         return value if isinstance(value, dict) else None
-
-    def iter_events(self, market: str, code: str, trading_date: str, session: str = "") -> Iterator[dict[str, Any]]:
-        """Every decodable event of the partition(s). A line that does not decode is skipped and counted on its own,
-        never ending the read of its whole partition. The artifact check (content hash) is what says
-        the file itself is damaged."""
-        for path in self.partitions(market, code, trading_date, session):
-            events_path = path / "events.jsonl"
-            try:
-                handle = events_path.open("r", encoding="utf-8")
-            except OSError as exc:
-                record_failure(logger, "opening a historical events file", exc)
-                continue
-            bad = 0
-            last_error: ValueError | None = None
-            try:
-                with handle:
-                    for line in handle:
-                        line = line.strip()
-                        if not line:
-                            continue
-                        try:
-                            event = json.loads(line)
-                        except ValueError as exc:
-                            bad += 1
-                            # Kept for the one record of this file, written with the count when the read ends.
-                            last_error = exc
-                            continue
-                        if isinstance(event, dict):
-                            yield event
-            finally:
-                # Also when the reader stops early: lines already skipped are recorded.
-                if last_error is not None:
-                    record_failure(logger, f"decoding {bad} line(s) of {events_path} (skipped)", last_error)
-            self.unreadable_lines[str(events_path)] = bad
 
     def state(self, market: str, code: str, trading_date: str, session: str = "") -> dict[str, Any] | None:
         """Final materialized SymbolState of the (first available) session partition."""

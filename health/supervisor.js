@@ -108,45 +108,60 @@ class Supervisor {
     return promise;
   }
 
+  // The outcome of a service its policy turns off, or null for one that may run. Recorded like any other outcome, so a
+  // startup poller never waits for a service that will not start.
+  skipDisabled(sid) {
+    if (this.enabled(sid)) return null;
+    this.setState(sid, "DISABLED", "disabled by policy");
+    this.startup[sid] = { status: "skipped", ms: 0, reason: "disabled by policy", started_at: this.now(), attempt: this.attempt.generation };
+    return { ok: true, skipped: true, classification: "DISABLED_BY_POLICY" };
+  }
+
+  // The one way a service is started, inside its exclusive operation (ensure, restart): never while Health is shutting
+  // down, only once nothing holds the starts, and recorded in `startup` with its progress and outcome.
+  async start(sid, reason) {
+    const skipped = this.skipDisabled(sid);
+    if (skipped) return skipped;
+    if (this.stopping) throw new Error("Health is shutting down");
+    this.desired.set(sid, "running");
+    this.setState(sid, "STARTING", reason);
+    if (this.startHold) {
+      this.setState(sid, "STARTING", "waiting for the history folder move");
+      await this.startHold;
+      if (this.stopping) throw new Error("Health is shutting down");
+      this.setState(sid, "STARTING", reason);
+    }
+    const started = this.now();
+    // started_at lets a UI that attached later tell this attempt from an outcome recorded before it started: a
+    // stale "ready" FastAPI from Health's own boot would read as ready while start-all was still restarting it.
+    this.startup[sid] = { status: "starting", started_at: started, attempt: this.attempt.generation };
+    const span = this.startupObserver?.(sid) || null;
+    try {
+      // A host may report what a long start is doing (market_runtime: its WAL recovery progress). Each report is
+      // progress: a poller that bounds its wait for this start (Electron, the web gateway) extends it by
+      // `progress_at`, so a recovery that keeps advancing is never given up on (A's whole-WAL replay after a
+      // checkpoint change runs for hours); only the host's own stall check ends a start that stopped advancing.
+      const result = await this.entry(sid).host.ensure({ report: (detail) => {
+        this.setState(sid, "STARTING", detail);
+        if (this.startup[sid]?.status === "starting") this.startup[sid].progress_at = this.now();
+      } });
+      this.setState(sid, "RUNNING", result?.attached ? "attached to a verified instance" : null);
+      this.startup[sid] = { status: "ready", ms: this.now() - started, attached: Boolean(result?.attached), pid: result?.pid ?? null,
+        started_at: started, attempt: this.startup[sid]?.attempt ?? this.attempt.generation };
+      span?.end({ attached: Boolean(result?.attached), pid: result?.pid ?? null });
+      return { ok: true, ...result };
+    } catch (error) {
+      this.setState(sid, "FAILED", String(error?.message || error));
+      this.startup[sid] = { status: "failed", ms: this.now() - started, error: String(error?.message || error), started_at: started,
+        attempt: this.startup[sid]?.attempt ?? this.attempt.generation };
+      span?.fail(error);
+      throw error;
+    }
+  }
+
   ensure(sid, reason = "ensure") {
     this.blocked.delete(sid);
-    return this.exclusive(sid, "ensure", async () => {
-      if (!this.enabled(sid)) {
-        this.setState(sid, "DISABLED", "disabled by policy");
-        // Recorded like any other outcome, so a startup poller never waits for a service that will not start.
-        this.startup[sid] = { status: "skipped", ms: 0, reason: "disabled by policy", started_at: this.now(), attempt: this.attempt.generation };
-        return { ok: true, skipped: true, classification: "DISABLED_BY_POLICY" };
-      }
-      if (this.stopping) throw new Error("Health is shutting down");
-      this.desired.set(sid, "running");
-      this.setState(sid, "STARTING", reason);
-      if (this.startHold) {
-        this.setState(sid, "STARTING", "waiting for the history folder move");
-        await this.startHold;
-        if (this.stopping) throw new Error("Health is shutting down");
-        this.setState(sid, "STARTING", reason);
-      }
-      const started = this.now();
-      // started_at lets a UI that attached later tell this attempt from an outcome recorded before it started: a
-      // stale "ready" FastAPI from Health's own boot would read as ready while start-all was still restarting it.
-      this.startup[sid] = { status: "starting", started_at: started, attempt: this.attempt.generation };
-      const span = this.startupObserver?.(sid) || null;
-      try {
-        // A host may report what a long start is doing (market_runtime: its WAL recovery progress).
-        const result = await this.entry(sid).host.ensure({ report: (detail) => this.setState(sid, "STARTING", detail) });
-        this.setState(sid, "RUNNING", result?.attached ? "attached to a verified instance" : null);
-        this.startup[sid] = { status: "ready", ms: this.now() - started, attached: Boolean(result?.attached), pid: result?.pid ?? null,
-          started_at: started, attempt: this.startup[sid]?.attempt ?? this.attempt.generation };
-        span?.end({ attached: Boolean(result?.attached), pid: result?.pid ?? null });
-        return { ok: true, ...result };
-      } catch (error) {
-        this.setState(sid, "FAILED", String(error?.message || error));
-        this.startup[sid] = { status: "failed", ms: this.now() - started, error: String(error?.message || error), started_at: started,
-          attempt: this.startup[sid]?.attempt ?? this.attempt.generation };
-        span?.fail(error);
-        throw error;
-      }
-    });
+    return this.exclusive(sid, "ensure", () => this.start(sid, reason));
   }
 
   stop(sid, reason = "stop") {
@@ -163,7 +178,10 @@ class Supervisor {
   }
 
   restart(sid, reason = "restart") {
+    this.blocked.delete(sid);
     return this.exclusive(sid, "restart", async () => {
+      const skipped = this.skipDisabled(sid);
+      if (skipped) return skipped;
       // An explicit restart is the one thing that restores the automatic budget.
       this.restarts.set(sid, []);
       this.saveBudget();
@@ -174,15 +192,10 @@ class Supervisor {
         this.setState(sid, "FAILED", stopped?.error || "stop not confirmed");
         return { ok: false, stop: stopped };
       }
-      this.setState(sid, "STARTING", reason);
       try {
-        if (this.startHold) await this.startHold;
-        const result = await this.entry(sid).host.ensure({ report: (detail) => this.setState(sid, "STARTING", detail) });
-        this.setState(sid, "RUNNING", null);
-        return { ok: true, stop: stopped, start: result };
+        return { ok: true, stop: stopped, start: await this.start(sid, reason) };
       } catch (error) {
         this.logger.warn?.(`[HEALTH] ${sid} start after its stop (${reason}) failed: ${error?.message || error}`);
-        this.setState(sid, "FAILED", String(error?.message || error));
         return { ok: false, stop: stopped, error: String(error?.message || error) };
       }
     });
@@ -374,6 +387,13 @@ class Supervisor {
     }
   }
 
+  // The newest progress a start still being made reported (ms; null when none has): /health carries it, so a caller
+  // that waits for the whole start-all extends its wait while a start advances.
+  startupProgressAt() {
+    const times = Object.values(this.startup).filter((s) => s?.status === "starting" && s.progress_at).map((s) => s.progress_at);
+    return times.length ? Math.max(...times) : null;
+  }
+
   status() {
     return Object.fromEntries(Object.keys(this.entries).map((sid) => [sid, {
       ...(this.state.get(sid) || { state: this.enabled(sid) ? "UNKNOWN" : "DISABLED" }),
@@ -392,4 +412,4 @@ function restartSummary(remediationStatus) {
   return m ? { today: m.today || 0, last_7_days: m.last_7_days || 0, last_7_days_by_service: m.last_7_days_by_service || {} } : null;
 }
 
-module.exports = { Supervisor, RESTART_BUDGET, RESTART_WINDOW_MS, restartSummary };
+module.exports = { Supervisor, RESTART_BUDGET, restartSummary };

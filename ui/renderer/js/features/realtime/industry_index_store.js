@@ -6,6 +6,8 @@
 // industry_code -> index has one owner, service/market/reference/sector_indexes.py, which also brings those indexes onto
 // the background list. The current index is remembered across restarts under one stored name.
 
+import { failureReason } from "../../core/user_action.js";
+
 export const INDUSTRY_INDEX_STORAGE_KEY = "realtimeIndustryIndex";
 export const INDUSTRY_INDEXES_PATH = "/api/product-catalog/industry-indexes";
 
@@ -13,7 +15,7 @@ export const INDUSTRY_INDEXES_PATH = "/api/product-catalog/industry-indexes";
 //   none     -- nothing chosen yet
 //   index    -- an index (`index` set): picked from the list (origin "list") or a stock's (origin "stock")
 //   unmapped -- the picked stock has no industry index (00 無產業別, or its industry has none)
-//   failed   -- the picked stock's index could not be read (recorded)
+//   failed   -- the picked stock's index could not be read (recorded; `reason` says why)
 const EMPTY = Object.freeze({ status: "none", origin: "", index: null, stock: "" });
 
 function normalizedIndex(raw) {
@@ -68,7 +70,7 @@ export function createIndustryIndexStore({ fetchJson = defaultFetchJson, storage
     const normalized = normalizedState(next);
     // A failure is shown but never remembered: the next start shows the last real choice.
     const shown = next?.status === "failed"
-      ? Object.freeze({ status: "failed", origin: "stock", index: null, stock: String(next.stock || "").toUpperCase() })
+      ? Object.freeze({ status: "failed", origin: "stock", index: null, stock: String(next.stock || "").toUpperCase(), reason: failureReason(next.error) })
       : normalized;
     if (JSON.stringify(shown) === JSON.stringify(state)) return state;
     state = shown;
@@ -111,12 +113,12 @@ export function createIndustryIndexStore({ fetchJson = defaultFetchJson, storage
         // not an error: a newer pick superseded this read; its own result is what the store shows.
         if (mine !== intent) return state;
         console.warn(`[industry index: reading ${stock}'s index] failed`, error);
-        return commit({ status: "failed", stock });
+        return commit({ status: "failed", stock, error });
       }
       if (mine !== intent) return state;
       if (!payload || payload.ok === false) {
         console.warn(`[industry index: reading ${stock}'s index] failed`, payload?.error || payload);
-        return commit({ status: "failed", stock });
+        return commit({ status: "failed", stock, error: payload?.error });
       }
       const index = normalizedIndex(payload.index);
       return commit(index ? { status: "index", origin: "stock", index, stock } : { status: "unmapped", stock });

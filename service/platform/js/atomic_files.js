@@ -111,4 +111,4 @@ async function rotateIfLarger(file, maxBytes, { fsImpl = fs, pathImpl = path, ke
   return { rotated: true, pruneFailures };
 }
 
-module.exports = { writeTextAtomic, writeJsonAtomic, readJsonObject, rotateIfLarger, rotatedName, ROTATED_GENERATIONS };
+module.exports = { writeTextAtomic, writeJsonAtomic, readJsonObject, rotateIfLarger };

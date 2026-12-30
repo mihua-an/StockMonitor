@@ -16,8 +16,96 @@ const { fetchJson: fetchJsonWithTimeout } = require("../../service/platform/js/f
 const http = require("http");
 const path = require("path");
 const { readControllerToken } = require("../../service/platform/js/daemon_auth.js");
+const { MARKET_RUNTIME_START_MAX_MS, START_ALL_TIMEOUT_MS } = require("../../config/js/startup_budget.js");
 
 const PROTOCOL = "stock-monitor-controller-v2";
+
+// What a UI waits for -> the service_ids Health records startup outcomes under (health/supervisor.js), and how long
+// that start may go without progress. "backend" is the business APIs: the renderer needs all of them addressable
+// before it bootstraps. A provider starts after Market Runtime, so its wait is bounded by the whole start-all.
+const STARTUP_SERVICES = Object.freeze({
+  backend: { services: ["app_api", "realtime_api"], timeoutMs: START_ALL_TIMEOUT_MS },
+  shioaji: { services: ["provider_shioaji"], timeoutMs: START_ALL_TIMEOUT_MS },
+  futu: { services: ["provider_futu"], timeoutMs: START_ALL_TIMEOUT_MS },
+  market_runtime: { services: ["market_runtime"], timeoutMs: MARKET_RUNTIME_START_MAX_MS },
+});
+const STARTUP_POLL_MS = 250;
+const STARTUP_REQUEST_MS = 1500;
+
+/**
+ * The start outcomes a UI (Electron main, the web gateway) reads back from Health. Health starts every service on its
+ * own; this only follows its startup record (GET /status/startup) until the named start settles.
+ * `expectedAttempt()`: the start-all attempt this UI asked for ({instance, generation}), or null for Health's current one.
+ */
+function createStartupOutcomes({ getStartupStatus, expectedAttempt = () => null, intervalMs = STARTUP_POLL_MS }) {
+  // Start -> its pending or ready outcome (outcome()).
+  const outcomes = new Map();
+
+  // One wall-clock deadline, request timeouts included. It restarts from each newer progress any service of the
+  // start-all reports (A replaying its WAL holds back everything after it), and while Health moves the stored history
+  // to a new folder, when no service starts yet; `onStorageMove(progress)` gets each progress read of that move.
+  // Resolves { status: "ready" | "skipped" | "failed" | "timeout", detail, services: service_id -> Health's record }.
+  async function wait(name, { timeoutMs = STARTUP_SERVICES[name].timeoutMs, onStorageMove = null } = {}) {
+    const serviceIds = STARTUP_SERVICES[name].services;
+    let deadline = Date.now() + timeoutMs;
+    let services = {};
+    let lastProgressAt = 0;
+    while (Date.now() < deadline) {
+      const snapshot = await getStartupStatus(Math.max(1, Math.min(STARTUP_REQUEST_MS, deadline - Date.now())));
+      const progressAt = Number(snapshot?.progress_at) || 0;
+      if (snapshot?.storage_move) {
+        deadline = Date.now() + timeoutMs;
+        onStorageMove?.(snapshot.storage_move);
+      } else {
+        if (progressAt > lastProgressAt) {
+          lastProgressAt = progressAt;
+          deadline = Date.now() + timeoutMs;
+        }
+        services = Object.fromEntries(serviceIds.map((sid) => [sid, snapshot?.services?.[sid]]));
+        const steps = Object.entries(services);
+        // An outcome counts only when it belongs to exactly the attempt waited for: a Health that outlived an earlier
+        // UI still holds that boot's outcomes until the new attempt redoes them, and a later attempt is someone else's.
+        const expected = expectedAttempt();
+        const sameHealth = !expected?.instance || snapshot?.attempt?.health_instance === expected.instance;
+        const wanted = expected?.generation ?? snapshot?.attempt?.generation ?? null;
+        const settled = ([, step]) => step && ["ready", "skipped", "failed"].includes(step.status)
+          && sameHealth && wanted !== null && Number(step.attempt) === Number(wanted);
+        if (steps.every(settled)) {
+          const failed = steps.filter(([, step]) => step.status === "failed");
+          if (failed.length) return { status: "failed", services, detail: failed.map(([sid, step]) => `${sid}: ${step.error || "failed"}`).join("; ") };
+          return { status: steps.every(([, step]) => step.status === "skipped") ? "skipped" : "ready", services, detail: "" };
+        }
+      }
+      await new Promise((resolve) => setTimeout(resolve, intervalMs));
+    }
+    const pending = serviceIds.filter((sid) => !services[sid]).join(", ");
+    return { status: "timeout", services, detail: `Health startup status did not settle within timeout (${pending || serviceIds.join(", ")})` };
+  }
+
+  // wait() shared by callers that come together. A ready answer is kept for the process; any other is asked again by
+  // the next caller.
+  function outcome(name) {
+    if (!outcomes.has(name)) {
+      outcomes.set(name, wait(name).then((step) => {
+        if (step.status !== "ready") outcomes.delete(name);
+        return step;
+      }, (error) => { outcomes.delete(name); throw error; }));
+    }
+    return outcomes.get(name);
+  }
+
+  // The same for a renderer (startup:market-runtime, startup:futu-provider): the outcome without Health's records.
+  const rendererOutcome = (name) => outcome(name).then(({ status, detail }) => ({ status, detail }));
+
+  return { wait, outcome, rendererOutcome };
+}
+
+// Why a request to Health failed, in words: a fetch that could not connect says only "fetch failed", the reason is its cause.
+function errorReason(error, timeoutMs) {
+  if (error?.name === "AbortError") return `no answer within ${timeoutMs} ms`;
+  const cause = error?.cause?.message || error?.cause?.code;
+  return `${error?.message || error}${cause ? ` (${cause})` : ""}`;
+}
 
 function createControllerClient({ fs, env = process.env, baseUrl, baseUrlProvider = null }) {
   // With a bootstrap, its view of the Health process it spawned is authoritative (pid-matched record).
@@ -37,11 +125,16 @@ function createControllerClient({ fs, env = process.env, baseUrl, baseUrlProvide
     }, timeoutMs);
   }
 
-  async function health(timeoutMs = 800) {
+  // Whether Health answers as itself: null, or why not (the UI shows it when it cannot start).
+  async function unavailableReason(timeoutMs = 800) {
     try {
       const { response, payload } = await fetchJson("/health", { timeoutMs });
-      return response.ok && payload?.ok === true && payload?.protocol === PROTOCOL ? payload : null;
-    } catch (error) { console.warn("[CONTROLLER /health probe] failed", error); return null; }
+      if (response.ok && payload?.ok === true && payload?.protocol === PROTOCOL) return null;
+      return response.ok ? `protocol ${payload?.protocol ?? "missing"}, expected ${PROTOCOL}` : `HTTP ${response.status} ${payload?.error || ""}`.trim();
+    } catch (error) {
+      // not an error: the reason is returned, and the caller logs and shows it
+      return errorReason(error, timeoutMs);
+    }
   }
 
   async function shutdown(scope, timeoutMs = 10000) {
@@ -122,12 +215,13 @@ function createControllerClient({ fs, env = process.env, baseUrl, baseUrlProvide
     return payload;
   }
 
-  // {attempt: {generation, health_instance, ...}, services: service_id -> {status, attempt, ms, error?}} as Health
-  // records them.
+  // {attempt: {generation, health_instance, ...}, services: service_id -> {status, attempt, ms, error?}, progress_at} as
+  // Health records them; progress_at is the newest progress (ms) any start still being made reported, null when none has.
   async function getStartupStatus(timeoutMs = 1500) {
     try {
       const { payload } = await fetchJson("/status/startup", { timeoutMs });
-      return payload?.services ? { attempt: payload.attempt || null, services: payload.services, storage_move: payload.storage_move || null } : null;
+      return payload?.services ? { attempt: payload.attempt || null, services: payload.services, progress_at: payload.progress_at ?? null,
+        storage_move: payload.storage_move || null } : null;
     } catch (error) { console.warn("[CONTROLLER /status/startup read] failed", error); return null; }
   }
 
@@ -226,8 +320,8 @@ function createControllerClient({ fs, env = process.env, baseUrl, baseUrlProvide
     return payload;
   }
 
-  return { health, shutdown, followUiEvents, acknowledgeUiClosing, getStatus, getStartupStatus, getSnapshot, requestMonitoringDetail, reportAppProcesses,
+  return { unavailableReason, shutdown, followUiEvents, acknowledgeUiClosing, getStatus, getStartupStatus, getSnapshot, requestMonitoringDetail, reportAppProcesses,
     postRemediation, previewNetwork, applyNetwork, getOperations, getNetworkEffective, getProviderSdk, getProviderSdkJob, installProviderSdk };
 }
 
-module.exports = { PROTOCOL, createControllerClient, PROTOCOL };
+module.exports = { PROTOCOL, createControllerClient, createStartupOutcomes, errorReason };

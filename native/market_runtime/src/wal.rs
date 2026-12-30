@@ -269,11 +269,58 @@ struct ScanHead<'a> {
     #[serde(borrow, default)]
     code: std::borrow::Cow<'a, str>,
     #[serde(borrow, default)]
+    symbol: std::borrow::Cow<'a, str>,
+    #[serde(borrow, default)]
     trading_date: std::borrow::Cow<'a, str>,
     #[serde(borrow, default)]
     session: std::borrow::Cow<'a, str>,
     #[serde(borrow, default)]
     payload: Option<ScanPayload<'a>>,
+}
+
+/// Which records a scan also hands over decoded (`scan_session`): one trading date and session, of one symbol or of
+/// every symbol under a prefix (`source:MARKET:`).
+#[derive(Debug, Clone)]
+pub struct SessionSelect {
+    pub trading_date: String,
+    pub session: String,
+    pub symbol_prefix: String,
+    pub only_symbol: Option<String>,
+}
+
+impl SessionSelect {
+    fn of_session(&self, session: &str) -> bool {
+        session.eq_ignore_ascii_case(&self.session)
+    }
+
+    fn wants(&self, head: &ScanHead<'_>) -> bool {
+        match &self.only_symbol {
+            Some(only) => head.symbol == *only,
+            None => head.symbol.starts_with(&self.symbol_prefix),
+        }
+    }
+}
+
+/// One segment's part of a session.
+#[derive(Default)]
+struct SegmentSession {
+    events: Vec<MarketEvent>,
+    span: Option<(u64, u64)>,
+    old_format: u64,
+}
+
+/// What `scan_session` found.
+#[derive(Debug, Default)]
+pub struct SessionScan {
+    /// The selected events, in file order.
+    pub events: Vec<MarketEvent>,
+    /// The durable sequences of the trading date and session, every instrument of every source.
+    pub span: Option<(u64, u64)>,
+    /// Records of the selection in an older format: refused, never converted.
+    pub old_format: u64,
+    pub integrity: Integrity,
+    /// Segments retention removed while the scan ran (none of them held the session, or the scan is an error).
+    pub removed: Vec<u64>,
 }
 
 #[derive(serde::Deserialize, Default)]
@@ -420,6 +467,8 @@ struct SegmentScan {
     hidden: Option<(u64, u64)>,
     /// The tape records read before the end (or the damage), when the scan indexes trades.
     trades: Option<SegmentTrades>,
+    /// The selected session's records read before the end (or the damage), when the scan selects one.
+    session: Option<SegmentSession>,
 }
 
 /// Find valid frames after a wrong one: every offset past `from` where a whole frame (length in range, CRC match,
@@ -449,13 +498,21 @@ fn resync_hidden(path: &Path, from: u64) -> Option<(u64, u64)> {
     first.map(|f| (f, max))
 }
 
-fn scan_segment(path: &Path, index_trades: bool) -> io::Result<SegmentScan> {
+/// What a scan does beside indexing: index the trade tape, hand a session's records over, count the bytes read.
+#[derive(Default, Clone, Copy)]
+struct ScanExtras<'a> {
+    index_trades: bool,
+    select: Option<&'a SessionSelect>,
+    bytes_read: Option<&'a AtomicU64>,
+}
+
+fn scan_segment(path: &Path, extras: ScanExtras<'_>) -> io::Result<SegmentScan> {
     let file = File::open(path)?;
     let file_len = file.metadata()?.len();
     let mut reader = BufReader::with_capacity(1 << 20, file);
     let mut out = SegmentScan { header_ok: false, file_len, first: None, last: None, max_sequence: 0, records: 0,
         max_exchange_ts_ns: None, min_exchange_ts_ns: None, notes: Vec::new(), gaps: Vec::new(), end: 0, bad: None, torn: false, hidden: None,
-        trades: index_trades.then(SegmentTrades::default) };
+        trades: extras.index_trades.then(SegmentTrades::default), session: extras.select.map(|_| SegmentSession::default()) };
     let mut magic = [0u8; 8];
     if reader.read_exact(&mut magic).is_err() || &magic != WAL_MAGIC {
         return Ok(out);
@@ -487,6 +544,32 @@ fn scan_segment(path: &Path, index_trades: bool) -> io::Result<SegmentScan> {
             trades.note(&head, offset);
         }
         let seq = head.durable_sequence;
+        if let (Some(select), Some(found)) = (extras.select, out.session.as_mut()) {
+            if head.trading_date == select.trading_date {
+                if select.of_session(&head.session) {
+                    found.span = Some(found.span.map_or((seq, seq), |(lo, hi)| (lo.min(seq), hi.max(seq))));
+                }
+                // The date's other sessions are decoded too: an older format filed the session under another name, and
+                // what is refused of it is counted.
+                if select.wants(&head) {
+                    match MarketEvent::decode_slice(&bytes) {
+                        Ok(event) if select.of_session(&event.session) => found.events.push(event),
+                        Ok(_) => {}
+                        Err(Refused::OldFormat(reason)) => {
+                            refuse_old_format(&bytes, &reason);
+                            found.old_format += 1;
+                        }
+                        Err(Refused::Undecodable(reason)) => {
+                            out.bad = Some(format!("undecodable record: {reason}"));
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(read) = extras.bytes_read {
+            read.fetch_add(size, Ordering::Relaxed);
+        }
         if let Some(p) = out.last {
             if seq > p + 1 {
                 out.gaps.push((p, seq));
@@ -516,20 +599,68 @@ fn scan_segment(path: &Path, index_trades: bool) -> io::Result<SegmentScan> {
 /// between them, the first valid record after a corruption, the torn tail of the newest -- is decided exactly as a
 /// sequential scan would. A's start waited ~23 s for a sequential scan of a 2.6 GB WAL.
 pub fn scan(dir: &Path, repair_tail: bool) -> io::Result<(WalIndex, Integrity)> {
-    scan_inner(dir, repair_tail, None).map(|(index, integrity, _)| (index, integrity))
+    if repair_tail {
+        fs::create_dir_all(dir)?;
+    }
+    scan_inner(dir, segment_ids(dir)?, repair_tail, None, ScanExtras::default(), &mut || {}).map(|found| (found.index, found.integrity))
+}
+
+/// One session's events, picked while the WAL is scanned (read-only, segments in parallel): a record is checked and its
+/// head parsed, and only the session's own are decoded. A close reads the whole WAL -- which part of it holds the
+/// session is not known from outside: a reference may be published days before its trading date -- so its time is the
+/// WAL's bytes over the disk, not a decode of every other session's events.
+///
+/// Retention may remove leading segments meanwhile. It removes only what no unfinished session needs, so a removed
+/// segment is not this session's as long as an older record still stands before the session's first one; otherwise
+/// the scan is an error naming the segments, never a session silently missing its start.
+///
+/// `progress` is called with (bytes read, bytes in all) while the scan runs, on the caller's thread.
+pub fn scan_session(dir: &Path, select: &SessionSelect, progress: impl FnMut(u64, u64)) -> io::Result<SessionScan> {
+    scan_session_of(dir, segment_ids(dir)?, select, progress)
+}
+
+/// `scan_session` over the segments as they were listed.
+fn scan_session_of(dir: &Path, ids: Vec<u64>, select: &SessionSelect, mut progress: impl FnMut(u64, u64)) -> io::Result<SessionScan> {
+    let mut total = 0u64;
+    for id in &ids {
+        match fs::metadata(segment_path(dir, *id)) {
+            Ok(meta) => total += meta.len(),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {} // not an error: removed by retention since it was listed
+            Err(e) => return Err(e),
+        }
+    }
+    let read = AtomicU64::new(0);
+    let extras = ScanExtras { select: Some(select), bytes_read: Some(&read), ..Default::default() };
+    let found = scan_inner(dir, ids, false, None, extras, &mut || progress(read.load(Ordering::Relaxed).min(total), total))?;
+    if let (Some((first, _)), false) = (found.session.span, found.removed.is_empty()) {
+        if found.index.segments.iter().find_map(|s| s.first_sequence).is_none_or(|oldest| oldest >= first) {
+            return Err(io::Error::other(format!("WAL segments {:?} were removed while the session was read, and it may have started in them (its first record left is {first})",
+                found.removed)));
+        }
+    }
+    Ok(SessionScan { integrity: found.integrity, removed: found.removed, ..found.session })
 }
 
 /// `scan`, also indexing every trade-tape record in the same pass (trade_pages.rs): Market Runtime's start, which
 /// then answers the trade-detail pages from it (the writer extends it as it appends).
 /// The void records (crate::voided) are left out of the index.
 pub fn scan_indexing_trades(dir: &Path, repair_tail: bool, voided: Arc<Voided>) -> io::Result<(WalIndex, Integrity, TradeIndex)> {
-    scan_inner(dir, repair_tail, Some(voided))
+    let extras = ScanExtras { index_trades: true, ..Default::default() };
+    fs::create_dir_all(dir)?;
+    scan_inner(dir, segment_ids(dir)?, repair_tail, Some(voided), extras, &mut || {}).map(|found| (found.index, found.integrity, found.trades))
 }
 
-fn scan_inner(dir: &Path, repair_tail: bool, voided: Option<Arc<Voided>>) -> io::Result<(WalIndex, Integrity, TradeIndex)> {
-    let index_trades = voided.is_some();
-    fs::create_dir_all(dir)?;
-    let ids = segment_ids(dir)?;
+struct Scanned {
+    index: WalIndex,
+    integrity: Integrity,
+    trades: TradeIndex,
+    session: SessionScan,
+    removed: Vec<u64>,
+}
+
+/// `ids`: the directory's segments. `waiting` is called while they are read (at least every half second).
+fn scan_inner(dir: &Path, ids: Vec<u64>, repair_tail: bool, voided: Option<Arc<Voided>>, extras: ScanExtras<'_>, waiting: &mut dyn FnMut())
+    -> io::Result<Scanned> {
     let next = AtomicUsize::new(0);
     let workers = thread::available_parallelism().map(|n| n.get()).unwrap_or(4).clamp(1, 8).min(ids.len().max(1));
     let mut index = WalIndex::default();
@@ -537,11 +668,38 @@ fn scan_inner(dir: &Path, repair_tail: bool, voided: Option<Arc<Voided>>) -> io:
     let mut trades = TradeIndex::new(voided.unwrap_or_default());
     let mut previous: Option<u64> = None;
     let mut pending_corruption: Option<usize> = None;
+    let mut session = SessionScan::default();
+    let mut removed: Vec<u64> = Vec::new();
     let mut merge = |position: usize, scanned: io::Result<SegmentScan>| -> io::Result<()> {
         let id = ids[position];
         let newest = position + 1 == ids.len();
         let path = segment_path(dir, id);
-        let mut s = scanned?;
+        let mut s = match scanned {
+            Ok(s) => s,
+            // Only the writer's own process may repair and only it removes segments: to a reader, one that is gone was
+            // removed by retention, which takes leading segments only -- so every one before it is gone too, also
+            // those read just before that. The WAL starts after it.
+            Err(e) if e.kind() == io::ErrorKind::NotFound && !repair_tail && !newest => {
+                if session.span.is_some() {
+                    return Err(io::Error::other(format!("WAL segment {id} was removed while the session was read, after its first records")));
+                }
+                removed.push(id);
+                index = WalIndex::default();
+                integrity = Integrity { status: "COMPLETE".into(), ..Default::default() };
+                previous = None;
+                pending_corruption = None;
+                return Ok(());
+            }
+            Err(e) => return Err(io::Error::new(e.kind(), format!("{}: {e}", path.display()))),
+        };
+        if let Some(found) = s.session.take() {
+            session.events.extend(found.events);
+            session.old_format += found.old_format;
+            session.span = match (session.span, found.span) {
+                (Some((a, b)), Some((c, d))) => Some((a.min(c), b.max(d))),
+                (a, b) => a.or(b),
+            };
+        }
         // Merged in segment order: a FUT quote's traded volume depends on every quote before it.
         if let Some(found) = s.trades.take() {
             for (key, records) in found.keys.into_iter().zip(found.marks) {
@@ -624,7 +782,7 @@ fn scan_inner(dir: &Path, repair_tail: bool, voided: Option<Arc<Voided>>) -> io:
             scope.spawn(move || loop {
                 let i = next.fetch_add(1, Ordering::Relaxed);
                 // A merge that failed dropped the receiver: the rest is not read.
-                if i >= ids.len() || sender.send((i, scan_segment(&segment_path(dir, ids[i]), index_trades))).is_err() {
+                if i >= ids.len() || sender.send((i, scan_segment(&segment_path(dir, ids[i]), extras))).is_err() {
                     break;
                 }
             });
@@ -632,7 +790,16 @@ fn scan_inner(dir: &Path, repair_tail: bool, voided: Option<Arc<Voided>>) -> io:
         drop(sender);
         let mut ready = std::collections::BTreeMap::new();
         let mut position = 0;
-        for (i, scanned) in results {
+        loop {
+            let (i, scanned) = match results.recv_timeout(Duration::from_millis(500)) {
+                Ok(found) => found,
+                Err(RecvTimeoutError::Timeout) => {
+                    waiting();
+                    continue;
+                }
+                Err(RecvTimeoutError::Disconnected) => break,
+            };
+            waiting();
             ready.insert(i, scanned);
             while let Some(scanned) = ready.remove(&position) {
                 merge(position, scanned)?;
@@ -644,7 +811,8 @@ fn scan_inner(dir: &Path, repair_tail: bool, voided: Option<Arc<Voided>>) -> io:
         }
         Ok(())
     })?;
-    index.first_record = first_record_fingerprint(dir, &ids)?;
+    let kept: Vec<u64> = ids.iter().copied().filter(|id| removed.last().is_none_or(|last| id > last)).collect();
+    index.first_record = first_record_fingerprint(dir, &kept)?;
     index.pruned_through = index.segments.iter().find_map(|s| s.first_sequence).map_or(0, |first| first.saturating_sub(1));
     if !integrity.corruption.is_empty() {
         integrity.status = "CORRUPT".into();
@@ -652,7 +820,7 @@ fn scan_inner(dir: &Path, repair_tail: bool, voided: Option<Arc<Voided>>) -> io:
         integrity.status = "TAIL_REPAIRED".into();
     }
     trades.shrink_to_fit();
-    Ok((index, integrity, trades))
+    Ok(Scanned { index, integrity, trades, session, removed })
 }
 
 /// The anchor string of the first valid record in segment `id` (what `WalIndex::anchor` would report if the WAL
@@ -743,34 +911,6 @@ pub fn read_range(dir: &Path, index: &WalIndex, after: u64, upto: u64, max_event
 }
 
 /// Stream every committed event with sequence > after (startup replay), without holding them all.
-/// Every readable record, segment by segment in file order, up to each segment's verified end (no sequence cursor:
-/// a reader that must not depend on sequences being unique, like the materializer).
-/// A record that cannot be read inside the verified bytes is an error naming segment, offset and reason (the
-/// damage the scan found is in its Integrity, outside the verified bytes, and is not read).
-pub fn for_each_record(dir: &Path, index: &WalIndex, mut visit: impl FnMut(MarketEvent)) -> io::Result<u64> {
-    let mut count = 0u64;
-    for info in &index.segments {
-        let mut position = WAL_MAGIC.len() as u64;
-        if info.valid_bytes <= position {
-            continue;
-        }
-        let mut reader = open_at(dir, info, position, 1 << 20).map_err(io::Error::other)?;
-        while position < info.valid_bytes {
-            match read_record(&mut reader) {
-                Record::Event(event, size) => {
-                    position += size;
-                    count += 1;
-                    visit(event);
-                }
-                Record::OldFormat(size) => position += size,
-                Record::End => return Err(io::Error::other(read_problem(info.id, position, "segment ends before its verified length"))),
-                Record::Bad(reason) => return Err(io::Error::other(read_problem(info.id, position, reason))),
-            }
-        }
-    }
-    Ok(count)
-}
-
 pub fn for_each(dir: &Path, index: &WalIndex, after: u64, mut visit: impl FnMut(MarketEvent)) -> io::Result<u64> {
     let mut cursor = after;
     let mut count = 0u64;
@@ -1430,6 +1570,53 @@ mod tests {
         let _ = fs::remove_dir_all(&d);
     }
 
+    /// Every symbol of `of`'s source and market in its trading date and session.
+    fn select_all(of: &MarketEvent) -> SessionSelect {
+        let prefix = of.symbol.rsplit_once(':').map(|(prefix, _)| format!("{prefix}:")).unwrap_or_default();
+        SessionSelect { trading_date: of.trading_date.clone(), session: of.session.clone(), symbol_prefix: prefix, only_symbol: None }
+    }
+
+    #[test]
+    fn a_session_read_tells_a_segment_retention_removed_before_it_from_one_it_may_have_started_in() {
+        let d = dir("session-removed");
+        let (wal, _) = open(&d, WalConfig { segment_limit: 4096, ..Default::default() });
+        for seq in 1..=300 {
+            let mut e = event(seq);
+            if seq <= 150 {
+                e.trading_date = "2020-01-02".into();
+            }
+            assert!(wal.reserve());
+            wal.submit(e);
+        }
+        assert!(wal.wait_committed(300, Duration::from_secs(5)));
+        wal.stop().unwrap();
+        let ids = segment_ids(&d).unwrap();
+        let select = select_all(&event(1));
+        let read = |ids: &[u64]| scan_session_of(&d, ids.to_vec(), &select, |_, _| {});
+        let whole = read(&ids).unwrap();
+        assert_eq!(whole.events.iter().map(|e| e.durable_sequence).collect::<Vec<_>>(), (151..=300).collect::<Vec<_>>());
+        assert_eq!((whole.span, whole.removed.len()), (Some((151, 300)), 0));
+        // Listed, then removed by retention before it was opened: an older record still stands before the session.
+        fs::remove_file(segment_path(&d, ids[0])).unwrap();
+        fs::remove_file(segment_path(&d, ids[1])).unwrap();
+        let found = read(&ids).unwrap();
+        assert_eq!((found.span, found.removed.clone()), (Some((151, 300)), ids[..2].to_vec()));
+        assert!(found.integrity.corruption.is_empty() && found.integrity.sequence_gaps.is_empty(), "{:?}", found.integrity);
+        // Everything up to the session's first records removed: whether it lost its start is not known.
+        let (index, _) = scan(&d, false).unwrap();
+        for s in index.segments.iter().filter(|s| s.first_sequence.unwrap() <= 151) {
+            fs::remove_file(segment_path(&d, s.id)).unwrap();
+        }
+        let error = read(&ids).unwrap_err().to_string();
+        assert!(error.contains("were removed while the session was read"), "{error}");
+        // One missing after the session's first records is never retention's: said, not skipped.
+        let left = segment_ids(&d).unwrap();
+        fs::remove_file(segment_path(&d, left[1])).unwrap();
+        let error = read(&left).unwrap_err().to_string();
+        assert!(error.contains(&format!("WAL segment {} was removed", left[1])), "{error}");
+        let _ = fs::remove_dir_all(&d);
+    }
+
     #[test]
     fn an_older_format_record_is_refused_and_counted_and_reading_goes_on_past_it() {
         let d = dir("old-format");
@@ -1447,8 +1634,9 @@ mod tests {
         let (index, _) = scan(&d, true).unwrap();
         let before = OLD_FORMAT_RECORDS.load(Ordering::Relaxed);
         let mut seen = Vec::new();
-        for_each_record(&d, &index, |e| seen.push(e.durable_sequence)).unwrap();
-        assert_eq!(seen, vec![1, 3], "the older record is skipped, never converted, and the next one is still read");
+        let found = scan_session(&d, &select_all(&event(1)), |_, _| {}).unwrap();
+        seen.extend(found.events.iter().map(|e| e.durable_sequence));
+        assert_eq!((seen, found.old_format), (vec![1, 3], 1), "the older record is skipped, never converted, and the next one is still read");
         assert!(OLD_FORMAT_RECORDS.load(Ordering::Relaxed) > before, "and counted");
         let mut ranged = Vec::new();
         for_each(&d, &index, 0, |e| ranged.push(e.durable_sequence)).unwrap();
@@ -1556,7 +1744,6 @@ mod tests {
         fs::remove_file(segment_path(&d, gone.id)).unwrap();
         let error = read_range(&d, &index, 0, 300, usize::MAX, usize::MAX).unwrap_err().to_string();
         assert!(error.contains(&format!("WAL segment {}", gone.id)) && error.contains("open"), "{error}");
-        assert!(for_each_record(&d, &index, |_| {}).is_err(), "the materializer's read fails instead of returning less");
         assert!(for_each(&d, &index, 0, |_| {}).is_err(), "startup replay fails instead of returning less");
         // A replay read goes on past it and says what it could not read.
         let raw = read_range_raw(&d, &index, 0, 300, usize::MAX, usize::MAX);

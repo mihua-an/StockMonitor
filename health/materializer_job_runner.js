@@ -34,17 +34,17 @@ const { dataChildPath } = require("../config/js/system_contract.js");
 // first, never the segment being written); nothing here decides what is safe.
 
 const { spawn: defaultSpawn } = require("child_process");
+const { yieldToLive } = require("../service/platform/js/process_utils");
 const { resolveVarPaths } = require("../config/js/var_paths");
 const { childEnv } = require("../service/platform/js/child_env");
 const { jobBinary } = require("../service/platform/js/native_job_binary");
 
 const JOB_RESULT_SCHEMA = "materialization-job-result-v1";
 const RETENTION_RESULT_SCHEMA = "wal-retention-result-v1";
-// A whole-session job reads every WAL segment still held: 149 s for an STK day with 14 GB of WAL,
-// and 120 s killed it (and the FUT day and night before it) five times over until the ledger gave up. The bound is
-// the ledger's own running lease (RUN_LEASE_SECONDS = 900, materialization_ledger.py): longer than that, the job is
-// lost anyway.
-const DEFAULT_TIMEOUT_MS = 15 * 60 * 1000;
+// A job is ended only when it stops advancing: this long without its progress lines (events read, events written)
+// moving. How long a whole job takes is no sign of trouble -- it grows with the WAL still held and with the session
+// (a US day: 68 million records to read, 10 million events to write) -- and ending a working one loses the session.
+const DEFAULT_STALL_MS = 15 * 60 * 1000;
 const PRUNE_TIMEOUT_MS = 60000;
 // How long an earlier Health's still-running job process gets to exit after it is terminated, before its claim is
 // left blocked, and how far its OS creation time may sit from the spawn time its owner record states.
@@ -95,7 +95,7 @@ function createMaterializerJobRunner({
   // `binaryPath`: Rust B's own binary (AnalysisRuntimeHost.binaryPath), run in its one-shot `--materialize` mode, so
   // history is folded by B's canonical engine and never one of its own.
   projectRoot, dataRoot, binaryPath, fs, path,
-  spawnImpl = defaultSpawn, pollSeconds = 5, jobTimeoutMs = DEFAULT_TIMEOUT_MS, logger = console, marketRuntime = null,
+  spawnImpl = defaultSpawn, pollSeconds = 5, jobStallMs = DEFAULT_STALL_MS, logger = console, marketRuntime = null,
   maxConcurrent = 2, killGraceMs = KILL_GRACE_MS, execFileImpl = require("node:child_process").execFile,
   platform = process.platform, env = () => childEnv(process.env), historicalDir = null, configRoot = null, dailySummaryDir = null, kbarDir = null, remediation = null,
   processAlive = require("../service/platform/js/process_utils").processAliveFast,
@@ -419,6 +419,7 @@ function createMaterializerJobRunner({
     try {
       child = spawnImpl(binary, args, { cwd: projectRoot, stdio: ["pipe", "pipe", "pipe"], windowsHide: true, env: env() });
       children.set(jobId, child);
+      yieldToLive(child, `[MATERIALIZER JOB] ${jobId}`, logger);
       // A job that already ended cannot take "start" (EPIPE): that is its exit's business, reported with its result --
       // never an unhandled stream error in Health.
       child.stdin?.on?.("error", (error) => logger.warn?.(`[MATERIALIZER JOB] ${jobId}: its stdin failed (${error?.code || error?.message || error}); its exit reports the job`));
@@ -429,11 +430,17 @@ function createMaterializerJobRunner({
     }
     // A timed-out job is not over until its process is: it stays in flight (and in `children`) until the exit
     // event, so no restart or next tick starts the same job beside a still-running one.
-    const timeout = setTimeout(() => {
-      timedOut = `materializer job timed out after ${jobTimeoutMs}ms`;
-      endChild(child, TRIGGERS.JOB_TIMEOUT);
-    }, jobTimeoutMs);
-    timeout.unref?.();
+    let timeout = null;
+    let lastAdvance = "";
+    const watchStall = () => {
+      clearTimeout(timeout);
+      timeout = setTimeout(() => {
+        timedOut = `materializer job made no progress for ${jobStallMs}ms (${lastAdvance || "no progress line"})`;
+        endChild(child, TRIGGERS.JOB_TIMEOUT);
+      }, jobStallMs);
+      timeout.unref?.();
+    };
+    watchStall();
     child.stdout?.on("data", (chunk) => { stdout = tail(stdout + chunk.toString(), STDOUT_TAIL_CHARS); });
     // Stderr is the job's progress lines and its diagnostics: a progress line goes to progress.json, every other line to
     // the tail reported with a failure.
@@ -444,8 +451,11 @@ function createMaterializerJobRunner({
       for (const raw of lines) {
         const line = raw.replace(/\r$/, "");
         const progress = parseProgressLine(line);
-        if (progress) noteProgress(jobId, progress);
-        else stderr = tail(`${stderr}${line}\n`, STDERR_TAIL_CHARS);
+        if (progress) {
+          noteProgress(jobId, progress);
+          const advance = `${progress.phase} ${progress.done}/${progress.total}`;
+          if (advance !== lastAdvance && !timedOut) { lastAdvance = advance; watchStall(); }
+        } else stderr = tail(`${stderr}${line}\n`, STDERR_TAIL_CHARS);
       }
       if (stderrPartial.length > STDERR_TAIL_CHARS) { stderr = tail(stderr + stderrPartial, STDERR_TAIL_CHARS); stderrPartial = ""; }
     });
@@ -501,7 +511,7 @@ function createMaterializerJobRunner({
   // releases the job.
   function endChild(target, trigger = TRIGGERS.STOP_GRACE_EXCEEDED) {
     endChildTree(target, remediation, { component: "materializer_job_runner", serviceId: "materializer_job", trigger,
-      reason: trigger === TRIGGERS.JOB_TIMEOUT ? `timed out after ${jobTimeoutMs} ms` : "Health is stopping" },
+      reason: trigger === TRIGGERS.JOB_TIMEOUT ? `no progress for ${jobStallMs} ms` : "Health is stopping" },
     { graceMs: killGraceMs, platform, execFileImpl, logger })
       .catch((error) => logger.error?.(`[MATERIALIZER JOB] ending pid ${target?.pid} failed: ${error?.message || error}`));
   }

@@ -7,7 +7,7 @@ import { morphInto } from "../dom_morph.js";
 import { PAPER_LEDGER_REALIZED_COLUMNS } from "../column_schemas.js";
 import { destroyStandardDataGrid, upgradeStandardDataGrid } from "../data_grid.js";
 import { createExpandableRecords } from "./expandable_records.js";
-import { syncSegmented } from "../settings_ui.js";
+import { chooseSegment, segmentedHtml } from "../settings_ui.js";
 import { mountShell } from "../component_shell.js";
 import { titleBarMarkup } from "./title_bar.js";
 import { bindDateMenu, dateOptionsHtml } from "./date_menu.js";
@@ -23,9 +23,7 @@ function shell() {
     ${titleBarMarkup({ title: "交易明細" })}
     <div class="ledger-head">
       <div class="ledger-search-slot"><div class="product-quote-search wide"><input type="text" class="product-quote-code-input" data-role="trade-query" autocomplete="off" spellcheck="false" aria-label="輸入代號或名稱篩選" placeholder="代號或名稱"></div></div>
-      <div class="settings-seg is-row ledger-tabs" data-role="trade-scope" role="tablist">
-        <button class="settings-seg-btn" type="button" data-trade-scope="overview">總覽</button><button class="settings-seg-btn" type="button" data-trade-scope="today">今日</button>
-      </div>
+      ${segmentedHtml([["overview", "總覽"], ["today", "今日"]], null, (scope) => `data-trade-scope="${scope}"`, { state: "is-row ledger-tabs", group: 'data-role="trade-scope" aria-label="交易範圍"' })}
       <div class="ledger-head-end">
         <div data-role="trade-date-picker" class="event-feed-date-picker">
           <button data-role="trade-date-button" class="event-feed-date-button" type="button" aria-haspopup="listbox" aria-expanded="false" aria-label="交易日期"><span data-role="trade-date-label">----</span><span class="event-feed-date-caret" aria-hidden="true">▾</span></button>
@@ -91,9 +89,7 @@ export class TradeDetailsComponent {
 
   _renderHead() {
     const { scope, query = "", date = "", dates = [] } = this.vm;
-    const seg = role(this.host, "trade-scope");
-    seg.querySelectorAll("[data-trade-scope]").forEach((button) => button.classList.toggle("is-active", button.dataset.tradeScope === scope));
-    syncSegmented(seg);
+    chooseSegment(role(this.host, "trade-scope"), (button) => button.dataset.tradeScope === scope);
     const input = role(this.host, "trade-query");
     if (input.value !== query && input.ownerDocument.activeElement !== input) input.value = query;
     const { list, label, reposition } = this.dateMenu;

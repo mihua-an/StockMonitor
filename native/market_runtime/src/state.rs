@@ -5,7 +5,9 @@
 //! `projection.rs` and delivered, never recomputed here (01 section 2). What stays is exactly what the UI needs
 //! instantly and what only the live stream knows: the newest price, the tape, the book.
 
+use crate::calendar::{CalKey, Calendar};
 use crate::event::{partition_local_minute, preopen_at, BookLevel, InstrumentKey, MarketEvent, Payload, SessionKey, StateKey, LOSS_CONTROL, SOURCE_GAP};
+use crate::evidence::PartitionId;
 use crate::rollover::{clear_family, family, never_stored};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
@@ -18,9 +20,15 @@ pub(crate) fn stock_open_minute() -> i32 {
     crate::calendar::Calendar::bundled().session_open("shioaji", "STK", "DAY").expect("the bundled calendar names shioaji|STK DAY")
 }
 
-/// TW stock day session's closing match minute (13:30), from the calendar.
+/// TW stock day session's last trading minute (13:30, the closing match's), from the calendar.
 pub(crate) fn stock_close_minute() -> i32 {
     crate::calendar::Calendar::bundled().session_close("shioaji", "STK", "DAY").expect("the bundled calendar names shioaji|STK DAY")
+}
+
+/// Whether a TW stock print stamped `minute` is the session's closing match: the 13:30 one and the 13:33 one of a stock
+/// whose close was delayed alike.
+fn is_stock_close(minute: i32) -> bool {
+    Calendar::bundled().session("shioaji", "STK", "DAY").is_some_and(|day| day.closes(minute))
 }
 
 /// Sale conditions (Futu TickerType names) that the US consolidated tape does not let update the last sale price:
@@ -49,6 +57,8 @@ pub struct Reference {
     pub limit_down: Option<i64>,
     pub name: Option<String>,
     pub reference_source: Option<String>,
+    /// A futures contract's last trading day (YYYY-MM-DD), as its provider stated it (Payload::Reference).
+    pub last_trading_day: Option<String>,
 }
 
 impl Reference {
@@ -56,11 +66,29 @@ impl Reference {
         self.reference_price.or(self.prev_close).filter(|v| *v > 0)
     }
 
+    /// Whether `trading_date` is the last trading day of the contract this partition carries.
+    pub fn is_last_trading_day(&self, trading_date: &str) -> bool {
+        self.last_trading_day.as_deref() == Some(trading_date)
+    }
+
+    /// What a partition's recorded events state, in their order.
+    pub fn of_events<'a>(events: impl IntoIterator<Item = &'a MarketEvent>) -> Self {
+        let mut reference = Self::default();
+        for event in events {
+            reference.absorb(&event.payload);
+        }
+        reference
+    }
+
     /// The one rule for a Reference event, applied by Market Runtime's LatestState and by every Rust B reader alike:
     /// each field the source sent replaces the known one, a missing one never erases it. No other event writes these
     /// facts. Returns false for any other payload.
     pub fn absorb(&mut self, payload: &Payload) -> bool {
-        let Payload::Reference { limit_up, limit_down, prev_close, prev_volume, reference_price, name, reference_source } = payload else { return false };
+        let Payload::Reference { limit_up, limit_down, prev_close, prev_volume, reference_price, name, reference_source, last_trading_day } = payload
+            else { return false };
+        if let Some(day) = last_trading_day.as_ref().filter(|d| !d.trim().is_empty()) {
+            self.last_trading_day = Some(day.clone());
+        }
         macro_rules! keep_pos {
             ($($f:ident),+) => { $( if let Some(v) = $f.filter(|v| *v > 0) { self.$f = Some(v); } )+ };
         }
@@ -102,6 +130,8 @@ pub struct Quote {
     pub limit_down_count: Option<i64>,
     /// Exchange time and market minute of the newest valid price.
     pub price_exchange_ts_ns: i64,
+    /// The minute bar 現價 belongs to: its print's minute, a session's closing publication (13:33) the last trading
+    /// minute's (Calendar::bar_minute).
     pub price_minute: Option<i32>,
     /// The newest valid price is a print fetched from the broker's history afterwards (flags.backfill): its minute
     /// is past, so no minute is forming (wire::current_point). A closed session viewed is all such prints.
@@ -191,6 +221,10 @@ pub struct SymbolState {
     pub block_versions: BlockVersions,
     /// Cumulative volume carried by the newest applied trade (trades only: a quote's total never decides it).
     pub last_trade_total_volume: Option<f64>,
+    /// The highest number Futu gave a print of this partition (its `trade_id`, which only grows): what says a print is
+    /// one already held (print_repeat). 0 = none yet.
+    #[serde(default)]
+    pub newest_trade_number: u64,
     /// Events of this instrument the producer dropped before handing them over (flags.gap_before): the state is
     /// missing them, and nothing else can tell.
     pub source_gaps: u64,
@@ -207,6 +241,11 @@ pub struct SymbolState {
     /// stream leaves starts, for the fill of a provider restart (Engine::gap_starts).
     #[serde(default)]
     pub newest_print: NewestPrint,
+    /// The exchange time of the first real (non-試撮) book since the day began or since the newest 試撮; 0 while there is
+    /// none. A call auction's match and the first book after it carry one exchange time, so a print later than this
+    /// book is a print of continuous trading: that auction matched nothing (classify_print).
+    #[serde(default)]
+    pub first_real_book_ns: i64,
 }
 
 /// The exchange time of the newest real print and the volume stored at exactly that time (several prints can share
@@ -242,15 +281,16 @@ pub struct GapStart {
     pub average_before: Option<i64>,
 }
 
-/// A print next to the partition's newest real print (Shioaji's cumulative total says whether it is new).
+/// A print next to the partition's newest real print (Shioaji's cumulative total, Futu's print number say whether it
+/// is new).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PrintRepeat {
-    /// A print of its own: the total moved, it is no Shioaji print, or nothing to compare.
+    /// A print of its own: the total or the number moved, or nothing to compare.
     New,
-    /// The newest real print again -- same price, volume and cumulative total -- at its exchange time (a reconnect's
-    /// resend) or, after the 13:30 closing match, at 盤後定價 time (the broker re-sends the close at 14:30 before the
-    /// after-hours print). Never stored and never a trade. The trade id is not compared: a Shioaji tick carries
-    /// none, and the provider fills in its own stream counter, which differs on every copy.
+    /// Futu: a print whose number was already passed. Shioaji: the newest real print again -- same price, volume and cumulative total -- at its exchange time (a reconnect's
+    /// resend) or, after the closing match, at 盤後定價 time (the broker re-sends the close at 14:30 before the
+    /// after-hours print). Never stored and never a trade. A Shioaji print's trade id is not compared: its tick
+    /// carries none, and the provider fills in its own stream counter, which differs on every copy.
     Resent,
     /// The total did not move, yet it is not the newest print again: kept and applied as the print it says it is,
     /// and counted (`SymbolState::total_not_advanced`), never dropped on a guess.
@@ -296,11 +336,13 @@ impl SymbolState {
             arrivals: Arrivals::default(),
             block_versions: BlockVersions::default(),
             last_trade_total_volume: None,
+            newest_trade_number: 0,
             source_gaps: 0,
             stale_latest_updates: 0,
             real_prints: 0,
             total_not_advanced: 0,
             newest_print: NewestPrint::default(),
+            first_real_book_ns: 0,
         }
     }
 
@@ -359,6 +401,25 @@ impl SymbolState {
         event.exchange_ts_ns > 0 && shown_ts_ns > event.exchange_ts_ns
     }
 
+    /// Whether a real print comes, by exchange time, after the newest 試撮 held: it is what the auction matched, and
+    /// the auction is over. A print filled into a gap afterwards (flags.backfill) that is older than that 試撮 traded
+    /// before the auction, which is still collecting orders: its 試撮價 and status stay for the match to come.
+    fn ends_auction(&self, event: &MarketEvent) -> bool {
+        !Self::older_than(self.quote.indicative_ts_ns, event)
+    }
+
+    /// 試撮: a call auction is collecting orders, so the real book its end shows is still to come.
+    fn auction_collecting(&mut self, event: &MarketEvent) {
+        if !Self::older_than(self.first_real_book_ns, event) {
+            self.first_real_book_ns = 0;
+        }
+    }
+
+    /// Whether the call auction before `print` is known to have matched nothing: a real book came first.
+    fn auction_matched_nothing(&self, print: &MarketEvent) -> bool {
+        self.first_real_book_ns > 0 && self.first_real_book_ns < print.exchange_ts_ns
+    }
+
     /// Futu's fields have one source each (user 11-02, docs/decisions.md): 現價 is the newest print alone (TICKER,
     /// every session) and 開盤／最高／最低 OpenD's own regular-session figures on its quote alone -- blank before the
     /// regular open. A print never moves the range and a quote never moves 現價, so no arrival order picks between them.
@@ -384,25 +445,50 @@ impl SymbolState {
             self.quote.current = Some(price);
             self.quote.price_exchange_ts_ns = event.exchange_ts_ns;
             self.quote.price_backfilled = event.flags.backfill;
-            self.quote.price_minute = if minute >= 0 {
+            let stated = if minute >= 0 {
                 Some(minute)
             } else {
                 partition_local_minute(&event.provider, &event.market, &event.session, event.exchange_ts_ns).map(|(_, m)| m)
             };
+            let key = CalKey::of_partition(&event.provider, &event.market, &event.session, &event.trading_date,
+                                           self.reference.is_last_trading_day(&event.trading_date));
+            self.quote.price_minute = stated.map(|m| Calendar::bundled().bar_minute(key, m).unwrap_or(m));
         }
     }
 
-    /// Whether a Shioaji print is the newest print again (PrintRepeat). At 14:30 the broker re-sends the 13:30 closing
+    /// The number Futu gave a print; None for one it gave none (the provider's own row label is no number).
+    fn trade_number(event: &MarketEvent) -> Option<u64> {
+        match &event.payload {
+            Payload::Trade { trade_id, .. } if Self::futu(event) => trade_id.parse().ok().filter(|number| *number > 0),
+            _ => None,
+        }
+    }
+
+    /// Whether a print is one already held (PrintRepeat).
+    ///
+    /// Futu: OpenD pushes a stretch of old prints again (about 1,000 of each code after another code's subscription
+    /// ended, the last one after a restart), each with its own number, time, price and volume but a new row. Its
+    /// numbers only grow, so one not above the highest held is a copy; it must not be later than the newest print
+    /// either, so a source that ever numbered anew would be stored twice at worst, never dropped.
+    ///
+    /// Shioaji: whether it is the newest print again. At 14:30 the broker re-sends the closing
     /// print (same total_volume 82,884, same amount) before the after-hours print, and the tape showed 5,371 twice
     /// (2344); a reconnect re-sends the last print. Such a copy is not a trade here and the ingest never writes it to
     /// the WAL (user 10-20), so history and the trade pages never show it. A total that did not move proves nothing
-    /// on its own: a print that is not the newest one again is kept (TotalNotAdvanced). Other sources' totals are not held to it. Volumes are compared with crate::volume's tolerance:
+    /// on its own: a print that is not the newest one again is kept (TotalNotAdvanced). Volumes are compared with crate::volume's tolerance:
     /// "did not move" must not hinge on the last binary digit.
     pub fn print_repeat(&self, event: &MarketEvent) -> PrintRepeat {
         let Payload::Trade { price, volume, total_volume, simtrade, minute, .. } = &event.payload else { return PrintRepeat::New };
         // A print filled into a gap afterwards is older than the newest one by construction: its provider fetched
         // only what no stored print covers.
-        if *simtrade || event.flags.backfill || positive_volume(*volume).is_none() || !event.provider.eq_ignore_ascii_case("shioaji") {
+        if *simtrade || event.flags.backfill || positive_volume(*volume).is_none() {
+            return PrintRepeat::New;
+        }
+        if let Some(number) = Self::trade_number(event) {
+            let held = number <= self.newest_trade_number && event.exchange_ts_ns <= self.newest_print.exchange_ts_ns;
+            return if held { PrintRepeat::Resent } else { PrintRepeat::New };
+        }
+        if !event.provider.eq_ignore_ascii_case("shioaji") {
             return PrintRepeat::New;
         }
         let (Some(total), Some(known)) = (positive_volume(*total_volume), self.last_trade_total_volume) else { return PrintRepeat::New };
@@ -411,8 +497,8 @@ impl SymbolState {
         }
         let Some(newest) = self.recent_trades.iter().rev().find(|t| !t.simtrade) else { return PrintRepeat::TotalNotAdvanced };
         let same = newest.price == *price && crate::volume::eq(newest.volume, *volume) && crate::volume::eq(total, known);
-        let close_resent_after_hours = newest.auction && newest.minute == Some(stock_close_minute()) && *minute > stock_close_minute();
-        if same && (newest.exchange_ts_ns == event.exchange_ts_ns || close_resent_after_hours) {
+        let close_resent = newest.auction && newest.minute.is_some_and(|m| is_stock_close(m) && *minute > m);
+        if same && (newest.exchange_ts_ns == event.exchange_ts_ns || close_resent) {
             PrintRepeat::Resent
         } else {
             PrintRepeat::TotalNotAdvanced
@@ -556,6 +642,9 @@ impl SymbolState {
                 self.last_trade_total_volume = Some(self.last_trade_total_volume.map_or(total, |known| known.max(total)));
             }
         }
+        if let (Some(number), false) = (Self::trade_number(event), event.flags.backfill) {
+            self.newest_trade_number = self.newest_trade_number.max(number);
+        }
         if *simtrade {
             // Indicative: recorded on the tape (flagged) and as an indicative price, never as 現價. The
             // instrument is in a call auction from now until the next real print -- 盤前試撮, an intraday
@@ -563,6 +652,7 @@ impl SymbolState {
             // before the first trade of the day.
             self.quote.indicative_price = positive(*price);
             self.quote.indicative_ts_ns = event.exchange_ts_ns;
+            self.auction_collecting(event);
             if matches!(self.quote.status.as_str(), "" | "live" | "simtrade") {
                 self.quote.status = "simtrade".into();
             }
@@ -574,9 +664,14 @@ impl SymbolState {
         } else if let Some(p) = positive(*price) {
             // A print older than the shown price (a gap filled afterwards) states an older total amount and 均價.
             let newest = !Self::older_than(self.quote.price_exchange_ts_ns, event);
-            // A real print ends the auction: its indicative price no longer describes anything.
-            self.quote.indicative_price = None;
-            self.quote.indicative_ts_ns = 0;
+            if self.ends_auction(event) {
+                // Its indicative price no longer describes anything.
+                self.quote.indicative_price = None;
+                self.quote.indicative_ts_ns = 0;
+                if self.quote.status.is_empty() || self.quote.status == "simtrade" {
+                    self.quote.status = "live".into();
+                }
+            }
             if Self::futu(event) {
                 self.set_current(p, event, *minute);
             } else {
@@ -599,9 +694,6 @@ impl SymbolState {
             }
             if let (true, Some(a)) = (newest, positive(*average)) {
                 self.quote.average = Some(a);
-            }
-            if self.quote.status.is_empty() || self.quote.status == "simtrade" {
-                self.quote.status = "live".into();
             }
         }
         // The tape is in exchange-time order: a print older than the newest one (a restart's gap filled afterwards)
@@ -637,6 +729,11 @@ impl SymbolState {
     /// A book replaces the previous one unless it is older, with a per-level diff.
     fn apply_book(&mut self, event: &MarketEvent, changed: &mut Changed, arrival_us: u64) {
         let Payload::OrderBook { bids, asks, simtrade } = &event.payload else { return };
+        if *simtrade {
+            self.auction_collecting(event);
+        } else if self.first_real_book_ns == 0 && !Self::older_than(self.quote.indicative_ts_ns, event) {
+            self.first_real_book_ns = event.exchange_ts_ns;
+        }
         // Per-level change for the renderer's diff: the difference against the previous book at the same price (a
         // new price shows its whole volume), the one meaning for every source.
         let with_diff = |levels: &[BookLevel], previous: &[BookRow]| -> Vec<BookRow> {
@@ -901,7 +998,7 @@ impl Engine {
         // A newer source generation is a new broker connection (a reconnect, an App restart), not a new market day:
         // what the session already traded stays. Only the connection's own sequence numbering restarts. Wiping the
         // state here reset the 成交帶 and summary at every intraday reconnect; a print the broker re-sends
-        // after reconnecting is still recognised by its cumulative total (last_trade_total_volume).
+        // after reconnecting is still recognised by its cumulative total or its number (print_repeat).
         if event.generation > state.generation {
             state.source_sequences.clear();
         }
@@ -1025,45 +1122,72 @@ impl Engine {
         self.states.get(key)
     }
 
+    /// Whether `code`'s contract trades for the last time on the date of its partition `id` (Reference).
+    pub fn is_last_trading_day(&self, id: &PartitionId, code: &str) -> bool {
+        let key = StateKey { instrument: InstrumentKey::new(&id.source, &id.market, code),
+                             session: SessionKey { trading_date: id.trading_date.clone(), session: id.session.clone() } };
+        self.states.get(&key).is_some_and(|state| state.reference.is_last_trading_day(&id.trading_date))
+    }
+
+    /// Whether every instrument stored in the partition `id` trades for the last time on its date: only then does the
+    /// partition end with the expiring contracts, since another month listed beside them trades on. A partition no
+    /// state is held of is not known to.
+    pub fn is_every_last_trading_day(&self, id: &PartitionId) -> bool {
+        let mut stored = self.states.iter().filter(|(key, _)| {
+            let (i, s) = (&key.instrument, &key.session);
+            i.source == id.source && i.market == id.market && s.trading_date == id.trading_date && s.session == id.session
+                && !self.stored_base.contains_key(*key)
+        }).peekable();
+        stored.peek().is_some() && stored.all(|(_, state)| state.reference.is_last_trading_day(&id.trading_date))
+    }
+
     /// Marks a TW stock print (Shioaji STK day session) matched by a call auction or traded 盤後定價, from what this
     /// partition has seen. The flag is stored with the event: B, history and the trade pages read it, nobody guesses
-    /// again. A call auction is the print right after 試撮 (the status is `simtrade` until a real print: an intraday
-    /// 緩漲緩跌 or 處置股 match, a delayed open), the session's first print at 09:00 (the opening match -- 盤前試撮 is
-    /// never stored, so after a restart only the minute and "no print yet" tell it), and the 13:30 closing match.
-    /// After 13:30 a print is 盤後定價. A stock first subscribed mid-session is no auction: its first print is not
-    /// at 09:00.
+    /// again. A call auction is the first print after 試撮 by exchange time, live or filled in afterwards (the status is
+    /// `simtrade` until SymbolState::ends_auction: an intraday 緩漲緩跌 or 處置股 match, a delayed open), the session's
+    /// first print at 09:00 (the opening match -- 盤前試撮 is
+    /// never stored, so after a restart only the minute and "no print yet" tell it), and the closing match, at 13:30 or,
+    /// delayed, at 13:33 (is_stock_close). An auction whose first real book came before the print matched nothing
+    /// (SymbolState::auction_matched_nothing: over 10 days of 73 stocks no opening match had an earlier real book, and
+    /// each of the 6 first prints that had one was a lot or two of continuous trading). Any other print after the last trading minute is 盤後定價. A stock first
+    /// subscribed mid-session is no auction: its first print is not at 09:00.
     /// A print whose source condition sets no last sale is flagged here too (condition_sets_no_last_sale).
     pub fn classify_print(&self, event: &mut MarketEvent) {
         if let Payload::Trade { condition: Some(condition), no_last_sale, .. } = &mut event.payload {
             *no_last_sale = condition_sets_no_last_sale(condition);
         }
-        if !(event.provider.eq_ignore_ascii_case("shioaji") && event.market == "STK" && event.session == "DAY") {
+        if !event.has_print_flags() {
             return;
         }
         let state = self.states.get(&event.state_key());
-        let (in_auction, no_print) = state.map_or((false, true), |s| (s.quote.status == "simtrade", s.real_prints == 0));
+        let (matched, no_print) = state.map_or((false, true), |s| {
+            let nothing = s.auction_matched_nothing(event);
+            (s.quote.status == "simtrade" && s.ends_auction(event) && !nothing, s.real_prints == 0 && !nothing)
+        });
         let backfill = event.flags.backfill;
         let Payload::Trade { volume, total_volume, simtrade, minute, auction, after_hours, .. } = &mut event.payload else { return };
         if *simtrade || positive_volume(*volume).is_none() || *minute < 0 {
             return;
         }
-        if *minute > stock_close_minute() {
-            *after_hours = true;
+        let closing = is_stock_close(*minute);
+        *after_hours = !closing && *minute > stock_close_minute();
+        if *after_hours {
+            *auction = false;
         } else if backfill {
-            // A gap filled afterwards arrives after the prints around it, so the state says nothing about it: the
-            // opening match is the print whose cumulative total is its own volume (the day's first), the closing
-            // one is at 13:30. A 試撮 the history does not carry cannot mark an intraday auction.
+            // A gap filled afterwards arrives after the prints around it, so whether the state holds a print says
+            // nothing about it: the opening match is the print whose cumulative total is its own volume (the day's
+            // first). The history carries no 試撮: only one held from before the gap marks an intraday match in it.
             let first = positive_volume(*total_volume).is_some_and(|total| crate::volume::eq(total, *volume));
-            *auction = *minute == stock_close_minute() || (*minute == stock_open_minute() && first);
+            *auction = matched || closing || (*minute == stock_open_minute() && first);
         } else {
-            *auction = in_auction || *minute == stock_close_minute() || (*minute == stock_open_minute() && no_print);
+            *auction = matched || closing || (*minute == stock_open_minute() && no_print);
         }
     }
 
-    /// Recorded events as the ingest would take them today: re-sent prints dropped and call-auction / 盤後定價 prints
-    /// flagged where the recording carries no flag (a WAL written before the ingest did both, 10-20). Used by the
-    /// materialization job, so a re-run gives the same history as a live day. Returns the kept events and how many
-    /// re-sent prints were dropped. Flags already recorded are kept as recorded.
+    /// Recorded events as the ingest would take them: re-sent prints dropped, call-auction and 盤後定價 prints flagged.
+    /// Used by the materialization job, so a re-run gives the same history as a live day. Returns the kept events and
+    /// how many re-sent prints were dropped. A recorded `auction` stands: the ingest also saw the 盤前試撮, which no
+    /// recording holds. A recorded `after_hours` does not: it is the minute's alone, judged again by classify_print.
     pub fn classify_recorded(events: Vec<MarketEvent>) -> (Vec<MarketEvent>, u64) {
         let mut engine = Engine::default();
         let mut kept = Vec::with_capacity(events.len());
@@ -1074,7 +1198,7 @@ impl Engine {
                 engine.apply(&e);
                 continue;
             }
-            if !matches!(&e.payload, Payload::Trade { auction: true, .. } | Payload::Trade { after_hours: true, .. }) {
+            if !matches!(&e.payload, Payload::Trade { auction: true, .. }) {
                 engine.classify_print(&mut e);
             }
             engine.apply(&e);
@@ -1388,6 +1512,50 @@ mod tests {
         assert_eq!(after.recent_trades.len(), 1);
     }
 
+    /// 12-23: OpenD pushed about 1,000 old prints of each US code again, up to 2.7 hours late, and each was stored a
+    /// second (AAPL a third) time.
+    #[test]
+    fn a_futu_print_pushed_again_is_known_by_its_number_however_old_it_is() {
+        let print = |row: u64, number: &str, at: i64| -> MarketEvent {
+            let mut e = trade("US.AAPL", row, 3_424_700, false);
+            (e.provider, e.market, e.session, e.symbol) = ("futu".into(), "US".into(), "FULL".into(), "futu:US:US.AAPL".into());
+            e.exchange_ts_ns += at * 1_000_000_000;
+            if let Payload::Trade { trade_id, total_volume, .. } = &mut e.payload {
+                (*trade_id, *total_volume) = (number.into(), 0.0);
+            }
+            e
+        };
+        let numbered = |i: u64| print(i, &(7_722_360_041_545_662_464 + i).to_string(), i as i64);
+        let mut engine = Engine::default();
+        // More prints than the tape keeps: the copies are older than anything on it.
+        let count = RECENT_TRADES as u64 + 50;
+        for i in 1..=count {
+            assert_eq!(engine.print_repeat(&numbered(i)), PrintRepeat::New);
+            engine.apply(&numbered(i));
+        }
+        let key = numbered(1).state_key();
+        let before = engine.state(&key).unwrap().clone();
+        let mut engine = Engine::from_image(serde_json::from_value(serde_json::to_value(engine.image()).unwrap()).unwrap()).unwrap();
+        for (row, i) in (1..=count).enumerate() {
+            let mut copy = numbered(i);
+            (copy.sequence, copy.generation) = (row as u64 + 1, 2);   // a new row of a new connection
+            assert_eq!(engine.print_repeat(&copy), PrintRepeat::Resent, "a restart keeps the number: {i}");
+            engine.apply(&copy);
+        }
+        let after = engine.state(&key).unwrap();
+        assert_eq!((after.real_prints, &after.recent_trades, &after.quote), (before.real_prints, &before.recent_trades, &before.quote));
+        assert_eq!(engine.print_repeat(&numbered(count + 1)), PrintRepeat::New);
+        // Not a copy: a late print the number was never seen above, a row OpenD gave no number, numbers begun anew.
+        assert_eq!(engine.print_repeat(&print(9_001, &(7_722_360_041_545_662_464 + count + 5).to_string(), 1)), PrintRepeat::New);
+        assert_eq!(engine.print_repeat(&print(9_002, "row:9002", 1)), PrintRepeat::New);
+        assert_eq!(engine.print_repeat(&print(9_003, "12", count as i64 + 9)), PrintRepeat::New);
+        // A recording that holds the copies is cleaned by the same rule (the materializer, the replay from the WAL).
+        let mut recorded: Vec<MarketEvent> = (1..=5).map(numbered).collect();
+        recorded.extend((2..=4).map(numbered));
+        let (kept, resent) = Engine::classify_recorded(recorded);
+        assert_eq!((kept.len(), resent), (5, 3));
+    }
+
     #[test]
     fn a_print_whose_total_did_not_move_is_dropped_only_when_it_is_the_newest_print_again() {
         // Codex 1020-R04-07: "the total did not move" alone dropped prints for good -- a reordered, corrected or
@@ -1484,7 +1652,7 @@ mod tests {
         let mut reference = trade("2344", 1, 0, false);
         reference.generation = 2;
         reference.payload = Payload::Reference { limit_up: Some(1_970_000), limit_down: Some(1_620_000), prev_close: None,
-                                                 prev_volume: None, reference_price: None, name: None, reference_source: None };
+                                                 prev_volume: None, reference_price: None, name: None, reference_source: None, last_trading_day: None };
         engine.apply(&reference);
         let state = engine.state(&key).unwrap();
         assert_eq!(state.quote.current, Some(1_800_000), "the App restarting after the close must not wipe the day");
@@ -1504,7 +1672,7 @@ mod tests {
         let reference = |sequence, limit_up, reference_price| {
             let mut event = trade("2344", sequence, 0, false);
             event.payload = Payload::Reference { limit_up, limit_down: limit_up.map(|_| 1_620_000), prev_close: None,
-                                                 prev_volume: None, reference_price, name: None, reference_source: None };
+                                                 prev_volume: None, reference_price, name: None, reference_source: None, last_trading_day: None };
             event
         };
         let stated = reference(5_000, None, Some(1_800_000));
@@ -1659,7 +1827,7 @@ mod tests {
     fn previous_close(code: &str, prev_close: i64) -> MarketEvent {
         let mut reference = trade(code, 1, 0, false);
         reference.payload = Payload::Reference { limit_up: None, limit_down: None, prev_close: Some(prev_close), prev_volume: None,
-                                                 reference_price: None, name: None, reference_source: None };
+                                                 reference_price: None, name: None, reference_source: None, last_trading_day: None };
         reference
     }
 
@@ -2023,7 +2191,7 @@ mod tests {
         // A durable reference arrives in the pre-open: the partition is kept, its 試撮 is not.
         let mut reference = at("2330", "2026-10-06", 2, 8 * 60 + 41, false);
         reference.payload = Payload::Reference { limit_up: Some(1_100_000), limit_down: Some(900_000), prev_close: None,
-            prev_volume: None, reference_price: None, name: None, reference_source: None };
+            prev_volume: None, reference_price: None, name: None, reference_source: None, last_trading_day: None };
         engine.apply(&reference);
         let image = engine.image();
         let kept = &image.states[0];
@@ -2071,7 +2239,7 @@ mod tests {
         let mut engine = Engine::default();
         let mut reference = quote("FUT", "TXFR1", 1, 8 * 60 + 31, "live", 1);
         reference.payload = Payload::Reference { limit_up: Some(1), limit_down: Some(1), prev_close: None, prev_volume: None,
-            reference_price: None, name: None, reference_source: None };
+            reference_price: None, name: None, reference_source: None, last_trading_day: None };
         engine.apply(&reference);
         engine.apply(&quote("FUT", "TXFR1", 2, 8 * 60 + 40, "simulated", 0));
         let image = engine.image();
@@ -2156,6 +2324,39 @@ mod tests {
     }
 
     #[test]
+    fn a_first_print_after_a_real_book_is_no_opening_match() {
+        // 4951 12-23: 試撮 to 09:00, a real book at 09:00:05, its first print (1 lot) at 09:00:16 -- the open matched nothing.
+        let book_at = |seq: u64, minute: i32, at_seq: u64, simtrade: bool| {
+            let mut e = print_at("4951", seq, minute, false, 1.0, 1.0, (0.0, 0.0));
+            e.payload = Payload::OrderBook { bids: vec![BookLevel { price: 1_000_000, volume: 3.0 }], asks: vec![], simtrade };
+            e.exchange_ts_ns = print_at("4951", at_seq, minute, false, 1.0, 1.0, (0.0, 0.0)).exchange_ts_ns;
+            e
+        };
+        for preopen in [true, false] {
+            let mut engine = Engine::default();
+            if preopen {
+                ingest(&mut engine, print_at("4951", 1, 540, true, 5.0, 0.0, (0.0, 0.0)));
+            }
+            ingest(&mut engine, book_at(2, 540, 2, false));
+            ingest(&mut engine, book_at(3, 540, 9, false));
+            let first = ingest(&mut engine, print_at("4951", 9, 540, false, 1.0, 1.0, (0.0, 1.0)));
+            assert_eq!(flags(&first), (false, false), "試撮 seen: {preopen}");
+        }
+        // The match's own book carries its time, and either may arrive first.
+        let mut engine = Engine::default();
+        ingest(&mut engine, print_at("4951", 1, 540, true, 5.0, 0.0, (0.0, 0.0)));
+        ingest(&mut engine, book_at(2, 540, 3, false));
+        let matched = ingest(&mut engine, print_at("4951", 3, 540, false, 5.0, 5.0, (0.0, 5.0)));
+        assert_eq!(flags(&matched), (true, false));
+        // An intraday auction starts over: the books of the trading before it say nothing about its match.
+        ingest(&mut engine, book_at(4, 541, 4, false));
+        ingest(&mut engine, book_at(5, 600, 5, true));
+        ingest(&mut engine, print_at("4951", 6, 600, true, 9.0, 5.0, (0.0, 5.0)));
+        let matched = ingest(&mut engine, print_at("4951", 7, 602, false, 9.0, 14.0, (0.0, 14.0)));
+        assert_eq!(flags(&matched), (true, false));
+    }
+
+    #[test]
     fn a_stock_first_seen_at_the_close_or_at_after_hours_is_classified_by_its_minute() {
         let mut engine = Engine::default();
         let close = ingest(&mut engine, print_at("2603", 1, 810, false, 4040.0, 96548.0, (50041.0, 42507.0)));
@@ -2181,6 +2382,135 @@ mod tests {
         ingest(&mut engine, print_at("1815", 2, 632, true, 1218.0, 9000.0, (5000.0, 4000.0)));
         let matched = ingest(&mut engine, print_at("1815", 3, 634, false, 1218.0, 10_218.0, (5000.0, 5218.0)));
         assert_eq!(flags(&matched), (true, false), "the print right after 試撮 is the 緩漲緩跌 match");
+    }
+
+    /// A print filled in afterwards, at the exchange time of the print `seq` would have been.
+    fn filled(mut e: MarketEvent, at_seq: i64) -> MarketEvent {
+        e.flags.backfill = true;
+        e.exchange_ts_ns = trade("X", 0, 0, false).exchange_ts_ns + at_seq;
+        e
+    }
+
+    /// A restart's gap is filled while a 處置股 / 緩漲緩跌 auction collects orders: a filled print older than the 試撮
+    /// ended the auction, so 試撮價 went and the match right after it was taken for a print of continuous trading.
+    #[test]
+    fn a_print_filled_in_during_an_auction_leaves_the_auction_to_its_match() {
+        let mut engine = Engine::default();
+        ingest(&mut engine, print_at("2492", 10, 600, false, 3.0, 9000.0, (5000.0, 4000.0)));
+        let key = ingest(&mut engine, print_at("2492", 50, 610, true, 900.0, 9010.0, (5000.0, 4010.0))).state_key();
+        let old = ingest(&mut engine, filled(print_at("2492", 51, 605, false, 10.0, 9010.0, (5000.0, 4010.0)), 20));
+        assert_eq!(flags(&old), (false, false), "traded before the auction");
+        let q = &engine.state(&key).unwrap().quote;
+        assert_eq!((q.status.as_str(), q.indicative_price), ("simtrade", Some(1_000_000)), "the auction is still collecting orders");
+        let matched = ingest(&mut engine, print_at("2492", 60, 612, false, 900.0, 9910.0, (5000.0, 4910.0)));
+        assert_eq!(flags(&matched), (true, false), "the match");
+        let q = &engine.state(&key).unwrap().quote;
+        assert_eq!((q.status.as_str(), q.indicative_price), ("live", None));
+        let next = ingest(&mut engine, print_at("2492", 61, 612, false, 1.0, 9911.0, (5001.0, 4910.0)));
+        assert_eq!(flags(&next), (false, false), "continuous trading again");
+    }
+
+    /// The match itself fell into the gap: the first filled print after the 試撮 held from before it.
+    #[test]
+    fn a_match_filled_in_afterwards_is_the_auctions_and_ends_it() {
+        let mut engine = Engine::default();
+        ingest(&mut engine, print_at("2492", 10, 600, false, 3.0, 9000.0, (5000.0, 4000.0)));
+        ingest(&mut engine, print_at("2492", 20, 610, true, 900.0, 9000.0, (5000.0, 4000.0)));
+        let matched = ingest(&mut engine, filled(print_at("2492", 51, 612, false, 900.0, 9900.0, (5000.0, 4900.0)), 30));
+        assert_eq!(flags(&matched), (true, false));
+        let after = ingest(&mut engine, filled(print_at("2492", 52, 613, false, 5.0, 9905.0, (5005.0, 4900.0)), 40));
+        assert_eq!(flags(&after), (false, false));
+        let live = ingest(&mut engine, print_at("2492", 60, 614, false, 1.0, 9906.0, (5006.0, 4900.0)));
+        assert_eq!(flags(&live), (false, false));
+    }
+
+    /// An extended closing auction (試撮 to 13:33) while the gap before 13:25 is filled: 現價 stays the newest print's
+    /// and the 13:33 match is still the close.
+    #[test]
+    fn a_print_filled_in_during_an_extended_close_leaves_1333_the_closing_match() {
+        let mut engine = Engine::default();
+        ingest(&mut engine, print_at("2301", 10, 800, false, 2.0, 12_700.0, (5900.0, 6800.0)));
+        let key = ingest(&mut engine, print_at("2301", 50, 811, true, 1496.0, 12_765.0, (5920.0, 6845.0))).state_key();
+        let old = ingest(&mut engine, filled(print_at("2301", 51, 804, false, 65.0, 12_765.0, (5920.0, 6845.0)), 20));
+        assert_eq!(flags(&old), (false, false));
+        assert_eq!(engine.state(&key).unwrap().quote.status, "simtrade");
+        ingest(&mut engine, print_at("2301", 52, 812, true, 1496.0, 12_765.0, (5920.0, 6845.0)));
+        let close = ingest(&mut engine, print_at("2301", 60, 813, false, 1496.0, 14_261.0, (7416.0, 6845.0)));
+        assert_eq!(flags(&close), (true, false));
+        let q = &engine.state(&key).unwrap().quote;
+        assert_eq!((q.status.as_str(), q.indicative_price, q.total_volume), ("live", None, Some(14_261.0)));
+    }
+
+    /// 2301 on 2026-12-16: the closing auction was extended and matched at 13:33 (1,496 lots at 194.5); it was flagged
+    /// 盤後定價, so 現價 and 總量 stayed at 13:24's 194.0 / 12,765, and the 14:30 copy of it was kept as a second print.
+    #[test]
+    fn a_delayed_closing_match_at_1333_is_the_sessions_close() {
+        let priced = |mut e: MarketEvent, to: i64| {
+            if let Payload::Trade { ref mut price, .. } = e.payload { *price = to; }
+            e
+        };
+        let events = || vec![
+            priced(print_at("2301", 1, 804, false, 2.0, 12_765.0, (5920.0, 6845.0)), 1_940_000),
+            priced(print_at("2301", 2, 812, true, 1496.0, 12_765.0, (5920.0, 6845.0)), 1_945_000),
+            priced(print_at("2301", 3, 813, false, 1496.0, 14_261.0, (7416.0, 6845.0)), 1_945_000),
+            priced(print_at("2301", 4, 870, false, 1496.0, 14_261.0, (7416.0, 6845.0)), 1_945_000),
+            priced(print_at("2301", 5, 870, false, 20.0, 14_281.0, (7436.0, 6845.0)), 1_945_000),
+        ];
+        let mut engine = Engine::default();
+        let mut seen = Vec::new();
+        for e in events() {
+            let resent = engine.print_repeat(&e) == PrintRepeat::Resent;
+            let e = ingest(&mut engine, e);
+            seen.push((e.sequence, resent, flags(&e)));
+        }
+        assert_eq!(seen[2], (3, false, (true, false)), "13:33 is the closing match, no 盤後定價");
+        assert!(seen[3].1, "14:30's copy of it is no print");
+        assert_eq!(seen[4], (5, false, (false, true)));
+        let state = engine.state(&events()[0].state_key()).unwrap();
+        let q = &state.quote;
+        assert_eq!((q.current, q.total_volume, q.status.as_str()), (Some(1_945_000), Some(14_261.0), "live"));
+        assert_eq!(q.price_minute, Some(810), "its bar is the closing minute's");
+        assert_eq!(state.recent_trades.iter().filter(|t| !t.simtrade).map(|t| t.volume).collect::<Vec<_>>(), vec![2.0, 1496.0, 20.0]);
+
+        // Filled from the broker's history afterwards, and first seen then: judged by its minute alike.
+        let mut filled = events().remove(2);
+        filled.flags.backfill = true;
+        Engine::default().classify_print(&mut filled);
+        assert_eq!(flags(&filled), (true, false));
+
+        // Recorded as 盤後定價: a re-materialization judges it again and drops the copy; a recorded auction stands.
+        let mut recorded = events();
+        for e in recorded.iter_mut().skip(2) {
+            if let Payload::Trade { ref mut after_hours, .. } = e.payload { *after_hours = true; }
+        }
+        if let Payload::Trade { ref mut auction, .. } = recorded[0].payload { *auction = true; }
+        let (kept, resent) = Engine::classify_recorded(recorded);
+        assert_eq!(resent, 1);
+        assert_eq!(kept.iter().map(|e| (e.sequence, flags(e))).collect::<Vec<_>>(),
+                   vec![(1, (true, false)), (2, (false, false)), (3, (true, false)), (5, (false, true))]);
+    }
+
+    #[test]
+    fn a_partition_ends_with_its_expiring_contracts_only_when_everything_in_it_expires() {
+        let fut = |code: &str, last: Option<&str>| {
+            let mut e = trade(code, 1, 0, false);
+            e.market = "FUT".into();
+            e.symbol = format!("shioaji:FUT:{code}");
+            e.trading_date = "2027-01-20".into();
+            e.payload = Payload::Reference { limit_up: None, limit_down: None, prev_close: Some(1), prev_volume: None, reference_price: None,
+                name: None, reference_source: None, last_trading_day: last.map(str::to_owned) };
+            e
+        };
+        let mut engine = Engine::default();
+        let id = fut("TXFR1", None).clock_scope();
+        assert!(!engine.is_every_last_trading_day(&id), "nothing known of it");
+        engine.apply(&fut("TXFR1", Some("2027-01-20")));
+        engine.apply(&fut("TXF202701", Some("2027-01-20")));
+        assert!(engine.is_every_last_trading_day(&id) && engine.is_last_trading_day(&id, "TXFR1"));
+        engine.apply(&fut("TXF202702", Some("2027-02-17")));
+        assert!(!engine.is_every_last_trading_day(&id), "February trades to 13:45");
+        assert!(engine.is_last_trading_day(&id, "TXFR1") && !engine.is_last_trading_day(&id, "TXF202702"));
+        assert!(!engine.is_last_trading_day(&id, "MXFR1"), "no contract stated");
     }
 
     #[test]

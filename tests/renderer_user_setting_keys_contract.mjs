@@ -15,7 +15,7 @@ const STORED = [
   "monitorQuoteColumnWidthsV2:", "moomooSelectedCodeV1:", "moomooTrendSessionV1", "moomooWatchPageActiveV1",
   "realtimeIndustryIndex", "realtimeProductSides", "realtimeTickDetailsColumnWidthsV3:", "settingsSection", "shioajiActiveWatchPageV1", "shioajiLiveEventWidthsV1",
   "shioajiMarketPanelUiStateV1", "shioajiMonitorQuoteColumnsV1", "shioajiTrendOverlayV1:",
-  "stockmonitor.stockTrendEventMarkers.v1", "stockmonitor.trendFooterHorizons.v1", "technicalAnalysisTimeframeV1",
+  "stockTrendTimeframes", "stockmonitor.stockTrendEventMarkers.v1", "stockmonitor.trendFooterHorizons.v1", "technicalAnalysisTimeframeV1",
   "tickDetailsMinVolumeV1:", "workspace.members",
 ];
 // Runtime registry symbols (Symbol.for), not storage.

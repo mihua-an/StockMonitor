@@ -11,8 +11,8 @@ import { lookupInstrumentKind } from "../../../market_data/instrument_kind.js";
 import { buyCost, sellProceeds } from "../../../core/trade_costs.js";
 import { MarketPriceColorPolicy } from "../../../core/market_color_policy.js";
 import { numberOrNull as num } from "../../../core/numbers.js";
-import { PAPER_LOT_SHARES as LOT } from "../../account/read_views.js";
-import { ledgerMoney as money } from "../../../core/ledger_money.js";
+import { PAPER_LOT_SHARES as LOT } from "../../account/paper_order_units.js";
+import { MISSING, balanceText, priceText, qtyText } from "../../../core/ledger_money.js";
 
 const ODD_MAX = 999;
 
@@ -127,7 +127,7 @@ export class OrderTicket {
     const limits = this.limits();
     if (t.market) return limits ? "" : "還沒有這檔的漲跌停價";
     if (!(t.price > 0)) return "請輸入價格";
-    if (limits && (t.price > limits.up || t.price < limits.down)) return `價格要在跌停 ${money(limits.down)}～漲停 ${money(limits.up)} 之間`;
+    if (limits && (t.price > limits.up || t.price < limits.down)) return `價格要在跌停 ${priceText(limits.down)}～漲停 ${priceText(limits.up)} 之間`;
     return "";
   }
 
@@ -158,10 +158,10 @@ export class OrderTicket {
     return {
       word: side === "buy" ? "買進" : "賣出",
       stock: `${t.code}${this.name && this.name !== t.code ? ` ${this.name}` : ""}`,
-      qty: `${money(t.qty)} ${t.lot === "odd" ? "股" : "張"}`,
-      price: t.market ? "市價" : money(t.price),
+      qty: `${qtyText(t.qty)} ${t.lot === "odd" ? "股" : "張"}`,
+      price: t.market ? "市價" : priceText(t.price),
       priceClass: t.market ? "" : MarketPriceColorPolicy.cssClass(t.price, ref),
-      amount: amount === null ? "--" : `≈ ${money(amount)}`,
+      amount: amount === null ? MISSING : `≈ ${balanceText(amount)}`,
     };
   }
 
@@ -210,11 +210,11 @@ export class OrderTicket {
     const set = (name, text) => { const node = this.#node(name); if (node.textContent !== text) node.textContent = text; };
     const focused = this.root.ownerDocument.activeElement;
     const price = this.#node("price"), qty = this.#node("qty");
-    const priceText = t.market ? "市價" : t.price > 0 ? String(t.price) : "";
-    if (focused !== price && price.value !== priceText) price.value = priceText;
+    const typedPrice = t.market ? "市價" : t.price > 0 ? String(t.price) : "";
+    if (focused !== price && price.value !== typedPrice) price.value = typedPrice;
     price.readOnly = t.market;
-    const qtyText = Number.isFinite(t.qty) ? String(t.qty) : "";
-    if (focused !== qty && qty.value !== qtyText) qty.value = qtyText;
+    const typedQty = Number.isFinite(t.qty) ? String(t.qty) : "";
+    if (focused !== qty && qty.value !== typedQty) qty.value = typedQty;
     // 價格's digits against 昨收: above red, below green, equal white (as 改價).
     const ref = num(this.vm?.prevClose);
     const tone = t.market || !(ref > 0) || !(t.price > 0) ? "" : t.price > ref ? "up" : t.price < ref ? "down" : "flat";
@@ -226,10 +226,10 @@ export class OrderTicket {
     const lotText = t.lot === "odd" ? "改整股" : "改零股";
     if (lot.textContent !== lotText) lot.textContent = lotText;
     const buy = this.estimate("buy"), sell = this.estimate("sell");
-    set("amount", buy === null ? "--" : `買 ≈ ${money(buy)}　賣 ≈ ${money(sell)}`);
+    set("amount", buy === null ? MISSING : `買 ≈ ${balanceText(buy)}　賣 ≈ ${balanceText(sell)}`);
     const held = this.positions.find((p) => String(p.code).toUpperCase() === t.code);
     const room = this.funds?.remaining_with_orders;
-    set("room", `${this.quota ? `額度 ${room == null ? "--" : money(room)} · ` : ""}庫存 ${held ? money(held.position_qty) : 0} 股`);
+    set("room", `${this.quota ? `額度 ${balanceText(room)} · ` : ""}庫存 ${held ? qtyText(held.position_qty) : 0} 股`);
     const limits = this.limits();
     this.root.querySelector('[data-ticket-step="price:-1"]').disabled = !t.market && limits !== null && t.price <= limits.down;
     this.root.querySelector('[data-ticket-step="price:1"]').disabled = !t.market && limits !== null && t.price >= limits.up;

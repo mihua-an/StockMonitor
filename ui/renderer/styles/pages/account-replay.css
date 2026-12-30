@@ -5,6 +5,9 @@
   display: grid;
   gap: 12px;
   padding: 4px 16px 16px;
+  /* A replay put in or taken out does not take part in the browser's scroll anchoring: the replay's scroll helper moves
+   * the page. */
+  overflow-anchor: none;
 }
 
 .pair-replay-grid {
@@ -50,7 +53,6 @@
   display: inline-flex;
   align-items: baseline;
   gap: 6px;
-  font-variant-numeric: tabular-nums;
 }
 
 .pair-replay-quote b {
@@ -129,7 +131,6 @@
   gap: 10px;
   overflow: hidden;
   font-size: 11px;
-  font-variant-numeric: tabular-nums;
 }
 
 .pair-replay-legend-item {
@@ -181,24 +182,37 @@
 .pair-replay-mark {
   position: absolute;
   bottom: 4px;
-  display: grid;
-  width: 16px;
-  height: 16px;
-  margin-left: -8px;
-  place-items: center;
-  border-radius: 50%;
-  color: var(--white);
-  font-size: 10px;
+  margin-left: 4px;
+  font-size: 11px;
   font-weight: 700;
   line-height: 1;
 }
 
+.pair-replay-mark.is-before {
+  margin-left: -4px;
+  transform: translateX(-100%);
+}
+
 .pair-replay-mark.is-buy {
-  background: var(--price-up-color);
+  color: var(--price-up-color);
 }
 
 .pair-replay-mark.is-sell {
-  background: var(--price-down-color);
+  color: var(--price-down-color);
+}
+
+.pair-replay-deal {
+  stroke-dasharray: 4 4;
+  stroke-width: 1.5;
+  vector-effect: non-scaling-stroke;
+}
+
+.pair-replay-deal.is-buy {
+  stroke: var(--price-up-color);
+}
+
+.pair-replay-deal.is-sell {
+  stroke: var(--price-down-color);
 }
 
 .pair-replay-axis {
@@ -206,7 +220,6 @@
   justify-content: space-between;
   color: var(--slate-500);
   font-size: 11px;
-  font-variant-numeric: tabular-nums;
 }
 
 .pair-replay-note {
@@ -275,7 +288,6 @@
   color: var(--slate-500);
   font-size: 11px;
   font-weight: 600;
-  font-variant-numeric: tabular-nums;
   white-space: nowrap;
 }
 
@@ -298,7 +310,6 @@
   grid-template-rows: 20px repeat(5, minmax(28px, 1fr));
   gap: 2px;
   font-size: 13px;
-  font-variant-numeric: tabular-nums;
 }
 
 .pair-replay-book-head,
@@ -391,7 +402,6 @@
   margin-top: 8px;
   color: var(--slate-400);
   font-size: 11px;
-  font-variant-numeric: tabular-nums;
 }
 
 .pair-replay-book-total-bar {
@@ -425,14 +435,12 @@
 .pair-replay-position-nums {
   display: inline-flex;
   gap: 12px;
-  font-variant-numeric: tabular-nums;
 }
 
 /* 成交明細: the newest first; 成交價 / 漲跌 coloured by 昨收, 單量 by 外盤 (red) / 內盤 (green). */
 .pair-replay-volume {
   color: var(--slate-500);
   font-size: 11px;
-  font-variant-numeric: tabular-nums;
 }
 
 .pair-replay-volume b {
@@ -446,7 +454,6 @@
   flex: 1;
   flex-direction: column;
   font-size: 12px;
-  font-variant-numeric: tabular-nums;
 }
 
 /* The prints under the fixed head scroll; the newest is on top. */
@@ -499,24 +506,3 @@
   margin: 0 -6px;
 }
 
-
-/* Where the panel is placed: under a 個股數據 trade, under a 當沖分析 row, or in the ranking's host. */
-.account-stock-inline-replay-row > td,
-.account-daytrade-row-replay-row > td {
-  padding: 0;
-  white-space: normal;
-  background: var(--surface-subrow);
-}
-
-.account-daytrade-replay-host:not(:empty) {
-  margin: 12px 0 14px;
-}
-
-/* A replay put in or taken out does not take part in the browser's scroll anchoring: the replay's scroll helper moves
- * the page. */
-.account-stock-inline-replay-row,
-.account-daytrade-row-replay-row,
-.account-daytrade-replay-host,
-.pair-replay {
-  overflow-anchor: none;
-}

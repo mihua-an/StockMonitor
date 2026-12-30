@@ -8,8 +8,8 @@
 //   not at a clock time -- outside config/model_training.json `auto.quiet` (Asia/Taipei, the TW day session), only
 //   while the materializer is idle, and only when the training domain's own ledger
 //   (<data>/model/online_training/schedule.json, written by the job) says an attempt for that date is due: none yet;
-//   not DONE and its `next_due_at` passed (a failed attempt); or, with no due time (NOT_READY), settled again after
-//   that attempt ended. The job decides readiness and records every attempt; this runner keeps no retry timing.
+//   WAITING and its `next_due_at` passed (a failed attempt); or, with no due time (NOT_READY), settled again after
+//   that attempt ended. DONE and GAVE_UP (too many failures for the date) start nothing. The job decides readiness and records every attempt; this runner keeps no retry timing.
 // * manual: model_api writes <data>/model/online_training/requests/<job_id>.json (POST /api/training/run); this
 //   runner watches that directory and starts the job with that id as soon as the file appears. The job removes the
 //   request once its own RUNNING status is written (so a reader sees the request or the job, never neither); a job
@@ -17,6 +17,15 @@
 //
 // What the job does and its progress are the job's (service/analysis/online_training/job.py, status.json); this
 // runner only starts, watches and stops the process.
+//
+// A job is ended when its progress stands still, never for how long it takes (a run over a year of dates takes hours):
+// status.json's `updated_at` for that job is its heartbeat, and only time in which this runner itself was running is
+// counted (a machine that slept is not a job that hung). The bound is config/model_training.json `stall_minutes`.
+//
+// A job that is gone while its status or ledger entry still says RUNNING (ended here, crashed, stopped with the App or
+// the machine) could not write its end: before anything else starts, the training domain is asked to record it
+// (`job.py --record-end`), with what this runner knows of how it ended. The retry time and the attempt limit are
+// decided there.
 //
 // One job at a time across Health instances, not only within this one: the job's owner record
 // (<data>/model/online_training/job.owner.json: this Health's instance, the job's pid and OS creation time) is written
@@ -28,14 +37,16 @@
 
 const { writeJsonAtomic, readJsonObject } = require("../service/platform/js/atomic_files");
 const { TRIGGERS, recordForcedTermination, terminateProcessTree, endChildTree } = require("../service/platform/js/forced_termination");
-const { processAliveFast, processCreatedMsAsync } = require("../service/platform/js/process_utils");
+const { processAliveFast, processCreatedMsAsync, yieldToLive } = require("../service/platform/js/process_utils");
 const { spawn: defaultSpawn } = require("child_process");
 const { childEnv } = require("../service/platform/js/child_env");
 const { resolveVarPaths } = require("../config/js/var_paths");
+const { createLogSink } = require("./services/log_sink");
 
 const RESULT_TAIL_CHARS = 64 * 1024;
 const KILL_GRACE_MS = 5000;
-const DEFAULT_TIMEOUT_MS = 2 * 60 * 60 * 1000;
+const DEFAULT_STALL_MINUTES = 15;
+const RECORD_RETRY_MS = 60000;
 
 function taipeiClock(now) {
   const parts = Object.fromEntries(new Intl.DateTimeFormat("en-CA", {
@@ -52,7 +63,7 @@ function lastJsonLine(text) {
 function createTrainingJobRunner({
   projectRoot, dataRoot, pythonExecutable, analysisRuntimeBinary, securityMaster, logDir, fs, path,
   spawnImpl = defaultSpawn, pollSeconds = 10, materializerIdle = () => true, now = () => new Date(),
-  logger = console, env = () => childEnv(process.env), jobTimeoutMs = DEFAULT_TIMEOUT_MS, killGraceMs = KILL_GRACE_MS,
+  logger = console, env = () => childEnv(process.env), killGraceMs = KILL_GRACE_MS,
   execFileImpl = require("node:child_process").execFile, platform = process.platform, remediation = null,
   settledFile = null, processAlive = processAliveFast, createdMsAsync = processCreatedMsAsync,
   terminateTree = (pid) => terminateProcessTree(pid, { execFileImpl, alive: processAlive }),
@@ -60,6 +71,7 @@ function createTrainingJobRunner({
   const readJob = (file) => readJsonObject(file, { fsImpl: fs, label: "a training job file" });
   const root = path.join(dataRoot, "model", "online_training");
   const requestsDir = path.join(root, "requests");
+  const statusPath = path.join(root, "status.json");
   const ownerPath = path.join(root, "job.owner.json");
   const instanceId = `training-${process.pid}-${Date.now()}`;
   const configPath = path.join(projectRoot, "config", "model_training.json");
@@ -76,6 +88,11 @@ function createTrainingJobRunner({
   let adopted = null;
   let verifying = false;
   let lastOwnerProblem = null;
+  // The watched job's heartbeat: its last value, how long it has stood still, and when it was last looked at.
+  let heartbeat = null;
+  // A job's end being recorded, or when a recording that failed is tried again.
+  let recording = false;
+  let recordAgainAt = 0;
   // The training domain's schedule ledger: null when none exists yet, {damaged: reason} when it exists but cannot be
   // read as an object. A damaged ledger stops auto starts (the job would refuse it too) and is reported once per
   // distinct reason, not every poll.
@@ -103,7 +120,7 @@ function createTrainingJobRunner({
     const entry = schedule();
     if (entry?.damaged) return false;
     if (!entry || entry.trading_date !== date) return true;      // nothing attempted for this date yet
-    if (entry.state === "DONE") return false;
+    if (entry.state !== "WAITING") return false;                  // DONE, GAVE_UP, or an end not recorded yet
     if (entry.next_due_at) {
       const due = Date.parse(entry.next_due_at);
       return !Number.isFinite(due) || now().getTime() >= due;
@@ -126,6 +143,58 @@ function createTrainingJobRunner({
   function config() {
     const value = readJob(configPath);
     return value?.schema === "model-training-v1" ? value : null;
+  }
+
+  function stallMs() {
+    const minutes = Number(config()?.stall_minutes);
+    return (minutes > 0 ? minutes : DEFAULT_STALL_MINUTES) * 60000;
+  }
+
+  // Whether the job's progress has stood still for the bound. Looked at on every tick; a gap between two looks longer
+  // than a few polls is this runner not running, not the job standing still.
+  function progressStopped(jobId) {
+    const at = now().getTime();
+    const status = readJob(statusPath);
+    const beat = status?.job_id === jobId ? String(status.updated_at || status.started_at || "") : "";
+    if (heartbeat?.jobId !== jobId || heartbeat.beat !== beat) heartbeat = { jobId, beat, idleMs: 0, at };
+    heartbeat.idleMs += Math.min(Math.max(0, at - heartbeat.at), 3 * pollSeconds * 1000);
+    heartbeat.at = at;
+    return heartbeat.idleMs >= stallMs();
+  }
+
+  const stalledText = () => `no progress for ${Math.round(stallMs() / 60000)} minutes`;
+
+  // The job whose status or ledger entry still says RUNNING although no job of any Health runs, and how it ended as far
+  // as this runner knows; null when there is none.
+  function unrecordedEnd() {
+    const status = readJob(statusPath);
+    const entry = schedule();
+    const jobId = status?.state === "RUNNING" ? status.job_id : entry?.state === "RUNNING" ? entry.job_id : null;
+    if (!jobId) return null;
+    const known = lastResult?.job_id === jobId ? lastResult : null;
+    return { jobId, state: known?.state || "INTERRUPTED",
+      reason: String(known ? known.error || known.reason || "" : "the job process ended without a result (stopped with the App, or crashed)").slice(0, 1000) };
+  }
+
+  function recordEnd({ jobId, state, reason }) {
+    recording = true;
+    let output = "";
+    const done = (problem) => {
+      if (!recording) return;
+      recording = false;
+      if (!problem) { tick(); return; }
+      recordAgainAt = now().getTime() + RECORD_RETRY_MS;
+      console.error(`[TRAINING JOB] recording the end of ${jobId} (${state}) failed: ${problem}; no training job starts until it is recorded`);
+    };
+    try {
+      const recorder = spawnImpl(pythonExecutable, ["-m", "service.analysis.online_training.job", "--record-end", state,
+        "--job-id", jobId, "--reason", reason], { cwd: projectRoot, windowsHide: true, stdio: ["ignore", "pipe", "pipe"], env: env() });
+      const keep = (chunk) => { output = (output + chunk.toString()).slice(-2000); };
+      recorder.stdout?.on("data", keep);
+      recorder.stderr?.on("data", keep);
+      recorder.once("error", (error) => done(error?.message || String(error)));
+      recorder.once("exit", (code) => done(code === 0 ? null : `exit code ${code}: ${output.trim()}`));
+    } catch (error) { /* not an error: `done` logs it and it is tried again */ done(error?.message || String(error)); }
   }
 
   function pendingRequest() {
@@ -205,20 +274,24 @@ function createTrainingJobRunner({
       }
       adopted = owner;
       lastOwnerProblem = null;
-      if (now().getTime() - Date.parse(owner.started_at) > jobTimeoutMs) void endAdopted(TRIGGERS.JOB_TIMEOUT);
+      if (progressStopped(owner.job_id)) void endAdopted(TRIGGERS.JOB_TIMEOUT);
     }, (error) => { verifying = false; ownerProblem(`verifying pid ${pid} of the earlier job ${owner.job_id} failed: ${error?.message || error}`, owner); });
     return false;
   }
 
-  // Ends the earlier Health's job (past its time bound, or at a full shutdown); its record goes once it exited.
+  // Ends the earlier Health's job (its progress stopped, or at a full shutdown); its record goes once it exited.
   async function endAdopted(trigger) {
     const owner = adopted;
     if (!owner) return true;
     const exited = await terminateTree(Number(owner.child_pid));
     recordForcedTermination(remediation, { component: "training_job_runner", serviceId: "training_job", pid: owner.child_pid,
       instanceId: owner.instance, trigger, graceMs: killGraceMs, exited,
-      reason: trigger === TRIGGERS.JOB_TIMEOUT ? `an earlier Health's job ran past ${jobTimeoutMs} ms` : "Health is stopping" });
-    if (exited) { removeOwner("the earlier job was ended"); adopted = null; }
+      reason: trigger === TRIGGERS.JOB_TIMEOUT ? `an earlier Health's job showed ${stalledText()}` : "Health is stopping" });
+    if (exited) {
+      if (trigger === TRIGGERS.JOB_TIMEOUT) lastResult = { job_id: owner.job_id, mode: owner.mode, ok: false, state: "TIMED_OUT", error: stalledText() };
+      removeOwner("the earlier job was ended");
+      adopted = null;
+    }
     return exited;
   }
 
@@ -252,11 +325,10 @@ function createTrainingJobRunner({
       "--start-gate", "stdin"];
     if (tradingDate) args.push("--trading-date", tradingDate);
     if (requestFile) args.push("--request-file", requestFile);
-    fs.mkdirSync(logDir, { recursive: true });
-    const log = fs.createWriteStream(path.join(logDir, "training_job.log"), { flags: "a" });
+    // A log that cannot be written is counted by its sink, never an error of Health's.
+    const log = createLogSink(fs, path.join(logDir, "training_job.log"));
     log.write(`\n[${new Date().toISOString()}] start ${mode} ${jobId}\n`);
     let stdout = "";
-    let timedOut = false;
     current = { mode, job_id: jobId, trading_date: tradingDate || null, started_at: new Date().toISOString() };
     runs += 1;
     // The B this job's feature exports run: a copy named by its content, made now (health/main.js), so the job keeps
@@ -266,38 +338,34 @@ function createTrainingJobRunner({
       binary = analysisRuntimeBinary();
     } catch (error) {
       removeRequest(requestFile);
-      finish({ ok: false, state: "FAILED", error: `analysis_runtime job copy failed: ${error?.message || error}` });
-      log.end();
+      finish({ ok: false, state: "FAILED", error: `analysis_runtime job copy failed: ${error?.message || error}` });   // not an error: recorded -- finish() logs it and keeps it as the last result
       return;
     }
     try {
+      fs.mkdirSync(logDir, { recursive: true });
       child = spawnImpl(pythonExecutable, args, {
         cwd: projectRoot, windowsHide: true, stdio: ["pipe", "pipe", "pipe"],
         env: { ...env(), PYTHONUNBUFFERED: "1", STOCK_MONITOR_ANALYSIS_RUNTIME_EXE: binary },
       });
     } catch (error) {
       removeRequest(requestFile);
-      finish({ ok: false, state: "FAILED", error: `spawn failed: ${error?.message || error}` });
-      log.end();
+      finish({ ok: false, state: "FAILED", error: `could not start: ${error?.message || error}` });   // not an error: recorded -- finish() logs it and keeps it as the last result
       return;
     }
     current.pid = child.pid;
+    yieldToLive(child, `[TRAINING JOB] ${jobId}`, logger);
     // A job that already ended cannot take "start" (EPIPE): its exit reports the job, never an unhandled stream error.
     child.stdin?.on?.("error", (error) => logger.warn?.(`[TRAINING JOB] ${jobId}: its stdin failed (${error?.code || error?.message || error}); its exit reports the job`));
     void claimAndStart(child, { job_id: jobId, mode, trading_date: tradingDate || null });
-    const timeout = setTimeout(() => { timedOut = true; endChild(child, TRIGGERS.JOB_TIMEOUT); }, jobTimeoutMs);
-    timeout.unref?.();
     child.stdout?.on("data", (chunk) => { stdout = (stdout + chunk.toString()).slice(-RESULT_TAIL_CHARS); log.write(chunk); });
     child.stderr?.on("data", (chunk) => log.write(chunk));
-    child.once("error", (error) => { clearTimeout(timeout); removeRequest(requestFile); finish({ ok: false, state: "FAILED", error: `process error: ${error?.message || error}` }); log.end(); });
+    child.once("error", (error) => { removeRequest(requestFile); finish({ ok: false, state: "FAILED", error: `process error: ${error?.message || error}` }); });
     child.once("exit", (code) => {
-      clearTimeout(timeout);
       removeRequest(requestFile);
       const parsed = lastJsonLine(stdout);
       if (stopping) finish({ ok: false, state: "INTERRUPTED", error: "Health stopped the job" });
-      else if (timedOut) finish({ ok: false, state: "FAILED", error: `training job timed out after ${jobTimeoutMs} ms` });
+      else if (current?.stalled) finish({ ok: false, state: "TIMED_OUT", error: stalledText() });
       else finish(parsed && typeof parsed === "object" ? parsed : { ok: false, state: "FAILED", error: `job exited code=${code} without a result` });
-      log.end();
     });
   }
 
@@ -313,16 +381,23 @@ function createTrainingJobRunner({
 
   function endChild(target, trigger = TRIGGERS.STOP_GRACE_EXCEEDED) {
     endChildTree(target, remediation, { component: "training_job_runner", serviceId: "training_job", trigger,
-      reason: trigger === TRIGGERS.JOB_TIMEOUT ? `timed out after ${jobTimeoutMs} ms` : "Health is stopping" },
+      reason: trigger === TRIGGERS.JOB_TIMEOUT ? stalledText() : "Health is stopping" },
     { graceMs: killGraceMs, platform, execFileImpl, logger })
       .catch((error) => logger.error?.(`[TRAINING JOB] ending pid ${target?.pid} failed: ${error?.message || error}`));
   }
 
   function tick() {
-    if (stopping || child || verifying) return;
+    if (stopping || verifying || recording) return;
+    if (child) {
+      if (!current.stalled && progressStopped(current.job_id)) { current.stalled = true; endChild(child, TRIGGERS.JOB_TIMEOUT); }
+      return;
+    }
     const owner = readOwner();
     if (owner?.damaged) { ownerProblem(`the owner record ${ownerPath} is unreadable (${owner.damaged})`, owner); return; }
     if (owner && owner.instance !== instanceId && !checkForeignOwner(owner)) return;
+    if (now().getTime() < recordAgainAt) return;
+    const unrecorded = unrecordedEnd();
+    if (unrecorded) { recordEnd(unrecorded); return; }
     const request = pendingRequest();
     if (request) {
       start("manual", request.jobId, null, request.file);

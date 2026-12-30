@@ -9,6 +9,7 @@ const { app, BrowserWindow } = require("electron");
 const path = require("node:path");
 const fs = require("node:fs");
 const { pathToFileURL } = require("node:url");
+const { inAccountPage } = require("./support/account_page.cjs");
 const { makeTempDir } = require("./support/temp_dirs.cjs");
 
 app.disableHardwareAcceleration();
@@ -68,45 +69,19 @@ async function dataCenter(base, html) {
   };
 }
 
-async function accountDaily(base, html) {
-  const wait = (ms) => new Promise((r) => setTimeout(r, ms));
-  window.desktopAPI = { networkManifest: { routes: [["/api/", "app_api"]], services: { app_api: { url: "http://app.invalid" } } } };
-  window.fetch = async (input) => {
-    const url = new URL(String(input?.url || input));
-    const json = (body) => new Response(JSON.stringify(body), { status: 200, headers: { "Content-Type": "application/json" } });
-    if (url.pathname === "/api/sources") return json({ source_settings: { enabled_sources: [], sources: {} } });
-    await wait(80);
-    // The day's trades: read after the day opens, the block grows from 載入中 to them.
-    const trade = (id, time, action) => ({ trade_id: id, time, code: "4958", name: "臻鼎-KY", market: "台股", action, is_daytrade: true,
-      qty: 1000, avg_price: 488, gross_amount: 488000, fee: 195, tax: 0, fills: [] });
-    if (url.pathname.endsWith("/day")) return json({ ok: true, trades: [trade("a", "13:03:31", "買進"), trade("b", "10:49:04", "賣出")], pairs: [] });
-    return json({ ok: true, items: [] });
-  };
-  document.querySelector("main").innerHTML = html;
-  (await import(`${base}js/core/page_frame.js`)).hydratePageFrames(document);
-  document.querySelector(".page-frame-main").style.height = "900px";
-  document.querySelectorAll(".page-frame-view[data-account-view-panel]").forEach((panel) => {
-    const on = panel.dataset.accountViewPanel === "daily";
-    panel.hidden = !on;
-    panel.classList.toggle("active", on);
-  });
-  const { installStandardDataGridSystem } = await import(`${base}js/core/data_grid.js`);
-  installStandardDataGridSystem(document.querySelector("main"));
-  const { account } = await import(`${base}js/features/account/account_state.js`);
-  const { renderDailyStats } = await import(`${base}js/features/account/daily_pairs_view.js`);
-  account.mode = "actual"; account.market = "台股"; account.currentView = "daily";
-  const day = (date, v) => ({ date, settlement: v, today_realized: v, normal_profit: 0, daytrade_profit: v, normal_trade_diff: 0, long_profit: 0, short_profit: v });
-  const analytics = { available: true, daily_stats: [day("2026-11-02", 2371), day("2026-10-30", -500)] };
-  account.dashboard = { analytics: { 台股: analytics } };
-  renderDailyStats(analytics);
-  await wait(200);
+// 帳務中心's own page (support/account_page.cjs); the day's trades arrive after the day opens.
+async function accountDaily({ open, show, act, rows, wait }) {
   __TRACER__
-  const row = (date) => document.querySelector(`tr[data-daily-date="${date}"]`);
-  const first = await trace(() => row("2026-11-02").click(), () => row("2026-10-30"), 700);
+  await open();
+  await show("daily");
+  await act("mode", "table");
+  const slow = window.fetch;
+  window.fetch = async (...args) => { await wait(80); return slow(...args); };
+  const first = await trace(() => rows()[1].click(), () => rows()[2], 700);
   return {
     "帳務 每日明細 day opens": first,
-    "帳務 每日明細 day closes": await trace(() => row("2026-11-02").click(), () => row("2026-10-30"), 450),
-    "帳務 每日明細 day opens again": await trace(() => row("2026-11-02").click(), () => row("2026-10-30"), 520),
+    "帳務 每日明細 day closes": await trace(() => rows()[1].click(), () => rows()[2], 450),
+    "帳務 每日明細 day opens again": await trace(() => rows()[1].click(), () => rows()[2], 520),
   };
 }
 
@@ -115,17 +90,21 @@ app.whenReady().then(async () => {
   const renderer = path.join(__dirname, "..", "ui", "renderer");
   const base = pathToFileURL(renderer + path.sep).href;
   const read = (name) => fs.readFileSync(path.join(renderer, "pages", name), "utf8");
-  const run = async (scenario, html) => {
+  const traced = (scenario) => scenario.toString().replace("__TRACER__", tracer);
+  const open = () => {
     const win = new BrowserWindow({ show: false, width: 1300, height: 1000, webPreferences: { sandbox: false, offscreen: true, backgroundThrottling: false } });
     win.webContents.setFrameRate(60);
+    return win;
+  };
+  const dataCenterTraces = async () => {
+    const win = open();
     await win.loadURL(pathToFileURL(path.join(__dirname, "fixtures", "renderer_ui_geometry.html")).href);
-    const source = scenario.toString().replace("__TRACER__", tracer);
-    const traces = await win.webContents.executeJavaScript(`(${source})(${JSON.stringify(base)}, ${JSON.stringify(html)})`);
+    const traces = await win.webContents.executeJavaScript(`(${traced(dataCenter)})(${JSON.stringify(base)}, ${JSON.stringify(read("data_center.html"))})`);
     win.destroy();
     return traces;
   };
   try {
-    const traces = { ...(await run(dataCenter, read("data_center.html"))), ...(await run(accountDaily, read("account.html"))) };
+    const traces = { ...(await dataCenterTraces()), ...(await inAccountPage(open(), traced(accountDaily))) };
     for (const [name, tops] of Object.entries(traces)) {
       const moves = tops.slice(1).map((top, i) => top - tops[i]).filter((step) => step !== 0);
       if (!moves.length) return fail(`${name}: the row under it never moved (${tops.join(" ")})`);

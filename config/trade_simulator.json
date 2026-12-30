@@ -1,0 +1,7 @@
+{
+  "schema": "trade-simulator-v1",
+  "note": "Read by Health (health/trade_simulator_job_runner.js: when to start the day check) and by the check itself (service/trade_simulator/job.py: when to stop taking further days; day_file.py: day_format). day_format: the version of the day files the check writes and the page's engine reads, not a preference -- raised with the code that changes them, and every kept day is then made again. Inside quiet (Asia/Taipei, the TW stock day session with its open and close) no day is made. recheck_minutes: how long after a check that left days for later (a US date not stored yet, days left at quiet) the next one runs; otherwise one runs when the STK day session is settled.",
+  "day_format": 3,
+  "quiet": { "from": "08:30", "to": "13:45" },
+  "recheck_minutes": 60
+}

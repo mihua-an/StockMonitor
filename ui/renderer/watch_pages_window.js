@@ -5,7 +5,7 @@ import { apiGet, apiJsonPost } from "./js/core/api.js";
 import { inFlight, runSingleFlight, userFacingMessage } from "./js/core/user_action.js";
 import { escapeHtml as esc } from "./js/core/utility.js";
 import { morphInto } from "./js/core/dom_morph.js";
-import { showToast, syncSegmented } from "./js/core/settings_ui.js";
+import { chooseSegment, showToast } from "./js/core/settings_ui.js";
 import { createExpandMotion } from "./js/core/expand_motion.js";
 import { enableRowUnitScroll } from "./js/core/row_snap.js";
 import { DiscreteRowScrollbarController } from "./js/core/discrete_row_scrollbar.js";
@@ -16,7 +16,7 @@ import {
 import { createWatchPageSearch } from "./js/features/watch_pages/watch_page_search.js";
 import { opsBatch } from "./js/features/watch_pages/watch_page_ops.js";
 import {
-  changed, createDraft, draftOpsOf, keyOf, laneOf, rebase, rows, setFuturesOn, setSpot, spotOn, toggleMonth,
+  changed, createDraft, draftOpsOf, keyOf, laneOf, rebase, rows, setFuturesOn, setSpot, spotLabel, spotOn, toggleMonth,
 } from "./js/features/subscriptions/subscription_draft.js";
 
 // The 商品頁設定 window: the product pages (left), the page's products with their 低價／高價 and 期貨／現貨
@@ -93,7 +93,7 @@ function rowFor(source, code) {
   const indexFuture = source === "shioaji" ? indexFutureOf(code) : null;
   return {
     source, market, code, name: "", pages: [], owners: ["watchlist"], listed: false, locked: false,
-    trade: true, orderbook: source === "shioaji",
+    trade: true, orderbook: true,
     ...(listed ? { futures: { on: false, trade: true, orderbook: true, months: [], category, name: listed.name, months_listed: listed.months } } : {}),
     ...(indexFuture ? { index_futures: { months: [], months_listed: indexFuture.months } } : {}),
   };
@@ -155,8 +155,7 @@ let itemsScroll = null;
 let searchScroll = null;
 
 function render() {
-  document.querySelectorAll("[data-watch-source]").forEach((button) => button.classList.toggle("is-active", button.dataset.watchSource === editorSource));
-  syncSegmented($("watchSourceSeg"));
+  chooseSegment($("watchSourceSeg"), (button) => button.dataset.watchSource === editorSource);
   $("futuMarketRow").hidden = editorSource !== "futu";
   $("futuMarketFilter").value = futuMarketFilter;
   const page = current();
@@ -184,7 +183,7 @@ function renderNameHead() {
   const page = current();
   morphInto($("watchPageNameHead"), editing?.kind === "name" && page
     ? `<input class="watch-name-input" data-edit-input="name" maxlength="24" value="${esc(page.name)}" aria-label="商品頁名稱" />`
-    : `<span class="watch-col-page-name" data-edit-name>${esc(page?.name || "—")}</span>`
+    : `<span class="watch-col-page-name" data-edit-name>${esc(page?.name || "--")}</span>`
       + `<button type="button" class="settings-icon-btn" data-edit-name aria-label="更名"${page ? "" : " disabled"}>✎</button>`
       + `<span class="watch-col-count">${page ? `${page.items.length} 檔` : ""}</span>`);
   focusEditor();
@@ -216,8 +215,8 @@ function itemRow(item, index, page) {
     + alertCell(item, "lower_alert") + alertCell(item, "upper_alert")
     // 期貨: only a Shioaji stock with 個股期貨; on subscribes the near month and opens the months under the row.
     + (fut && !indexFuture ? pill(`data-key="${esc(key)}" data-futures="on"`, fut.on, "期貨", true) : `<span></span>`)
-    // 現貨 (訂閱 on an index future): 明細 and 五檔 as one switch.
-    + `<button type="button" class="settings-pill watch-cell-pill${spotOn(lane) ? " is-active" : ""}" data-key="${esc(key)}" data-spot aria-pressed="${spotOn(lane)}"${lock}>${indexFuture ? "訂閱" : "現貨"}</button>`
+    // 明細 and 五檔 as one switch, named by spotLabel.
+    + `<button type="button" class="settings-pill watch-cell-pill${spotOn(lane) ? " is-active" : ""}" data-key="${esc(key)}" data-spot aria-pressed="${spotOn(lane)}"${lock}>${spotLabel(row)}</button>`
     + `<button type="button" class="settings-icon-btn is-danger" data-remove-index="${index}" aria-label="從這個商品頁刪除">✕</button></div>`;
   if (fut && (fut.on || motion.closing(key))) {
     const months = fut.months_listed || [];
@@ -233,9 +232,10 @@ function itemRow(item, index, page) {
 
 function renderItems() {
   const page = current();
+  const futu = editorSource === "futu";   // no 期貨, and its switch is 訂閱
   const head = `<div class="watch-row watch-row-head" data-morph-key="head"><span></span><span class="watch-cell">代號</span><span class="watch-cell">名稱</span>`
     + `<span class="watch-cell watch-cell-num">低價</span><span class="watch-cell watch-cell-num watch-cell-high">高價</span>`
-    + `<span class="watch-cell watch-cell-center">期貨</span><span class="watch-cell watch-cell-center">現貨</span><span></span></div>`;
+    + `<span class="watch-cell watch-cell-center">${futu ? "" : "期貨"}</span><span class="watch-cell watch-cell-center">${futu ? "訂閱" : "現貨"}</span><span></span></div>`;
   const items = page?.items || [];
   morphInto($("watchPageItems"), items.length && draft
     ? head + items.map((item, index) => itemRow(item, index, page)).join("")

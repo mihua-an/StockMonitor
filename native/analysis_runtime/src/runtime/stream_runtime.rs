@@ -39,6 +39,8 @@ pub(crate) fn pump_signals(publisher: &mut WsClient, shared: &Shared, local: &mu
         let _ = out.expires_at_ns;
         let now = now_ns();
         if let Some(item) = local.signals.accept(&out.value, view.as_ref(), &stream_id, now) {
+            let slot = signals::prediction_key(out.value["horizon_minutes"].as_u64().unwrap_or(0), out.value["direction"].as_str().unwrap_or(""));
+            shared.predictions.lock().unwrap().take(&out.value, &slot);
             items.push(item);
         }
     }
@@ -170,10 +172,13 @@ pub(crate) fn rules_stamp(root: Option<&Path>) -> Option<(Option<u64>, Option<u6
 }
 
 /// Archive the event records of an `events` projection item: every revision the file does not hold yet (a revoke is
-/// a new revision); readers keep the newest revision per event_id. Never allowed to stop live publication.
-pub(crate) fn archive_events(shared: &Shared, item: &Value) {
-    let Some(events) = item["data"]["events"].as_array() else { return };
-    shared.archive.lock().unwrap().append(events.iter());
+/// a new revision); readers keep the newest revision per event_id. Never allowed to stop live publication. A record
+/// rebuilt without the model gets back what the archive says the model said of it, before it is archived and published.
+pub(crate) fn archive_events(shared: &Shared, item: &mut Value) {
+    let Some(events) = item["data"]["events"].as_array_mut() else { return };
+    let mut archive = shared.archive.lock().unwrap();
+    events.iter_mut().for_each(|event| archive.recall(event));
+    archive.append(events.iter());
 }
 
 /// Every event record B holds (each instrument keeps its newest EVENT_CAPACITY), as the archive writes it.
@@ -181,8 +186,9 @@ pub(crate) fn held_events(engine: &engine::Engine) -> Vec<Value> {
     engine.instruments.values().flat_map(|inst| inst.events.records.values()).map(events::EventRecord::wire).collect()
 }
 
-/// Retry and fsync the archive; when a write had to be dropped, write back everything B still holds.
+/// Write the minute's predictions; retry and fsync the archive; when a write had to be dropped, write back everything B still holds.
 pub(crate) fn archive_tick(shared: &Shared, local: &Local) {
+    shared.predictions.lock().unwrap().flush();
     let mut archive = shared.archive.lock().unwrap();
     archive.tick();
     if archive.resync_wanted {
@@ -252,9 +258,9 @@ pub(crate) fn publish(client: &mut WsClient, shared: &Shared, local: &mut Local,
     // What the WAL rebuilds is archived; an unlisted stock's rule events are published, never archived
     // (engine::LiveOverlay). A stored fold the overlay shows in its place is archived, never published.
     let mut batches = Vec::new();
-    for collected in local.engine.collect(full, watermark, caught_up.then_some(&local.signals)) {
+    for mut collected in local.engine.collect(full, watermark, caught_up.then_some(&local.signals)) {
         if collected.stored {
-            for (_, item) in collected.items.iter().filter(|(block, _)| *block == BlockKind::Events) {
+            for (_, item) in collected.items.iter_mut().filter(|(block, _)| *block == BlockKind::Events) {
                 archive_events(shared, item);
             }
         }
@@ -547,6 +553,7 @@ pub(crate) fn check_rules(shared: &Shared, local: &mut Local, args: &StreamArgs,
     shared.counters.rebuilds.fetch_add(1, Ordering::Relaxed);
     let reason = format!("flow rules changed ({old_rules} -> {}): rebuilding the day under the new version", set.version_label());
     reset(shared, local, "analysis.rules_rebuild", "flow_rules_changed", &reason, Some(from));
+    local.features.set_rules(set.clone());
     local.engine.set_rules(set);
     resubscribe_after_reset(client, local, "flow rules changed", from, "resubscribe after rule change")?;
     Ok(true)

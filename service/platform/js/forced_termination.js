@@ -32,6 +32,22 @@ function childExited(child) {
   return !child || (child.exitCode !== null && child.exitCode !== undefined) || Boolean(child.signalCode);
 }
 
+// Follows a child a host spawned to its end: `onEnd({ code, signal, error, at })` when it exits, and when it never
+// started. A failed spawn (missing executable, bad cwd) emits "error", never "exit": unhandled it is an uncaught
+// exception, and exitCode stays null, so the start loop reads child.spawnError. Any end but exit code 0 is logged.
+function watchChildEnd(child, { label, logger = console, onEnd }) {
+  const at = () => new Date().toISOString();
+  child.once("error", (error) => {
+    child.spawnError = error;
+    logger.error(`${label} could not be started: ${error?.message || error}`);
+    onEnd({ code: null, signal: null, error: String(error?.message || error), at: at() });
+  });
+  child.once("exit", (code, signal) => {
+    if (code !== 0) logger.error(`${label} pid=${child.pid ?? "?"} exited code=${code}${signal ? ` signal=${signal}` : ""}`);
+    onEnd({ code, signal: signal || null, error: null, at: at() });
+  });
+}
+
 // Resolves true at the child's exit, false after `timeoutMs` (its listener removed).
 function waitChildExit(child, timeoutMs) {
   if (childExited(child)) return Promise.resolve(true);
@@ -126,5 +142,5 @@ async function killChildAndRecord(child, remediation, fields, { waitMs = 5000 } 
   return exited;
 }
 
-module.exports = { TRIGGERS, recordForcedTermination, terminateProcessTree, killChildAndRecord, childExited, waitChildExit,
+module.exports = { TRIGGERS, recordForcedTermination, terminateProcessTree, killChildAndRecord, childExited, watchChildEnd, waitChildExit,
   forceEndChild, endChildTree };

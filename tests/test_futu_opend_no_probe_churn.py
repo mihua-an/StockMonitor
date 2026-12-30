@@ -5,29 +5,10 @@ after ~44k of them; KeepAlive then failed, the context was lost and no reconnect
 """
 from __future__ import annotations
 
-from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 from service.market.futu import opend_lifecycle as futu
-from service.market.futu.service import FutuMarketService
-
-
-def futu_service(tmp_path, monkeypatch):
-    monkeypatch.setenv("FUTU_SECURITY_MASTER_FILE", str(tmp_path / "security.csv"))
-    svc = FutuMarketService(tmp_path / "futu.db", event_sink=MagicMock())
-    svc._opend.context_generation = 42
-    svc.advance_context_generation = lambda value: value
-    svc._opend.sdk = SimpleNamespace(RET_OK=0, SubType=SimpleNamespace(
-        QUOTE="QUOTE", RT_DATA="RT_DATA", TICKER="TICKER", ORDER_BOOK="ORDER_BOOK"))
-    svc._opend.sdk.OpenQuoteContext = lambda **kwargs: context_holder["context"]
-    monkeypatch.setattr(svc.opend_lifecycle, "load_sdk", lambda: svc._opend.sdk)
-    monkeypatch.setattr(svc.opend_lifecycle, "install_push_handlers", lambda context: None)
-    monkeypatch.setattr(svc.opend_lifecycle, "run_operation", lambda name, step: True)
-    svc.poll_seconds = 0.0
-    return svc
-
-
-context_holder: dict = {}
+from tests.support.futu_service import context_holder, futu_service
 
 
 def test_connected_cycles_open_no_probe_connections(tmp_path, monkeypatch):
@@ -49,6 +30,29 @@ def test_connected_cycles_open_no_probe_connections(tmp_path, monkeypatch):
     svc.opend_lifecycle.run()
     assert len(cycles) >= 50
     assert len(probes) == 1   # the one check before opening the context, none per cycle
+
+
+def test_an_opend_not_up_at_the_start_is_recorded_once_and_ends_when_it_answers(tmp_path, monkeypatch, caplog):
+    # 11-17 to 11-20 the provider ran 2.3 days without OpenD and wrote no line anywhere.
+    svc = futu_service(tmp_path, monkeypatch)
+    context = MagicMock()
+    context.status = "READY"
+    context_holder["context"] = context
+    recovery = MagicMock()
+    recovery.open = False
+    recovery.failed.side_effect = lambda *args, **kwargs: setattr(recovery, "open", True)
+    recovery.finish.side_effect = lambda *args, **kwargs: recovery.open and not setattr(recovery, "open", False)
+    monkeypatch.setattr(futu, "Recovery", lambda **kwargs: recovery)
+    answers = iter([False, False, True])
+    monkeypatch.setattr(futu, "_opend_port_reachable", lambda *args, **kwargs: next(answers))
+    monkeypatch.setattr(svc._stop, "wait", lambda timeout=None: False)
+    monkeypatch.setattr(svc._wake, "wait", lambda timeout=None: svc._stop.set())
+    with caplog.at_level("WARNING"):
+        svc.opend_lifecycle.run()
+    assert [call.args[0] for call in recovery.failed.call_args_list] == ["opend_not_up_at_start"] * 2
+    assert recovery.finish.call_args_list[0].args == ("succeeded",)
+    lines = [r.getMessage() for r in caplog.records if "OpenD" in r.getMessage()]
+    assert len(lines) == 2 and "not connected since this provider started" in lines[0] and "answers again" in lines[1], lines
 
 
 def test_context_that_left_ready_is_treated_as_lost(tmp_path, monkeypatch):

@@ -13,16 +13,14 @@
 .trend-chart-stage {
   position: relative;
   flex: 1;
-  min-height: 0;
+  min-height: 120px;
   background:
     linear-gradient(to right, var(--pane-border) 1px, transparent 1px),
     linear-gradient(to bottom, var(--pane-border) 1px, transparent 1px);
   background-size: 80px 48px;
 }
 
-/* Configurable trend tabs reuse one canvas, but detached/custom layouts may
- * create it without the legacy id. Keep the same bounded sizing contract. */
-.trend-chart [data-role="trend-canvas"] {
+.trend-chart-stage > [data-role="trend-canvas"] {
   display: block;
   width: 100%;
   height: 100%;
@@ -186,11 +184,6 @@
   transform: translate(calc(-100% - 4px), -50%);
 }
 
-.trend-area {
-  flex:1;
-  min-height:120px;
-}
-
 .trend-info-lines {
   padding-top: 2px;
 }
@@ -204,20 +197,9 @@
   right: 7px;
 }
 
-/* Moomoo A panels now reuse the canonical Taiwan renderers.  No standalone
- * grey status strip is kept between the outer A tab and the actual data. */
+/* The Futu 個股走勢 is its pane's one child: it fills it. */
 .trend-variant-us-stock {
-  height:100%;
-  min-height:0;
-  display:flex;
-  flex-direction:column;
-  overflow:hidden;
-}
-
-.trend-variant-us-stock .trend-chart-stage {
-  position:relative;
-  flex:1 1 auto;
-  min-height:120px;
+  height: 100%;
 }
 
 .trend-us-info {
@@ -227,12 +209,7 @@
 /* ===== Realtime layout + trade-only details ===== */
 .technical-analysis {
   min-width: 0;
-  min-height: 0;
   height: 100%;
-  overflow: hidden;
-  display: flex;
-  flex-direction: column;
-  background: var(--surface-panel);
 }
 
 /* Workspace always reserves all six slots. Adding a symbol therefore fills a
@@ -308,10 +285,6 @@
 .technical-analysis .trend-chart-stage > [data-role="txf-session-control"],
 .technical-analysis [data-role="trend-control-row"] {
   display: none;
-}
-
-.technical-analysis .trend-chart-stage {
-  position: relative;
 }
 
 .technical-analysis-canvas {
@@ -390,6 +363,15 @@
   display: none;
 }
 
+/* 個股走勢's timeframes (features/realtime/trend_timeframes.js), between the header's name and price. The box takes the
+ * room between the two; its picker opens over the price (expand-picker.css .expand-picker-start). */
+.trend-timeframes {
+  position: relative;
+  flex: 1 1 52px;
+  min-width: 52px;
+  height: 24px;
+}
+
 /* The trend controls (盤中事件 + 疊圖, or the session buttons), never on top of the chart. data-placement says where
  * they sit (trend_chart_component.js _placeControlRow): "header" -- 期貨走勢's header, between name and price; "tabs"
  * -- the slot's tab bar; "row" -- their own band between the header and the chart. */
@@ -398,6 +380,11 @@
   display: flex;
   align-items: center;
   gap: 6px;
+}
+
+/* The line chart's controls, while candles are drawn in its place. */
+.trend-control-row[data-chart="candles"] {
+  display: none;
 }
 
 .trend-control-row[data-placement="row"] {
@@ -448,12 +435,6 @@
 
 /* The three rows under the chart: 預測 (one line of four), 個股資訊 (two lines of four), 上漲下跌家數. Both rows keep
  * .trend-stock-metrics: the 漲停 / 跌停 chips and the prediction colours are styled through it. */
-
-.trend-chart-stage > [data-role="trend-canvas"] {
-  display: block;
-  width: 100%;
-  height: 100%;
-}
 
 /* The 盤中事件 switch's track and thumb: grey and left when off, sky-blue and right when on. */
 :is(.trend-chart-stage, .trend-control-row) > .trend-event-marker-toggle .trend-event-marker-toggle-label {
@@ -540,6 +521,9 @@
   color: var(--slate-100);
 }
 
+/* 漲停 / 跌停: a price in the info row, a count in the breadth row. */
+.trend-market-metrics b.metric-breadth-limit-up,
+.trend-market-metrics b.metric-breadth-limit-down,
 .trend-stock-metrics b.metric-limit-up,
 .trend-stock-metrics b.metric-limit-down {
   padding: 0 5px;
@@ -548,12 +532,24 @@
   font-weight: 700;
 }
 
+.trend-market-metrics b.metric-breadth-limit-up,
 .trend-stock-metrics b.metric-limit-up {
   background: var(--limit-up-bg);
 }
 
+.trend-market-metrics b.metric-breadth-limit-down,
 .trend-stock-metrics b.metric-limit-down {
   background: var(--limit-down-bg);
+}
+
+/* 個股走勢 predictions: the row's name 波動, then its four cells. */
+.trend-info-row.trend-prediction-info {
+  grid-template-columns: auto repeat(4, minmax(0, 1fr));
+  column-gap: 6px;
+}
+
+.trend-prediction-info > div {
+  gap: 3px;
 }
 
 /* 期貨走勢 / 加權走勢: three facts a line (no 漲停 / 跌停). */
@@ -605,20 +601,6 @@
   color: var(--price-flat-color);
 }
 
-.trend-market-metrics b.metric-breadth-limit-up,
-.trend-market-metrics b.metric-breadth-limit-down {
-  padding: 0 5px;
-  border-radius: 4px;
-  color: var(--white);
-}
-
-.trend-market-metrics b.metric-breadth-limit-up {
-  background: var(--limit-up-bg);
-}
-
-.trend-market-metrics b.metric-breadth-limit-down {
-  background: var(--limit-down-bg);
-}
 /* ===== 歷史回放's surface (replayTrendShell): the loading veil ===== */
 /* The chart keeps its surface while its history loads; a non-blocking veil says so. */
 .trend-loading {

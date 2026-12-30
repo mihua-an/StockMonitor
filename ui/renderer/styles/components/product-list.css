@@ -371,7 +371,8 @@
   margin-left: 8px;
   font-size: 12px;
   color: var(--status-error);
-  white-space: nowrap;
+  line-height: 1.25;
+  min-width: 0;
 }
 
 /* Each product row paints on its own (a positioned row is its own paint layer): a quote changing one row re-records

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from collections import OrderedDict
+from datetime import date
 from threading import RLock
 import time
 from typing import Any, Callable
@@ -10,7 +11,7 @@ import pandas as pd
 
 from service.market.history.repository_contract import MarketHistoryRepository
 from service.market.history.historical_store import ORDERBOOK_LANE
-from service.market.history.index_day import day_reference_price, index_day
+from service.market.history.index_day import day_reference_price, index_day, stored_day
 from service.market.history.technical_history import TechnicalHistoryReader, valid_code, valid_scope
 from service.platform.model_storage_layout import process_kbar_root
 from service.market.shared.market_value_policy import resolve_market_move
@@ -43,10 +44,13 @@ class HistoryReplayService:
         *,
         code_provider: Callable[[], list[str]] | None = None,
         metadata_provider: Callable[[str], Any | None] | None = None,
+        previous_trading_day: Callable[[date], date] | None = None,
     ) -> None:
         self.repository_provider = repository_provider
         self.code_provider = code_provider
         self.metadata_provider = metadata_provider
+        # The market calendar's answer, handed in: market.lifecycle imports this package, so it is not imported here.
+        self.previous_trading_day = previous_trading_day
         self._stock_summaries: dict[tuple[str, str], dict[str, Any]] = {}
         # date -> (store fingerprint, rows), most recently used last, at most LIST_CACHE_DATES dates (unbounded, these
         # would grow with every date viewed and outlive a later materialization of the date).
@@ -129,6 +133,23 @@ class HistoryReplayService:
             "market": {"code": "TAIEX", "name": "加權", "reason": "", **index_day(repo, date_text, "TAIEX")},
             "industry": {**industry, **(index_day(repo, date_text, index["code"]) if index else {"points": [], "prev_close": None})},
         }
+
+    def get_day_path(self, date_text: str, code: str) -> dict[str, Any]:
+        """One 台股 stock's price through one day (帳務 最賺／最賠): minute points and the 昨收, from the materialized
+        session, else from the K-bar store. No points: this machine holds neither (the renderer may ask for that day's
+        bars, /api/history/kline/older, and read again)."""
+        date_text, code = self._date(date_text), str(code or "").strip().upper()
+        if not valid_code(code):
+            raise ValueError("invalid code")
+        repo = self.repository_provider()
+        day = stored_day(repo, "STK", date_text, code) if repo is not None else {"points": [], "prev_close": None}
+        if not day["points"]:
+            if self.previous_trading_day is None:
+                raise RuntimeError("previous_trading_day is not wired")
+            previous = self.previous_trading_day(date.fromisoformat(date_text))
+            bars = self._technical().day_closes("STK", "DAY", code, date_text, previous.isoformat())
+            day = {"points": bars["points"], "prev_close": day["prev_close"] or bars["prev_close"]}
+        return {"date": date_text, "code": code, **day}
 
     def _technical(self) -> TechnicalHistoryReader:
         with self._lock:

@@ -43,6 +43,7 @@ def test_the_fill_job_reads_the_store_with_its_fills_and_settles_from_its_result
     ledger.tick()
     fill = ledger._records[key.key_id]["fill"]
     assert (fill["state"], fill["completeness"]) == ("done", {"complete": 0, "repaired": 1, "gap_detected": 1})
+    assert [c["completeness"] for c in ledger.status(key)["result"]["codes"]] == ["repaired", "gap_detected"], "the session's result is the fill's"
     assert not (tmp_path / "done" / f"{job_id}.json").exists(), "its result was consumed"
 
 

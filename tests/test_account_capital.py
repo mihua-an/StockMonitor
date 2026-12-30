@@ -135,6 +135,16 @@ def test_buying_back_a_short_takes_no_limit(tmp_path):
     _trade(ledger, "B3", "2026-10-16", "買進", "1000@110", time="10:00")
 
 
+def test_a_day_trade_leaves_the_odd_lot_held_from_before_sellable(tmp_path):
+    ledger = _paper(tmp_path)
+    _trade(ledger, "B1", "2026-10-15", "買進", "500@100")
+    _trade(ledger, "B2", "2026-10-16", "買進", "1000@100")
+    _trade(ledger, "S1", "2026-10-16", "賣出", "1000@101", time="10:00")       # the day's own 整股
+    _trade(ledger, "S2", "2026-10-16", "賣出", "500@101", time="11:00")        # what was held before the day
+    with pytest.raises(ActualAccountError, match="零股不能當日沖銷"):
+        _trade(ledger, "S3", "2026-10-16", "賣出", "1@101", time="12:00")
+
+
 def test_edits_and_deletes_are_checked_against_the_trades_after_them(tmp_path):
     ledger = _paper(tmp_path)
     _trade(ledger, "B1", "2026-10-15", "買進", "500@100")

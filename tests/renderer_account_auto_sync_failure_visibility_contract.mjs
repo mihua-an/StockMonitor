@@ -79,7 +79,7 @@ function makeHarness({ syncResult, dashboardResult = { ok: true, positions: [], 
   assert.equal(h.alertCalls.length, 0, "a failed auto-sync never blocks the page with an alert");
   assert.equal(h.shown()?.error, true, "a failed auto-sync shows as an error on the notice line");
   assert.match(h.shown().text, /自動同步失敗/);
-  assert.doesNotMatch(h.shown().text, /GAS unreachable/);
+  assert.match(h.shown().text, /原因：GAS unreachable/, "and the notice says why");
   assert.ok(h.errorCalls.length >= 1, "the failure is recorded");
   assert.equal(h.warnCalls.length, 1, "the existing console.warn diagnostic must still fire too");
   assert.match(String(h.warnCalls[0]), /GAS unreachable/, "technical detail must remain in diagnostics");
@@ -93,7 +93,7 @@ function makeHarness({ syncResult, dashboardResult = { ok: true, positions: [], 
   await until(() => h.shown()?.error, "the failed sync on the notice line");
   assert.equal(h.alertCalls.length, 0);
   assert.match(h.shown()?.text || "", /自動同步失敗/);
-  assert.doesNotMatch(h.shown().text, /network down/);
+  assert.match(h.shown().text, /原因：network down/, "and the notice says why");
   assert.match(String(h.warnCalls[0]), /network down/);
 }
 

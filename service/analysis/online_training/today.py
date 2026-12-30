@@ -4,7 +4,8 @@ Read only from what is on disk (the committed STK partitions' date totals, the s
 training state and schedule ledgers) and the clock -- the same facts the job itself decides on (job.py). Nothing here
 starts, waits on or predicts a run: Health starts it when the session owner publishes the day materialized
 (health/training_job_runner.js), so the only start time known in advance is a failed attempt's retry
-(schedule.json `next_due_at`).
+(schedule.json `next_due_at`). A trading date whose training has not succeeded is still that after midnight: until the
+next trading day's session, its retry or its end (``GAVE_UP``) is the phase, not the holiday or the wait for the open.
 """
 from __future__ import annotations
 
@@ -39,7 +40,7 @@ def date_data(historical_root: Path, day: str) -> dict[str, Any]:
 
 
 def training_today(now: datetime, *, schedule: dict[str, Any], window_days: int, state: dict[str, Any], job: dict[str, Any] | None,
-                   running: bool, available: list[str], window: tuple[list[str], list[str]], materialized: tuple[bool, str],
+                   running: bool, available: list[str], window: tuple[list[str], list[str]], materialized_of: Callable[[str], tuple[bool, str]],
                    is_trading: Callable[[date], bool], data_of: Callable[[str], dict[str, Any]],
                    session_span: tuple[int, int]) -> dict[str, Any]:
     """`now` is Taipei time. `session_span`: the stock day session's first and last trading minute of today
@@ -49,29 +50,42 @@ def training_today(now: datetime, *, schedule: dict[str, Any], window_days: int,
     today_text = today.isoformat()
     trading = bool(is_trading(today))
     trained_today = state.get("last_trained_trading_date") == today_text
-    ready, ready_reason = materialized if trading else (False, "")
-    # A failed attempt for today is retried at the time the job recorded; nothing else is scheduled ahead.
+    ready, ready_reason = materialized_of(today_text) if trading else (False, "")
+    # The newest trading date an automatic attempt did not train, how that attempt ended, and when the job recorded the
+    # next one due; nothing else is scheduled ahead. Health retries only the date the session owner last published
+    # materialized (training_job_runner.js).
+    attempted = str(schedule.get("trading_date") or "")
+    last = schedule.get("last_result") or {}
+    unfinished = None
+    if attempted > str(state.get("last_trained_trading_date") or "") and schedule.get("state") in ("WAITING", "GAVE_UP") \
+            and last.get("state") != "NOT_READY":
+        unfinished = {"trading_date": attempted, "state": last.get("state"), "reason": last.get("reason"),
+                      "gave_up": schedule["state"] == "GAVE_UP", "attempts": schedule.get("attempts")}
     retry_at = None
-    if schedule.get("trading_date") == today_text and schedule.get("state") == "WAITING" and schedule.get("next_due_at"):
+    if unfinished and schedule.get("next_due_at") and materialized_of(attempted)[0]:
         try:
             retry_at = datetime.fromisoformat(str(schedule["next_due_at"])).astimezone(now.tzinfo)
         except ValueError as exc:
             record_failure(_failure_log, "parsing the training retry time", exc)
 
+    minute = now.hour * 60 + now.minute
+    of_today = unfinished is not None and attempted == today_text
+    # An earlier date's is shown until today's session opens, today's from its close on.
+    standing = unfinished is not None and (of_today or not trading or minute < session_span[0])
     if running:
         phase = "TRAINING"
+    elif standing and unfinished["gave_up"]:
+        phase = "GAVE_UP"
+    elif standing and retry_at is not None:
+        phase = "RETRY_WAIT"
     elif not trading:
         phase = "HOLIDAY"
     elif trained_today:
         phase = "TRAINED"
-    elif now.hour * 60 + now.minute < session_span[0]:
+    elif minute < session_span[0]:
         phase = "BEFORE_OPEN"
-    elif now.hour * 60 + now.minute <= session_span[1]:
+    elif minute <= session_span[1]:
         phase = "IN_SESSION"
-    elif retry_at is not None and ready:
-        # Health retries only a day the session owner published materialized (training_job_runner.js), so a due
-        # time alone is not a retry.
-        phase = "RETRY_WAIT"
     elif not ready:
         phase = "WAITING_SEAL"
     else:
@@ -92,6 +106,9 @@ def training_today(now: datetime, *, schedule: dict[str, Any], window_days: int,
         "materialized_reason": ready_reason,
         "trained_today": trained_today,
         "last_finished_at": (job or {}).get("finished_at") if (job or {}).get("state") == "SUCCEEDED" else (state.get("last_success") or {}).get("finished_at"),
+        # The trading date whose automatic training has not succeeded: how its last attempt ended (TIMED_OUT, FAILED,
+        # INTERRUPTED) and whether it is tried again.
+        "unfinished": unfinished,
         "next_run_at": next_run.isoformat(timespec="seconds") if next_run else None,
         "seconds_until_next_run": max(0, int((next_run - now).total_seconds())) if next_run else None,
         "window": {

@@ -7,14 +7,10 @@
 // overwritten. Only the Taiwan stock rule (source shioaji, market STK) is edited; the domain's other rules are saved
 // as they are.
 
-import { apiGet } from "../core/api.js";
 import { morphInto } from "../core/dom_morph.js";
-import { inFlight, runSingleFlight } from "../core/user_action.js";
 import { $, escapeHtml } from "../core/utility.js";
-import { setNote, showToast } from "../core/settings_ui.js";
-import { saveVersionedSetting } from "../core/settings_write.js";
+import { createVersionedSection } from "../core/settings_write.js";
 
-const PATH = "/api/config/flow_rules";
 const WAN = 10000;
 const LOT = 1000;
 // The reference prices the preview shows: from a penny stock to a 萬元股.
@@ -22,16 +18,15 @@ export const PREVIEW_PRICES = [5, 10, 20, 30, 50, 70, 100, 200, 500, 1000, 2250,
 // An attack's member is a print of at least this share of the cutoff (member_min_fraction).
 export const MEMBER_CHOICES = [0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9, 1];
 
-let generation = 0;
-let config = null;   // GET /api/config/flow_rules
-
-function recordFailure(operation, target, detail) {
-  console.warn(`[settings/large order: ${operation} ${target}] failed`, detail);
-}
-
-function setMessage(text, isError = false) {
-  setNote($("largeOrderMessage"), text, isError);
-}
+const section = createVersionedSection({
+  path: "/api/config/flow_rules", name: "large order", label: "大單門檻", button: "largeOrderSaveBtn", message: "largeOrderMessage",
+  savedText: "大單門檻已儲存並生效：之後的成交照新門檻判斷",
+  values: () => valuesWithDraft(savedValues(), draft(), defaultAttack()),
+  problem: () => (taiwanRule(savedValues())?.threshold_type === "amount_by_price" ? ""
+    : "目前的台股大單規則不是依參考價的金額曲線，填入基準點後儲存就會改用曲線"),
+  render: fill,
+  update,
+});
 
 const isTaiwanStock = (rule) => rule?.match?.source === "shioaji" && rule?.match?.market === "STK";
 const unitOf = (rule) => Number(rule?.unit_size) || LOT;
@@ -41,14 +36,21 @@ export function taiwanRule(values) {
   return (Array.isArray(values?.rules) ? values.rules : []).find(isTaiwanStock) || null;
 }
 
+/** A rule's attack settings: its own three (settings_api saves them together or not at all), or `defaults` for a rule
+ *  that accumulates none. */
+function attackOf(rule, defaults) {
+  const { episode_gap_ms, episode_max_ms, member_min_fraction } = rule?.episode_gap_ms == null ? defaults : rule;
+  return { episode_gap_ms, episode_max_ms, member_min_fraction };
+}
+
 /** The editor's points from a rule: each a reference price (元) and the lots that are large there. A rule that is not
- *  a price curve gives two empty points to fill in. */
-export function draftFromRule(rule) {
+ *  a price curve gives two empty points to fill in. `defaults`: settings_api's attack settings (attackOf). */
+export function draftFromRule(rule, defaults) {
   const unit = unitOf(rule);
   const points = rule?.threshold_type === "amount_by_price" && Array.isArray(rule.price_points)
     ? rule.price_points.map((p) => ({ price: Number(p?.price), lots: Number(p?.amount) / (Number(p?.price) * unit) }))
     : [{ price: NaN, lots: NaN }, { price: NaN, lots: NaN }];
-  return { points, member: Number(rule?.member_min_fraction ?? 0.5) };
+  return { points, member: Number(attackOf(rule, defaults).member_min_fraction) };
 }
 
 /** The draft's points as Rust B reads them: {price, amount} by rising price. */
@@ -91,12 +93,13 @@ const oneDecimal = (value) => (Math.round(value * 10) / 10).toLocaleString("zh-T
 export function previewRows(draft, prices = PREVIEW_PRICES) {
   return prices.map((price) => {
     const cutoff = curveCutoff(draft, price);
-    return { price, text: cutoff == null ? "—" : `${oneDecimal(cutoff / WAN)} 萬・${oneDecimal(cutoff / (price * LOT))} 張` };
+    return { price, text: cutoff == null ? "--" : `${oneDecimal(cutoff / WAN)} 萬・${oneDecimal(cutoff / (price * LOT))} 張` };
   });
 }
 
-/** The domain's values with the Taiwan stock rule drawn from the draft; every other rule and field kept. */
-export function valuesWithDraft(values, draft) {
+/** The domain's values with the Taiwan stock rule drawn from the draft; every other rule and field kept. `defaults`:
+ *  settings_api's attack settings, for a rule that has none (attackOf). */
+export function valuesWithDraft(values, draft, defaults) {
   const rule = taiwanRule(values);
   const unit = unitOf(rule);
   const edited = {
@@ -107,8 +110,7 @@ export function valuesWithDraft(values, draft) {
     unit: rule?.unit || "lot",
     unit_size: unit,
     currency: "TWD",
-    episode_gap_ms: rule?.episode_gap_ms ?? 1500,
-    episode_max_ms: rule?.episode_max_ms ?? 3000,
+    ...attackOf(rule, defaults),
     member_min_fraction: draft.member,
   };
   const rules = Array.isArray(values?.rules) ? values.rules : [];
@@ -141,7 +143,10 @@ function draft() {
     member: Number($("largeOrderMember")?.value) };
 }
 
-const savedValues = () => config?.latest?.values || null;
+const savedValues = () => section.config?.latest?.values || null;
+// Nothing read: no default either, and the page shows no share until there is one.
+const defaultAttack = () => section.config?.choices?.defaults || {};
+const savedDraft = () => draftFromRule(taiwanRule(savedValues()), defaultAttack());
 function sameDraft(a, b) {
   const pa = curvePoints(a);
   const pb = curvePoints(b);
@@ -155,10 +160,10 @@ function update() {
   const current = draft();
   const problem = draftProblem(current);
   const button = $("largeOrderSaveBtn");
-  if (button) button.disabled = !config || inFlight(button) || Boolean(problem) || sameDraft(current, draftFromRule(taiwanRule(savedValues())));
+  if (button) button.disabled = !section.config || section.saving || Boolean(problem) || sameDraft(current, savedDraft());
   const note = $("largeOrderMessage");
-  if (problem) setMessage(problem, true);
-  else if (note?.dataset.draftProblem === "1") setMessage("");
+  if (problem) section.setMessage(problem, true);
+  else if (note?.dataset.draftProblem === "1") section.setMessage("");
   if (note) note.dataset.draftProblem = problem ? "1" : "";
   pointRows().forEach((row, i) => {
     const { price, lots } = current.points[i];
@@ -174,39 +179,15 @@ function update() {
 
 // The saved points, by rising price: after a read or a save, the rows are the saved curve.
 function fill() {
-  const values = draftFromRule(taiwanRule(savedValues()));
+  const values = savedDraft();
   const sorted = [...values.points].sort((a, b) => (a.price || 0) - (b.price || 0));
   $("largeOrderPoints")?.replaceChildren(...sorted.map(pointRow));
   const member = $("largeOrderMember");
-  if (member) member.value = String(values.member);
+  if (member) member.value = Number.isFinite(values.member) ? String(values.member) : "";
   update();
 }
 
-async function load(gen) {
-  const result = await apiGet(PATH);
-  if (gen !== generation) return;
-  config = result?.ok ? result : null;
-  if (!config) {
-    recordFailure("reading", `GET ${PATH}`, result?.error ?? result);
-    setMessage(`讀取失敗：${result?.error || "設定服務沒有回應"}`, true);
-  } else if (taiwanRule(savedValues())?.threshold_type !== "amount_by_price") {
-    setMessage("目前的台股大單規則不是依參考價的金額曲線，填入基準點後儲存就會改用曲線", true);
-  }
-  fill();
-}
-
-async function save(gen) {
-  const values = valuesWithDraft(savedValues(), draft());
-  const outcome = await saveVersionedSetting({ path: PATH, expectedRevision: config?.pointer?.latest, values, label: "大單門檻", recordFailure });
-  if (gen !== generation) return;
-  if (outcome.ok) showToast("大單門檻已儲存並生效：之後的成交照新門檻判斷");
-  else setMessage(outcome.text, true);
-  await load(gen);
-}
-
 export function initLargeOrderSettings() {
-  generation += 1;
-  const gen = generation;
   const member = $("largeOrderMember");
   if (member && !member.options.length) member.replaceChildren(...MEMBER_CHOICES.map((value) => new Option(`門檻的 ${Math.round(value * 100)}%`, String(value))));
   member?.addEventListener("change", update);
@@ -224,25 +205,9 @@ export function initLargeOrderSettings() {
     update();
     row.querySelector("[data-point-price]")?.focus();
   });
-  const button = $("largeOrderSaveBtn");
-  button?.addEventListener("click", () => {
-    const clicked = generation;
-    setMessage("");
-    const flight = runSingleFlight(button, () => save(clicked));
-    update();
-    flight
-      .catch((error) => {
-        recordFailure("reloading after saving", "large order settings", error);
-        if (clicked === generation) setMessage(`讀取失敗：${error?.message || error}`, true);
-      })
-      .then(() => { if (clicked === generation) update(); });
-  });
-  load(gen).catch((error) => {
-    recordFailure("reading", "large order settings", error);
-    if (gen === generation) setMessage(`讀取失敗：${error?.message || error}`, true);
-  });
+  section.open();
 }
 
 export function disposeLargeOrderSettings() {
-  generation += 1;
+  section.close();
 }

@@ -22,7 +22,7 @@ from service.market.shioaji.log_rotation import configure_shioaji_log_path, ensu
 from service.market.shared.provider_contract import SHIOAJI_CAPABILITIES, SHIOAJI_LANE_KINDS
 from service.market.shioaji.subscriptions import (
     TAIEX_CODE, StreamIdentity, ShioajiSubscriptionManager, regular_stock_lane, wal_instrument)
-from service.market.shioaji.callback import ShioajiThinCallbackAdapter
+from service.market.shioaji.callback import TXF_REFERENCE_SOURCE, ShioajiThinCallbackAdapter
 from service.market.shared.provider import ProviderMarketBackend
 from service.market.shared.session_identity_contract import wal_session
 from service.market.shared.rust_live import RustDaemonEventSink, RustEventSink, RustLiveEvent
@@ -212,7 +212,8 @@ class ShioajiBrokerService:
         # TXF limits the contract does not yet carry for a trading date its quotes already trade: open from the first
         # pass that finds them missing until they are published.
         self._txf_limits_recovery = Recovery(component="txf_limits", mechanism_id="provider.metadata_refetch")
-        # A TXF reference (session reference or contract limits) Market Runtime's ingress refused: open from the first
+        # A futures reference (TXF session reference or contract limits, a contract's last trading day) Market Runtime's
+        # ingress refused: open from the first
         # refusal until one is admitted, each later refusal an attempt.
         self._reference_publish_recovery = Recovery(component="txf_reference", mechanism_id="provider.metadata_refetch")
         # The TXF references Market Runtime refused and that have not been admitted since: the recovery ends only when
@@ -245,6 +246,11 @@ class ShioajiBrokerService:
         self._txf_limits_published: set[tuple[str, str]] = set()
         # The trading date whose TXF limits were sent and await Market Runtime's verdict: not sent again meanwhile.
         self._txf_limits_in_flight: str | None = None
+        # (code, trading date) of the futures last trading days Market Runtime accepted, those sent and awaiting its
+        # verdict, and when each code was last sent (a refused one is sent again TXF_LIMITS_RETRY_S later).
+        self._last_trading_day_settled: set[tuple[str, str]] = set()
+        self._last_trading_day_in_flight: set[tuple[str, str]] = set()
+        self._last_trading_day_attempted: dict[str, float] = {}
         # Per-stock 漲停/跌停 Market Runtime accepted: code -> trading date; codes sent and awaiting its verdict.
         self._stock_limits_published: dict[str, str] = {}
         self._stock_limits_in_flight: dict[str, str] = {}
@@ -504,6 +510,7 @@ class ShioajiBrokerService:
                 self._sync_subscriptions()
                 self._refresh_stock_limits()
                 self._refresh_txf_limits()
+                self._refresh_futures_last_trading_days()
                 self._recovery_backoff.reset()
             except Exception as exc:
                 self._set_error(exc)
@@ -1341,9 +1348,6 @@ class ShioajiBrokerService:
             "market_session_generation": authority_identity.generation,
         }
 
-    def _current_market_identity(self, market: str):
-        return self.market_identity_authority.current(market)
-
     def _resolve_contract(self, identity: StreamIdentity) -> Any | None:
         api = self._api
         if api is None:
@@ -1451,7 +1455,8 @@ class ShioajiBrokerService:
         return {**state, "refetch_open": self._txf_limits_recovery.open}
 
     def _refresh_txf_limits(self) -> None:
-        """Publish the current trading date's TXF 漲停/跌停 to Market Runtime (a futures quote carries none).
+        """Publish the current trading date's TXF 漲停/跌停 (a futures quote carries none) and its reference to
+        Market Runtime.
 
         The limits are the contract's (``contracts.info`` of TXFR1, which is its month contract's: TXFK6 answered
         the same reference, limits and dates). Which trading date they are for is read from the quotes, never from
@@ -1459,7 +1464,9 @@ class ShioajiBrokerService:
         trading date's reference and dates it by that day (on the night that opened 11-06 15:00, trading date 11-09,
         the contract said update_date 11-06 with that night's reference 39652 and limits 43617 / 35687). A contract
         whose reference is the one this trading date's quotes state (close - price_chg) carries this trading date's
-        limits. Before this trading date's first quote nothing is matched (WAITING_QUOTE); a contract whose reference
+        limits. The matched reference goes with them: a quote states it only to its own session, so the day session
+        would have none, and no 漲跌, during its 試撮 (08:30-08:45), whose quotes state none.
+        Before this trading date's first quote nothing is matched (WAITING_QUOTE); a contract whose reference
         is another is the broker's update still to come (REFERENCE_MISMATCH), read again every TXF_LIMITS_RETRY_S.
         Runs on the session loop, never on a callback; a failure is recorded and asked again, never raised into the
         loop (which would recreate the broker session)."""
@@ -1501,9 +1508,9 @@ class ShioajiBrokerService:
                                      contract_reference=reference_units, stated_reference=stated[0])
             return
         detail = {"contract": code, "update_date": dated, "limit_up": float(limit_up), "limit_down": float(limit_down)}
-        if not self._publish_txf_reference(trading_date, code, float(limit_up), float(limit_down), detail):
-            self._txf_limits_missing("PUBLISH_FAILED", trading_date, contract=code,
-                                     reason="the provider's queue to Market Runtime did not take the event")
+        unsent = self._publish_txf_reference(trading_date, code, reference_units, float(limit_up), float(limit_down), detail)
+        if unsent is not None:
+            self._txf_limits_missing("PUBLISH_FAILED", trading_date, contract=code, reason=unsent)
             return
 
     STOCK_LIMITS_RETRY_S = 600.0
@@ -1543,6 +1550,27 @@ class ShioajiBrokerService:
             target=self._publish_stock_limits, args=(due, contracts, today), name="shioaji-stock-limits", daemon=True)
         self._stock_limits_worker.start()
 
+    def _send_reference(self, what: str, *, market: str, code: str, trading_date: str, data: dict[str, Any],
+                        on_verdict: Callable[[bool, str | None], None]) -> str | None:
+        """Hand one code's reference `data` for `trading_date` to the queue to Market Runtime, next in the code's
+        reference stream and stamped with the time it was read. None once the queue took it: Market Runtime's answer
+        then comes to `on_verdict` (sender thread, possibly before this returns). Otherwise why it did not go --
+        nothing was sent and no answer follows. An exception on the way is recorded (`what` names the reference)."""
+        with self._lock:
+            sequence = self._reference_stream_seq.get(code, 0) + 1
+            self._reference_stream_seq[code] = sequence
+        now_ns = time.time_ns()
+        try:
+            queued = self.event_sink.publish_with_verdict(RustLiveEvent(
+                source="shioaji", market=market, code=code, generation=max(0, int(self._session_generation)), sequence=sequence,
+                event_type="reference", exchange_ts_ns=now_ns, arrival_ns=now_ns, time_quality="backend_clock",
+                describes_trading_date=trading_date, data=data,
+            ), on_verdict)
+        except Exception as exc:
+            record_failure(logger, f"publishing {what} of {code}", exc)
+            return f"{type(exc).__name__}: {exc}"[:200]
+        return None if queued else "the provider's queue to Market Runtime did not take the event"
+
     def _stock_limit_state(self, code: str, state: str, **detail: Any) -> None:
         with self._lock:
             self._stock_limits_state[code] = {"state": state, **detail}
@@ -1577,33 +1605,22 @@ class ShioajiBrokerService:
                 self._stock_limit_state(code, "UNAVAILABLE", reason="the contract carries no limit prices")
                 continue
             with self._lock:
-                sequence = self._reference_stream_seq.get(code, 0) + 1
-                self._reference_stream_seq[code] = sequence
                 self._stock_limits_in_flight[code] = today
             # SENT before the event can be answered: the verdict, from the sender thread, may come before publish returns.
             self._stock_limit_state(code, "SENT", dated=today)
-            now_ns = time.time_ns()
-            try:
-                queued = self.event_sink.publish_with_verdict(RustLiveEvent(
-                    source="shioaji", market="STK", code=code, generation=max(0, int(self._session_generation)), sequence=sequence,
-                    event_type="reference", exchange_ts_ns=now_ns, arrival_ns=now_ns, time_quality="backend_clock",
-                    describes_trading_date=today,
-                    data={
-                        "limit_up": price_to_units(float(limit_up), scale=self.price_scale),
-                        "limit_down": price_to_units(float(limit_down), scale=self.price_scale),
-                    },
-                ), lambda accepted, reason, code=code: self._stock_limits_verdict(code, codes, today, accepted, reason))
-            except Exception as exc:
-                record_failure(logger, f"publishing the limit prices of {code}", exc)
-                queued, failure = False, f"{type(exc).__name__}: {exc}"[:200]
-            else:
-                failure = "the provider's queue to Market Runtime did not take the event"
+            unsent = self._send_reference(
+                "the limit prices", market="STK", code=code, trading_date=today,
+                data={
+                    "limit_up": price_to_units(float(limit_up), scale=self.price_scale),
+                    "limit_down": price_to_units(float(limit_down), scale=self.price_scale),
+                },
+                on_verdict=lambda accepted, reason, code=code: self._stock_limits_verdict(code, codes, today, accepted, reason))
             # Published only once Market Runtime accepts it (_stock_limits_verdict): a refusal keeps the code waiting,
             # so the next pass sends it again and the recovery stays open.
-            if not queued:
+            if unsent is not None:
                 with self._lock:
                     self._stock_limits_in_flight.pop(code, None)
-                self._stock_limit_state(code, "PUBLISH_FAILED", reason=failure)
+                self._stock_limit_state(code, "PUBLISH_FAILED", reason=unsent)
                 continue
             time.sleep(0.02)
         self._settle_stock_limits_pass(codes, today)
@@ -1701,40 +1718,35 @@ class ShioajiBrokerService:
 
         return MarketSessionCalendar().upcoming_trading_date(at or datetime.now()).isoformat()
 
-    def _publish_txf_reference(self, dated: str, contract_code: str, limit_up: float, limit_down: float,
-                               detail: dict[str, Any]) -> bool:
-        """The contract's limits for trading date `dated` (_refresh_txf_limits), sent to Market Runtime: it holds and
-        serves them for the session, and FastAPI and the renderer read them there, never a copy of their own from the
-        daemon. Whether the queue to Market Runtime took them; Market Runtime's own verdict follows
-        (_txf_limits_verdict), and only its acceptance marks them published for that date.
+    def _publish_txf_reference(self, dated: str, contract_code: str, reference_units: int, limit_up: float,
+                               limit_down: float, detail: dict[str, Any]) -> str | None:
+        """The reference (price units) and the contract's limits for trading date `dated` (_refresh_txf_limits),
+        sent to Market Runtime: it holds and serves them for the session, and FastAPI and the renderer read them there, never a copy of their own from the
+        daemon. None once the queue to Market Runtime took them, else why it did not (_send_reference); Market
+        Runtime's own verdict follows (_txf_limits_verdict), and only its acceptance marks them published for that date.
         """
-        # A trading date's limits hold for both of its sessions, the night that opened the trading day before and
-        # the day: Market Runtime writes the one reference to both partitions (describes_trading_date).
+        # A trading date's reference and limits hold for both of its sessions, the night that opened the trading day
+        # before and the day: Market Runtime writes the one reference to both partitions (describes_trading_date).
         with self._lock:
-            sequence = self._reference_stream_seq.get(self.TXF_CODE, 0) + 1
-            self._reference_stream_seq[self.TXF_CODE] = sequence
             self._txf_limits_in_flight = dated
         # SENT before the event can be answered: the verdict, from the sender thread, may come before publish returns.
         self._txf_limit_state("SENT", trading_date=dated, **detail)
-        now_ns = time.time_ns()
-        queued = self.event_sink.publish_with_verdict(RustLiveEvent(
-            source="shioaji", market="FUT", code=self.TXF_CODE,
-            generation=max(0, int(self._session_generation)), sequence=sequence,
-            event_type="reference", exchange_ts_ns=now_ns, arrival_ns=now_ns, time_quality="backend_clock",
-            describes_trading_date=dated,
+        unsent = self._send_reference(
+            "the reference and limit prices", market="FUT", code=self.TXF_CODE, trading_date=dated,
             data={
+                "reference_price": reference_units, "reference_source": TXF_REFERENCE_SOURCE,
                 "limit_up": price_to_units(limit_up, scale=self.price_scale),
                 "limit_down": price_to_units(limit_down, scale=self.price_scale),
             },
-        ), lambda accepted, reason: self._txf_limits_verdict(dated, contract_code, detail, accepted, reason))
-        if queued:
-            return True
+            on_verdict=lambda accepted, reason: self._txf_limits_verdict(dated, contract_code, detail, accepted, reason))
+        if unsent is None:
+            return None
         with self._lock:
             if self._txf_limits_in_flight == dated:
                 self._txf_limits_in_flight = None
         self._reference_admitted(False, ("limits", str(contract_code), str(dated)),
-                                 {"kind": "limits", "contract": contract_code, "trading_date": dated, "reason": "queue"})
-        return False
+                                 {"kind": "limits", "contract": contract_code, "trading_date": dated, "reason": unsent})
+        return unsent
 
     def _txf_limits_verdict(self, dated: str, contract_code: str, detail: dict[str, Any], accepted: bool,
                             reason: str | None) -> None:
@@ -1757,6 +1769,65 @@ class ShioajiBrokerService:
             return
         self._txf_limits_missing("PUBLISH_FAILED", dated, contract=contract_code,
                                  reason=f"Market Runtime refused it: {reason or 'no reason given'}"[:300])
+
+    def _refresh_futures_last_trading_days(self) -> None:
+        """Tell Market Runtime each subscribed futures contract's last trading day (its delivery date in the contract
+        table) for the FUT trading date being traded. On that date the contract's DAY session closes at 13:30
+        (config/trading_sessions.json `last_trading_day_intervals`): Rust A and B read it from this Reference, which
+        the WAL keeps with the partition, so a replay closes the session where the live run did. TXFR1 states the month
+        it resolves to for the date (_txf_month), a dated month (TXF202701) its own row. Sent once per code and
+        trading date that Market Runtime accepts or whose sessions are all over (the session owner names the finished
+        day through a weekend); a refused or unsent one again on a later pass."""
+        trading_date = self._txf_trading_date or self._txf_business_date()
+        now = time.monotonic()
+        with self._lock:
+            due = [code for code in sorted({key.split(":")[1] for key in self._active_subscription_keys if key.startswith("FUT:")})
+                   if (code, trading_date) not in self._last_trading_day_settled
+                   and (code, trading_date) not in self._last_trading_day_in_flight
+                   and now - self._last_trading_day_attempted.get(code, -1e9) >= self.TXF_LIMITS_RETRY_S]
+        if not due:
+            return
+        table = self.subscription_manager.futures_table().on(trading_date)
+        for code in due:
+            month = self._txf_month(trading_date) if code == self.TXF_CODE else table.by_symbol.get(code)
+            with self._lock:
+                self._last_trading_day_attempted[code] = now
+            if month is None or not month.delivery_date:
+                record_failure(logger, f"finding the contract month of {code} for trading date {trading_date} in the "
+                               "futures contract table (its last trading day is not stated; its day session keeps 13:45)")
+                continue
+            identity = ("last_trading_day", code, trading_date)
+            detail = {"kind": "last_trading_day", "code": code, "contract": month.code, "trading_date": trading_date,
+                      "last_trading_day": month.delivery_date}
+            with self._lock:
+                self._last_trading_day_in_flight.add((code, trading_date))
+            unsent = self._send_reference(
+                "the last trading day", market="FUT", code=code, trading_date=trading_date,
+                data={"last_trading_day": month.delivery_date},
+                on_verdict=lambda accepted, reason, identity=identity, detail=detail: self._last_trading_day_verdict(
+                    identity, detail, accepted, reason))
+            if unsent is not None:
+                with self._lock:
+                    self._last_trading_day_in_flight.discard((code, trading_date))
+                self._reference_admitted(False, identity, {**detail, "reason": unsent})
+
+    def _last_trading_day_verdict(self, identity: tuple[str, str, str], detail: dict[str, Any], accepted: bool,
+                                  reason: str | None) -> None:
+        """Market Runtime's answer to one last trading day (sender thread): accepted, it is not sent again for that
+        trading date; PARTITION_CLOSED, every session of that date is over and none is left to state it to; refused
+        for another reason, the reference recovery stays open and a later pass sends it again."""
+        _kind, code, trading_date = identity
+        settled = accepted or reason == "PARTITION_CLOSED"
+        with self._lock:
+            self._last_trading_day_in_flight.discard((code, trading_date))
+            if settled:
+                self._last_trading_day_settled.add((code, trading_date))
+                # Earlier trading dates are never stated again.
+                self._last_trading_day_settled = {key for key in self._last_trading_day_settled if key[1] >= trading_date}
+        if not accepted:
+            logger.log(logging.INFO if settled else logging.WARNING, "[SHIOAJI] last trading day of %s for %s %s: %s", code,
+                       trading_date, "not needed" if settled else "refused by Market Runtime", reason)
+        self._reference_admitted(settled, identity, {**detail, **({} if accepted else {"reason": reason})})
 
     def _subscribe_stream(self, identity: StreamIdentity) -> None:
         if not self.subscription_manager.is_allowed(identity):
@@ -2057,14 +2128,6 @@ class ShioajiBrokerService:
                     self._txf_stated_reference = None
         return True
 
-    @staticmethod
-    def _identity_market(identity: StreamIdentity) -> str:
-        if identity.security_type == "FUT":
-            return "FUT"
-        if identity.security_type in {"STK", "IND"}:
-            return "STK"
-        return identity.security_type
-
     def _sync_subscriptions(self, *, force: bool = False) -> list[dict[str, str]]:
         with self._sync_mutex:
             return self._sync_subscriptions_locked(force=force)
@@ -2289,20 +2352,6 @@ class ShioajiBrokerService:
             return None
 
     @staticmethod
-    def _flag_bits(obj: Any) -> int:
-        """Encode broker callback flags for the native realtime ABI.
-
-        Bit 0 is the stable cross-layer ``simtrade`` contract used by Raw,
-        Canonical, replay, and large-order filtering.  Keep this helper on the
-        service because the thin callback adapter deliberately calls only
-        allocation-light owner helpers on the hot path.
-        """
-        try:
-            return 1 if bool(getattr(obj, "simtrade", False)) else 0
-        except Exception:  # not an error: an SDK object without a readable simtrade flag is a real account (0)
-            return 0
-
-    @staticmethod
     def _int_value(value: Any, default: int = 0) -> int:
         """Convert Shioaji numeric wrappers to the native integer ABI safely."""
         if value is None or value == "":
@@ -2314,63 +2363,6 @@ class ShioajiBrokerService:
                 return int(float(value))
             except (TypeError, ValueError, OverflowError):  # not an error: value coercion: a non-numeric value is the default by contract
                 return int(default)
-
-    @staticmethod
-    def _date_text(value: Any) -> str:
-        if isinstance(value, datetime):
-            return value.strftime("%Y-%m-%d")
-        if isinstance(value, date):
-            return value.isoformat()
-        if isinstance(value, tuple) and len(value) >= 3:
-            try:
-                return f"{int(value[0]):04d}-{int(value[1]):02d}-{int(value[2]):02d}"
-            except Exception:  # not an error: a tuple that is not (y, m, d) numbers is formatted as text below
-                pass
-        return str(value or "")[:10]
-
-    @staticmethod
-    def _time_text(value: Any) -> str:
-        if isinstance(value, datetime):
-            return value.strftime("%H:%M:%S.%f").rstrip("0").rstrip(".")
-        if isinstance(value, dt_time):
-            return value.strftime("%H:%M:%S.%f").rstrip("0").rstrip(".")
-        if isinstance(value, tuple) and len(value) >= 3:
-            try:
-                base = f"{int(value[0]):02d}:{int(value[1]):02d}:{int(value[2]):02d}"
-                if len(value) >= 4 and int(value[3]):
-                    return f"{base}.{int(value[3]):06d}".rstrip("0")
-                return base
-            except Exception:  # not an error: a tuple that is not time numbers is formatted as text below
-                pass
-        return str(value or "")
-
-    @classmethod
-    def _timestamp_fields(cls, obj: Any) -> dict[str, str]:
-        raw_dt = cls._value(obj, "datetime")
-        if isinstance(raw_dt, datetime):
-            return {
-                "exchange_date": raw_dt.strftime("%Y-%m-%d"),
-                "exchange_time": raw_dt.strftime("%H:%M:%S.%f").rstrip("0").rstrip("."),
-                "datetime": raw_dt.isoformat(sep=" "),
-            }
-        date_text = cls._date_text(cls._value(obj, "date"))
-        time_text = cls._time_text(cls._value(obj, "time"))
-        return {
-            "exchange_date": date_text,
-            "exchange_time": time_text,
-            "datetime": f"{date_text} {time_text}".strip(),
-        }
-
-    @staticmethod
-    def _exchange_text(exchange: Any) -> str:
-        text = str(getattr(exchange, "value", exchange) or "").upper()
-        if "OTC" in text:
-            return "otc"
-        if "TSE" in text:
-            return "tse"
-        if "TAIFEX" in text or "TFE" in text:
-            return "taifex"
-        return text.lower()
 
     # ===== public status/state =====
 

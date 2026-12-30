@@ -16,9 +16,9 @@ import { setRealtimeFocusSymbol } from "../../market_data/realtime.js";
 import { enableSharedProductListScroll } from "./product_list.js";
 import { publishTaiwanProductPages } from "./taiwan_product_list_store.js";
 import { HOLDINGS_LEDGERS } from "./ledger_holdings.js";
-import { invalidateSelectedRealtimeTrend, renderRealtimeOrderbook, renderRealtimeQuoteTable, repaintSelectedRealtimeRows, selectRealtimeCodeImmediately, setRealtimeQuoteHoldings } from "./realtime_presentation.js";
+import { invalidateSelectedRealtimeTrend, renderRealtimeOrderbook, renderRealtimeQuoteTable, repaintSelectedRealtimeRows, selectRealtimeCodeImmediately, setRealtimeQuoteHoldings, updateRealtimeQuoteRows } from "./realtime_presentation.js";
 import { getSelectedRealtimeSignal, replaceSignalRows } from "./live_signals.js";
-import { productListOverviewOnly, setProductListOverviewOnly, activePage, activeWatchPageId, holdingPages, overviewPage, setActiveWatchPageId, setWatchPages, watchPages, watchPagesLoadError } from "./product_pages.js";
+import { activePage, activeWatchPageId, holdingPages, overviewPage, setActiveWatchPageId, setWatchPages, watchPages, watchPagesLoadError } from "./product_pages.js";
 import { activeTrendTarget, detailSymbolContext, detailTargetCode, lastStockDetailTarget, marketPanelUiState, mountingPresentation, requestAnimationFrame, searchFocusTarget, selectedStockCode, selectionIntentStore, viewResources } from "./live_page_state.js";
 import { ensureStockCanonicalView, loadTxfTrendSnapshot, reconcileCanonicalViews } from "./canonical_view_owner.js";
 import { renderTaiexAsPrimary, renderTaiexAsPrimaryNow, renderTxfAsPrimaryNow } from "./live_redraw.js";
@@ -157,7 +157,7 @@ export function applyWatchPageToRealtime() {
     if (!["TAIEX", "TXF"].includes(activeTrendTarget())) setTrendViewMode("stock");
   }
 
-  setRealtimeQuoteHoldings(!productListOverviewOnly && holdingPages.has(activeWatchPageId) ? page.items : null);
+  setRealtimeQuoteHoldings(holdingPages.has(activeWatchPageId) ? page.items : null);
   renderRealtimeQuoteTable();
   // Product rows are fed by the coalesced market.quotes.delta lane. Full
   // canonical trades/trend/orderbook subscriptions belong only to visible
@@ -183,8 +183,6 @@ function renderWatchPageTabs() {
       applyWatchPageToRealtime();
     },
     loadError: watchPagesLoadError,
-    overviewOnly: productListOverviewOnly,
-    onOverviewOnly: (on) => { setProductListOverviewOnly(on); applyWatchPageToRealtime(); },
   });
 }
 
@@ -275,8 +273,10 @@ export function bindWatchPageSources() {
   // Shioaji master is written with the futures contract table, so each product's futures months are read again too:
   // an expiry night drops the expired month and the near month moves on.
   viewResources.own(window.desktopAPI?.onProductCatalogChanged?.(() => { loadWatchPages(); void refreshProductSides(); }) || (() => {}));
-  // A name the catalog answered for the shown product (a searched code): its header and order book redraw.
+  // A name the catalog answered: its row in the product list redraws (the answer can come after the rows were drawn),
+  // and the shown product's (a searched code) header and order book.
   viewResources.own(onInstrumentNamesLearned((code) => {
+    updateRealtimeQuoteRows(new Set([code]));
     if (code === String(selectedStockCode() || "").trim().toUpperCase()) realtimeContext.dataSource.invalidateAll({ symbol: code });
   }));
   for (const ledger of HOLDINGS_LEDGERS) {

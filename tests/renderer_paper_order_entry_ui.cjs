@@ -34,13 +34,16 @@ async function scenario(base) {
   const listeners = [];
   const dataSource = { subscribe: (name, fn) => { if (name === "orderbook") listeners.push(fn); return () => {}; }, invalidate: () => {} };
   const feed = (vm) => listeners.forEach((fn) => fn(vm));
+  // The clicked stock's own book, whatever the page selects.
+  const followed = new Map();
+  const stockBooks = { follow: (code, fn) => { followed.set(code, fn); return () => followed.delete(code); } };
 
   const placed = [];
   const terms = (tax) => ({ amount_rounding: "floor", fee_rate: "0.000399", min_fee: "1", fee_rounding: "ceil", sell_tax_rate: tax, tax_rounding: "floor" });
   const tradeTerms = { stock: terms("0.003"), etf: terms("0.001") };
   const store = { funds: async () => ({ ok: true, capital: { remaining_with_orders: 1642300, trade_terms: tradeTerms } }), place: async (order) => { placed.push(order); return { ok: true }; } };
   const paperHoldings = { subscribe: () => () => {}, refresh: async () => ({ tw: { items: [{ code: "2303", position_qty: 2000 }] } }) };
-  const popover = new PaperOrderPopover({ store, paperHoldings, dataSource });
+  const popover = new PaperOrderPopover({ store, paperHoldings, stockBooks });
 
   // Where 模擬帳務 is: none, behind another tab (select mounts it), or showing.
   let ledgerPlace = "none";

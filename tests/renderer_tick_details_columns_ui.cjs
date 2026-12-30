@@ -72,6 +72,8 @@ async function scenario(base) {
   if (!button.classList.contains("settings-icon-btn") || box.width !== 24 || box.height !== 24 || style.borderRadius !== "7px") fail(`⚙ is the shared icon button: ${box.width}x${box.height} r=${style.borderRadius}`);
 
   // 商品列表's ⚙ and ✎ are the same button as 成交明細's ⚙ (one markup, one style).
+  // The App's window can open the watch-page editor, so its list has the ✎.
+  window.desktopAPI = { ...window.desktopAPI, openWatchPageEditor: async () => {} };
   const { productListShellMarkup } = await import(`${base}js/features/realtime/product_list.js`);
   const toolbar = document.createElement("section");
   toolbar.style.cssText = "position:fixed;left:12px;bottom:12px;width:430px;height:40px;display:flex;flex-direction:column";

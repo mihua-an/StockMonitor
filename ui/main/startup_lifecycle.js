@@ -153,12 +153,17 @@ class StartupCoordinator {
     const steps = this._computedSteps(currentMs);
     const blockingFailure = steps.some((step) => step.required && step.status === "failed");
     const progressComplete = steps.every((step) => SETTLED_STEP_STATES.has(step.status));
+    // The App is usable once every required unit is settled: an optional one (the /live socket waiting for A to replay
+    // its WAL, a provider still attaching) goes on in the background and its state stays shown in the diagnostics.
+    // Waiting for all of them kept the App on the startup screen for the whole of A's recovery (12-17: hours).
+    const ready = steps.every((step) => !step.required || SETTLED_STEP_STATES.has(step.status));
     return {
       ...this._state,
       startup_elapsed_ms: Math.max(0, Math.round(currentMs - this._startedMs)),
       startup_steps_total: steps.length,
       startup_steps_completed: steps.filter((step) => SETTLED_STEP_STATES.has(step.status)).length,
       startup_progress_complete: progressComplete,
+      startup_ready: ready,
       startup_blocking_failure: blockingFailure,
       steps,
     };
@@ -601,8 +606,6 @@ class StartupCoordinator {
     onRendererReady,
     startPythonBackend,
     getBackendPid = () => null,
-    getBackendReadinessFailure = () => ({}),
-    getBackendProbe = () => ({}),
     fetchBackendReadiness = async () => ({ response: { ok: false }, payload: null }),
     ensureMarketDaemon,
     fetchBackendHeartbeat,
@@ -626,17 +629,19 @@ class StartupCoordinator {
     await applyStartupTestDelay("STARTUP_TEST_CREATE_WINDOW_DELAY_MS", "createWindow");
 
     if (!(await this._runWindowShell({ createWindow, onRendererReady }))) return { ok: false, backendReady: false };
-    if (!(await this._runBackendProcess({ startPythonBackend, getBackendPid, getBackendReadinessFailure }))) {
-      await onBackendFailed?.();
+    const startFailure = await this._runBackendProcess({ startPythonBackend, getBackendPid });
+    if (startFailure) {
+      await onBackendFailed?.(startFailure);
       return { ok: false, backendReady: false, daemonStartupPromise: Promise.resolve({ ok: false }) };
     }
     const backendWaitStartedAt = this._clock();
     // Provider daemons are checked only after the Backend listener and FastAPI
     // readiness contract are valid. Electron remains the only startup authority.
     markStartupTrace("MARKET_DAEMONS_START_DEFERRED", { until: "FASTAPI_READY" });
-    this._completeBackendListener(getBackendProbe);
-    if (!(await this._verifyBackendApi(fetchBackendReadiness))) {
-      await onBackendFailed?.();
+    this.completeStep("fastapi_listener", "Health 已確認服務就緒");
+    const verifyFailure = await this._verifyBackendApi(fetchBackendReadiness);
+    if (verifyFailure) {
+      await onBackendFailed?.(verifyFailure);
       return { ok: false, backendReady: false, daemonStartupPromise: Promise.resolve({ ok: false, skipped: true }) };
     }
 
@@ -677,8 +682,8 @@ class StartupCoordinator {
     return windowUnit.ok;
   }
 
-  // The FastAPI process: spawned or reused. false = it could not be started (every dependent step is settled).
-  async _runBackendProcess({ startPythonBackend, getBackendPid, getBackendReadinessFailure }) {
+  // The FastAPI process: spawned or reused. Null, or why it could not be started (every dependent step is settled).
+  async _runBackendProcess({ startPythonBackend, getBackendPid }) {
     this.startStep("fastapi_process", "建立 Python backend process");
     this.markProgress("BACKEND_STARTING", null, "preflighting port 8000 and spawning FastAPI backend");
     try {
@@ -689,28 +694,21 @@ class StartupCoordinator {
         `${backendAction === "reuse" ? "沿用" : "建立"} pid=${getBackendPid() || backendStart?.pid || "unknown"}`,
       );
     } catch (error) {
-      const backendFailure = getBackendReadinessFailure?.() || {};
-      this.failStep("fastapi_process", backendFailure.detail || String(error?.message || error));
+      const reason = String(error?.message || error);
+      this._logger.error?.(`[STARTUP][fastapi_process] failed: ${reason}`);
+      this.failStep("fastapi_process", reason);
       this.skipStep("fastapi_listener", "Python process 未建立");
       this.skipStep("fastapi_api", "FastAPI listener 未建立");
       this._settleRendererForBackendFailure();
-      this.markProgress("BACKEND_FAILED", null, "FastAPI process launch failed");
-      return false;
+      this.markProgress("BACKEND_FAILED", null, reason);
+      return reason;
     }
     this.startStep("fastapi_listener", "等待 /api/diagnostics/readiness");
     this.markProgress("BACKEND_WAITING", "backend_spawned_at", `pid=${getBackendPid() || "unknown"}`);
-    return true;
+    return null;
   }
 
-  _completeBackendListener(getBackendProbe) {
-    const probe = getBackendProbe?.() || {};
-    this.completeStep(
-      "fastapi_listener",
-      `wait=${Math.round(Number(probe.waitMs || 0))}ms probe=${Math.round(Number(probe.readinessRttMs || 0))}ms attempts=${Number(probe.probeCount || 0)}`
-    );
-  }
-
-  // The listener answers the readiness contract. false = it does not (every dependent step is settled).
+  // The listener answers the readiness contract. Null, or why it does not (every dependent step is settled).
   async _verifyBackendApi(fetchBackendReadiness) {
     this.startStep("fastapi_api", "再次驗證已在線 listener RTT");
     const heartbeatStartedAt = this._clock();
@@ -719,12 +717,14 @@ class StartupCoordinator {
       if (!response?.ok || payload?.ok !== true) throw new Error(`HTTP ${response?.status || "unreachable"}`);
       const heartbeatMs = Math.max(0, this._clock() - heartbeatStartedAt);
       this.completeStep("fastapi_api", `RTT=${Math.round(heartbeatMs)}ms`);
-      return true;
+      return null;
     } catch (error) {
-      this.failStep("fastapi_api", `已監聽但 Heartbeat 驗證失敗：${error?.message || error}`);
+      const reason = `已監聽但 Heartbeat 驗證失敗：${error?.message || error}`;
+      this._logger.error?.(`[STARTUP][fastapi_api] failed: ${reason}`);
+      this.failStep("fastapi_api", reason);
       this._settleRendererForBackendFailure();
-      this.markProgress("BACKEND_FAILED", null, "FastAPI heartbeat verification failed");
-      return false;
+      this.markProgress("BACKEND_FAILED", null, reason);
+      return reason;
     }
   }
 

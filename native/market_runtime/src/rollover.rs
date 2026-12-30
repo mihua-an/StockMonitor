@@ -754,7 +754,7 @@ pub fn equity_session(calendar: &TradingCalendar, opened: &Opened, now_ns: i64) 
 
 /// First and last trading minute (inclusive minute starts) of a Shioaji FUT session's partition.
 fn futures_span(session: &str) -> Option<(i32, i32)> {
-    let key = crate::calendar::CalKey { source: "shioaji", market: "FUT", session: Some(session), date: None };
+    let key = crate::calendar::CalKey { source: "shioaji", market: "FUT", session: Some(session), date: None, last_trading_day: false };
     let segments = crate::calendar::Calendar::bundled().segments(key);
     Some((segments.iter().map(|s| s.start).min()?, segments.iter().map(|s| s.end).max()?))
 }

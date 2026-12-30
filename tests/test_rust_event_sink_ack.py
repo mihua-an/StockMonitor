@@ -525,7 +525,7 @@ def test_every_reference_producer_labels_its_read_time():
     from pathlib import Path
     root = Path(__file__).resolve().parents[1]
     shioaji = (root / "service/market/shioaji/session.py").read_text(encoding="utf-8")
-    assert shioaji.count('event_type="reference", exchange_ts_ns=now_ns, arrival_ns=now_ns, time_quality="backend_clock"') == 2
+    assert shioaji.count('event_type="reference", exchange_ts_ns=now_ns, arrival_ns=now_ns, time_quality="backend_clock"') == 1, "every one goes through _send_reference"
     assert 'event_type="reference",\n                exchange_ts_ns=now_ns, arrival_ns=now_ns, data=dict(data), time_quality="backend_clock"' in \
         (root / "service/market/futu/callback.py").read_text(encoding="utf-8").replace("\r\n", "\n")
 

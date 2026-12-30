@@ -1,0 +1,23 @@
+<!doctype html>
+<html lang="zh-Hant">
+<head>
+  <meta charset="utf-8" />
+  <!-- 交易模擬's own page inside the App (docs/system-architecture/12_trade_simulator.md): no preload, and no address it may reach. -->
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; connect-src 'self'; script-src 'self'; worker-src 'self'; style-src 'self' 'unsafe-inline'; object-src 'none'; base-uri 'none'; frame-src 'none';" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>交易模擬</title>
+  <link rel="stylesheet" href="styles/index.css" />
+</head>
+<body class="simulator-frame" data-active-page="realtime">
+  <div class="app app-bottom-nav">
+    <main class="main main-with-bottom-nav">
+      <section id="pageContainer" class="page-container simulator-stage" data-trend-lookup-host></section>
+    </main>
+    <div class="simulator-dock" hidden>
+      <div class="dock-screens" data-role="dock-screens" role="group" aria-label="畫面"></div>
+      <div class="simulator-controls" data-role="simulator-controls"></div>
+    </div>
+  </div>
+  <script type="module" src="simulator_frame.js"></script>
+</body>
+</html>

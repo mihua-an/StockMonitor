@@ -24,8 +24,9 @@ from service.platform.change_feed import ChangeFeed
 from service.account.account_types import ActualAccountError, Order, Leg, TradeInfoError
 from service.account.local_trade_input import LocalTradeInput
 from service.account import capital
-from service.account.account_read_service import AccountReadService
+from service.account.account_read_service import AccountReadService, Security
 from service.account.account_analytics_service import AccountAnalyticsService
+from service.account.account_views_service import AccountViewsService
 
 
 # Meta key: why the derived ledger recompute after a schema change failed ("" = nothing pending).
@@ -33,12 +34,12 @@ DERIVED_REBUILD_PENDING = "derived_rebuild_pending"
 # The shape of the derived tables (orders, order_legs, realized_matches, positions) a rebuild writes.
 # A ledger built by another version is rebuilt once at start -- the only upgrade path; readers never patch around an
 # older shape.
-DERIVED_VERSION = "3"
+DERIVED_VERSION = "5"
 DERIVED_VERSION_KEY = "derived_version"
 # The traded-codes file Market Runtime reads (native/market_runtime/src/storage.rs TRADED_CODES_SCHEMA).
 TRADED_CODES_SCHEMA = "traded-codes-v1"
 
-class AccountLedgerService(AccountReadService, AccountAnalyticsService):
+class AccountLedgerService(AccountReadService, AccountAnalyticsService, AccountViewsService):
     """Command/import/rebuild orchestrator for the single account ledger.
 
     Google Sheet 的「交易明細表單」只保留原始交易：
@@ -65,6 +66,8 @@ class AccountLedgerService(AccountReadService, AccountAnalyticsService):
         # Where the ledger lives and where stock names come from are given by the composition root (api/components.py),
         # never looked up in the market storage layout from here. No security master: names are blank.
         self.security_master_path = Path(security_master_path) if security_master_path is not None else None
+        # (the file's stamp, its rows) as last read; AccountReadService.read_securities.
+        self._securities_read: tuple[tuple[int, int], dict[str, Security]] | None = None
         # Screens showing live holdings are told when the positions change; see service/platform/change_feed.py.
         self.positions_feed = ChangeFeed()
         self.accounting_core = accounting_core or AccountingCore()
@@ -72,7 +75,7 @@ class AccountLedgerService(AccountReadService, AccountAnalyticsService):
         self._security_master_refresh_attempted = False
         self._lock = threading.RLock()
 
-        # dashboard 計算包含 FIFO/個股/每日/當沖分析，資料未變時
+        # dashboard 計算包含 FIFO/個股/每日/損益分布，資料未變時
         # 不需要每次切回實際帳務都完整重算。
         self._dashboard_cache_signature: tuple[Any, ...] | None = None
         self._dashboard_cache_value: dict[str, Any] | None = None
@@ -137,12 +140,6 @@ class AccountLedgerService(AccountReadService, AccountAnalyticsService):
         with self._lock:
             operations = dict(self._runtime_operation_counts)
         return {**self.repository.diagnostics(), "operations": operations}
-
-    def reset_sqlite_runtime_diagnostics(self) -> None:
-        """Reset only diagnostic counters; persistent account state is untouched."""
-        with self._lock:
-            self._runtime_operation_counts.clear()
-        self.repository.reset_diagnostics()
 
 
     # ------------------------------------------------------------------
@@ -284,9 +281,6 @@ class AccountLedgerService(AccountReadService, AccountAnalyticsService):
         self._shutdown_event.set()
         self.repository.begin_shutdown()
 
-    def _wait_db_idle(self, timeout: float = 15.0) -> bool:
-        return self.repository.wait_idle(timeout)
-
     def shutdown(self) -> dict[str, Any]:
         self.begin_shutdown()
         return self.repository.shutdown()
@@ -348,6 +342,8 @@ class AccountLedgerService(AccountReadService, AccountAnalyticsService):
 
     @staticmethod
     def normalize_time(value: Any) -> str:
+        """A trade's clock as precise as it was entered: HH:MM when only the minute is known, HH:MM:SS to the second.
+        A minute is never written as its second 0: what a trade met inside its minute is looked for only then."""
         if isinstance(value, datetime):
             return value.strftime("%H:%M:%S")
         text = str(value or "").strip()
@@ -361,8 +357,7 @@ class AccountLedgerService(AccountReadService, AccountAnalyticsService):
             try:
                 hh = int(parts[0])
                 mm = int(parts[1])
-                ss = int(float(parts[2])) if len(parts) >= 3 else 0
-                return f"{hh:02d}:{mm:02d}:{ss:02d}"
+                return f"{hh:02d}:{mm:02d}" + (f":{int(float(parts[2])):02d}" if len(parts) >= 3 else "")
             except Exception:  # not an error: a time text that is not H:M[:S] is kept as entered
                 return text
         return text

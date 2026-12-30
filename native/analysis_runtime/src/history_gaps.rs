@@ -21,9 +21,10 @@ use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 
 use market_runtime::calendar::{CalKey, Calendar};
-use market_runtime::event::{is_session_partitioned, local_minute_ns, partition_local_minute, MarketEvent, Payload};
+use market_runtime::event::{local_minute_ns, partition_local_minute, MarketEvent, Payload};
 use market_runtime::historical_store::PartitionKey;
 use market_runtime::rollover::TradingCalendar;
+use market_runtime::state::Reference;
 use market_runtime::volume as vol;
 use serde_json::{json, Value};
 
@@ -55,9 +56,8 @@ fn minute_of(e: &MarketEvent, stated: i32) -> Option<i32> {
 pub fn windows(events: &[MarketEvent], cal: &Calendar) -> Vec<Value> {
     let Some(first) = events.first() else { return Vec::new() };
     let market = first.market.to_uppercase();
-    let session = first.session.to_uppercase();
-    let cal_key = CalKey { source: &first.provider, market: &market,
-        session: is_session_partitioned(&first.provider, &market).then_some(session.as_str()), date: Some(&first.trading_date) };
+    let last_trading_day = Reference::of_events(events).is_last_trading_day(&first.trading_date);
+    let cal_key = CalKey::of_partition(&first.provider, &market, &first.session, &first.trading_date, last_trading_day);
     if market == "IDX" {
         return quiet_runs(events, cal, cal_key);
     }
@@ -153,9 +153,9 @@ fn quiet_runs(events: &[MarketEvent], cal: &Calendar, cal_key: CalKey<'_>) -> Ve
 ///   so the previous trading day's closing print -- from its last trading minute through its last print minute --,
 ///   stamped at the session's open (`reference_at_ns`).
 pub fn session_windows(source: &str, market: &str, trading_date: &str, session: &str, cal: &Calendar) -> Option<Vec<Value>> {
-    let (source, market, session) = (source.to_lowercase(), market.to_uppercase(), session.to_uppercase());
-    let key = CalKey { source: &source, market: &market, session: is_session_partitioned(&source, &market).then_some(session.as_str()),
-                       date: Some(trading_date) };
+    let market = market.to_uppercase();
+    // No partition, so no contract is stated: the whole session's hours.
+    let key = CalKey::of_partition(source, &market, session, trading_date, false);
     let segments: Vec<_> = cal.segments(key).iter().filter(|s| s.known_market).collect();
     let open = segments.iter().flat_map(|s| s.intervals.iter().map(|(a, _)| *a)).min()?;
     let trading_end = segments.iter().flat_map(|s| s.intervals.iter().map(|(_, b)| *b)).max()?;
@@ -202,18 +202,10 @@ pub fn report(root: &Path, source: &str, market: &str, trading_date: &str, sessi
         let code = dir.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
         // A partition its manifest does not vouch for (truncated, changed, not committed, an unreadable line) is a
         // problem of the report, never a source of windows: its gaps would be measured on damaged data.
-        let mut events = match crate::verify::committed_events(&dir) {
-            Ok(events) => events,
+        let (mut events, manifest) = match crate::verify::committed_partition(&dir) {
+            Ok((events, committed)) => (events, committed.manifest),
             Err(e) => {
                 problems.push(format!("{code}: {e}"));
-                continue;
-            }
-        };
-        let manifest: Value = match std::fs::read(dir.join("manifest.json")).map_err(|e| e.to_string())
-            .and_then(|b| serde_json::from_slice(&b).map_err(|e| e.to_string())) {
-            Ok(manifest) => manifest,
-            Err(e) => {
-                problems.push(format!("{code}: manifest.json: {e}"));
                 continue;
             }
         };

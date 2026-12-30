@@ -9,7 +9,7 @@
 // it reads the inference config model_api writes into <data dir>/inference and publishes its signals
 // to market_runtime, so stopping the FastAPI processes never stops model signals.
 
-const { TRIGGERS, killChildAndRecord, waitChildExit, childExited } = require("../../service/platform/js/forced_termination");
+const { TRIGGERS, killChildAndRecord, waitChildExit, childExited, watchChildEnd } = require("../../service/platform/js/forced_termination");
 const { createLogSink } = require("./log_sink");
 const { dataChildPath } = require("../../config/js/system_contract.js");
 const { spawnedStorageUser } = require("../startup/storage_users");
@@ -97,7 +97,7 @@ class AnalysisRuntimeHost {
       instance_id: this.hello?.instance_id || null, pid: this.child?.pid || null, owned: this.running(),
       listener: false, process_alive: this.running(), metrics_fresh: fresh, wedged,
       reason: wedged ? `no metrics for ${Math.round((Date.now() - Math.max(this.helloAt, this.metricsAt || 0)) / 1000)} s` : null,
-      stream: this.latestMetrics?.stream || null, last_exit: this.lastExit,
+      stream: this.latestMetrics?.stream || null, exit_code: this.lastExit?.code ?? null,
     };
   }
 
@@ -193,19 +193,11 @@ class AnalysisRuntimeHost {
       else if (message.type === "metrics") { this.latestMetrics = message; this.metricsAt = Date.now(); }
       else if (message.type === "stopped") this.stoppedReport = message;
     });
-    // A failed spawn (missing executable, bad cwd) emits "error", never "exit": unhandled it was an uncaught
-    // exception in Health, and exitCode stayed null so the start waited out its whole timeout.
-    child.once("error", (error) => {
-      child.spawnError = error;
-      this.lastExit = { code: null, signal: null, error: String(error?.message || error), at: new Date().toISOString() };
+    this.lastExit = null;
+    watchChildEnd(child, { label: "[HEALTH] analysis_runtime", logger: this.logger, onEnd: (end) => {
+      this.lastExit = end;
       if (this.child === child) this.child = null;
-      this.logger.error(`[HEALTH] analysis_runtime could not be started: ${error?.message || error}`);
-    });
-    child.once("exit", (code, signal) => {
-      this.lastExit = { code, signal, at: new Date().toISOString() };
-      if (this.child === child) this.child = null;
-      if (code) this.logger.error(`[HEALTH] analysis_runtime exited code=${code}`);
-    });
+    } });
     // hello (the process and its restored state) within START_TIMEOUT_MS, then ready (Market Runtime confirmed B's
     // durable subscription) within READY_TIMEOUT_MS of it.
     const deadline = Date.now() + START_TIMEOUT_MS;

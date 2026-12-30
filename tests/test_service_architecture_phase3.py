@@ -23,10 +23,10 @@ def test_account_command_read_and_analytics_ownership_is_explicit() -> None:
     ledger_source = (account / "account_ledger_service.py").read_text(encoding="utf-8")
     assert (account / "account_read_service.py").is_file()
     assert (account / "account_analytics_service.py").is_file()
-    assert "class AccountLedgerService(AccountReadService, AccountAnalyticsService):" in ledger_source
+    assert "class AccountLedgerService(AccountReadService, AccountAnalyticsService, AccountViewsService):" in ledger_source
     assert "def rebuild(" in ledger_source
     assert "def get_positions(" not in ledger_source
-    assert "def get_analytics(" not in ledger_source
+    assert "def get_overview(" not in ledger_source and "def get_daytrade_analysis(" not in ledger_source
 
 
 def test_account_ledger_service_has_no_dead_accounting_core_wrappers() -> None:

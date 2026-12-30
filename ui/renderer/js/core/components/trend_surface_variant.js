@@ -5,18 +5,19 @@
 //   benchmarks:    the 加權 / 期貨 benchmark overlays (and their toolbar, unless the host has its own switch)
 //   searchable:    the header's code box queries a product
 //   showsCode:     the header shows a code (期貨走勢 has its session buttons there; 產業指數 its name only)
+//   timeframes:    the header can offer K 棒 timeframes beside 走勢 (the host's own controller, TrendChartComponent `timeframes`)
 //   controlsInHeader: the control row sits in the header, between the name and the price
 const VARIANTS = {
   auto: {},
   market: { liveControls: true },
   futures: { liveControls: true, showsCode: false, controlsInHeader: true },
-  stock: { liveControls: true, benchmarks: true, searchable: true },
+  stock: { liveControls: true, benchmarks: true, searchable: true, timeframes: true },
   sector: { showsCode: false },
   taiex: {},
-  "us-stock": {},
+  "us-stock": { timeframes: true },
 };
 
-const DEFAULTS = { liveControls: false, benchmarks: false, searchable: false, showsCode: true, controlsInHeader: false };
+const DEFAULTS = { liveControls: false, benchmarks: false, searchable: false, showsCode: true, controlsInHeader: false, timeframes: false };
 
 export const TREND_SURFACE_VARIANTS = Object.freeze(Object.fromEntries(Object.entries(VARIANTS)
   .map(([name, spec]) => [name, Object.freeze({ name, ...DEFAULTS, ...spec })])));

@@ -82,7 +82,7 @@ function createTradeForm({ fetch: transport, urlFor, timeoutMs = 20000, unconfir
   }
 
   // Google Form 這兩欄是文字欄位，送出前再做一次格式正規化，
-  // 避免 renderer 或瀏覽器元件帶入其他日期格式 / 秒數。
+  // 避免 renderer 或瀏覽器元件帶入其他日期或時間格式。
   function normalizeGoogleFormTradeDate(value) {
     const text = String(value || "").trim();
     const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(text);
@@ -101,15 +101,12 @@ function createTradeForm({ fetch: transport, urlFor, timeoutMs = 20000, unconfir
   function normalizeGoogleFormTradeTime(value) {
     const text = String(value || "").trim();
     if (!text) return "";
-    const digits = text.replace(/\D/g, "");
-    if (digits.length !== 4) throw new Error("交易時間請輸入 4 個數字，例如 2211");
-
-    const hour = Number(digits.slice(0, 2));
-    const minute = Number(digits.slice(2, 4));
-    if (hour < 0 || hour > 23 || minute < 0 || minute > 59) {
-      throw new Error("交易時間不是有效時間，例如最晚為 23:59");
+    const match = /^(\d{2}):?(\d{2})(?::?(\d{2}))?$/.exec(text);
+    if (!match) throw new Error("交易時間請輸入 4 個數字（時分），或 6 個數字（時分秒），例如 0931 或 093125");
+    if (Number(match[1]) > 23 || Number(match[2]) > 59 || Number(match[3] ?? 0) > 59) {
+      throw new Error("交易時間不是有效時間，例如最晚為 23:59:59");
     }
-    return `${digits.slice(0, 2)}:${digits.slice(2, 4)}`;
+    return match.slice(1).filter(Boolean).join(":");
   }
 
   async function submitGoogleFormTrade(payload) {
@@ -149,7 +146,7 @@ function createTradeForm({ fetch: transport, urlFor, timeoutMs = 20000, unconfir
       formBody.set(keys.action, String(trade.action || ""));
       formBody.set(keys.code, String(trade.code || "").trim());
       formBody.set(keys.trade_info, String(trade.trade_info || "").trim());
-      // Google Form 的交易時間是「簡答文字」，固定送 HH:MM，例如 21:09。
+      // Google Form 的交易時間是「簡答文字」，送使用者輸入的精度：HH:MM 或 HH:MM:SS，例如 21:09:33。
       formBody.set(keys.trade_time, normalizedTradeTime);
 
       const responseUrl = new URL(prefill.toString());

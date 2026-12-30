@@ -227,7 +227,7 @@ mod tests {
     fn priced(market: &str, code: &str, current: i64, prev: i64) -> [MarketEvent; 2] {
         let mut reference = quote(market, code, 1, current);
         reference.payload = Payload::Reference { limit_up: None, limit_down: None, prev_close: Some(prev), prev_volume: None,
-                                                 reference_price: None, name: None, reference_source: None };
+                                                 reference_price: None, name: None, reference_source: None, last_trading_day: None };
         [reference, quote(market, code, 1, current)]
     }
 

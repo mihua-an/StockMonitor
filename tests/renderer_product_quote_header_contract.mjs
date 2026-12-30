@@ -13,7 +13,7 @@ for (const [name, source] of [["trend (incl. the Futu us-stock surface)", trend]
   assert.match(source, /productQuoteHeaderShell/, `${name} must use the shared product quote header shell`);
 }
 // The Futu 個股走勢 is the trend component's own "us-stock" surface, not a second header.
-assert.match(futu, /new TrendChartComponent\(\{manual:true,variant:"us-stock"\}\)/, "Futu trend must mount the trend component's us-stock surface");
+assert.match(futu, /new TrendChartComponent\(\{manual:true,variant:"us-stock",/, "Futu trend must mount the trend component's us-stock surface");
 assert.doesNotMatch(futu, /productQuoteHeaderShell/, "Futu trend must not build a second product header");
 
 const orderbookHeaderRule = css.match(/\.product-quote-header\.compact\s*\{[^}]*\}/g)?.at(-1) || "";

@@ -145,7 +145,7 @@ async function setup(base, settingsHtml) {
     if (p === "/api/config/storage_retention") {
       return json({ ok: true, pointer: { latest: 2, active: 2 }, latest: { values: { sources: { shioaji: { persist: true, retention_days: 20 }, futu: { persist: false, retention_days: null } } } } });
     }
-    if (p === "/api/config/training_data") return json({ ok: true, pointer: { latest: 1, active: 1 }, latest: { values: { retention_days: 250, window_trading_days: 20 } } });
+    if (p === "/api/config/training_data") return json({ ok: true, pointer: { latest: 1, active: 1 }, latest: { values: { retention_days: 250, window_trading_days: null } } });
     if (p === "/api/config/closing_data") return json({ ok: true, pointer: { latest: 1, active: 1 }, latest: { values: { url: "" } } });
     if (p === "/api/config/query_cache") return json({ ok: true, pointer: { latest: 1, active: 1 }, latest: { values: { retention_days: 7 } } });
     if (p === "/api/config/kbar_retention") return json({ ok: true, pointer: { latest: 1, active: 1 }, latest: { values: { months: { 1: 3, 5: 5, 15: 7, 30: 9, 60: 11 } } } });
@@ -231,9 +231,20 @@ async function checks() {
   if ($("storageLocationPending").hidden || !$("storageLocationPending").textContent.includes("目前使用 D:\\LM_STK")) fail("a chosen folder says it is not in use yet");
   if (save.disabled) fail("a chosen folder can be saved");
   if (document.querySelector("#storageLocationInput, [data-settings-panel=storage] input[type=text]:not(#closingDataUrl)")) fail("no typed location");
+  const windowSelect = $("trainingWindowSelect");
+  if (windowSelect.value !== "forever" || windowSelect.selectedOptions[0].textContent !== "全部（最多 250 個交易日）") fail(`null is every complete date: ${windowSelect.selectedOptions[0]?.textContent}`);
+  if ($("trainingRetentionSelect").options[$("trainingRetentionSelect").options.length - 1].textContent !== "永久") fail("the retention's own word for no limit");
   const persist = document.querySelectorAll('#storageRetentionGroup input.settings-switch');
   if (persist.length !== 2 || !persist[0].checked || persist[1].checked) fail("each source is a switch");
-  if (document.querySelectorAll('#storageRetentionGroup select').length !== 1) fail("only a kept source has its 保存 row");
+  const days = () => [...document.querySelectorAll('#storageRetentionGroup select')].map((select) => select.value).join(" ");
+  if (days() !== "20") fail(`only a kept source has its 保存 row: ${days()}`);
+  // Turned on, a source is kept forever until the user says how long: nothing recorded is dropped by a switch.
+  persist[1].click();
+  if (days() !== "20 forever") fail(`a source turned on is kept forever: ${days()}`);
+  document.querySelectorAll('#storageRetentionGroup input.settings-switch')[1].click();
+  // One row says the history is stored packed, with nothing to switch.
+  const packed = document.querySelector('#storageRetentionGroup [data-morph-key="packed"]');
+  if (!packed?.textContent.includes("壓縮") || packed.querySelector("input, select, button")) fail("how the history is stored is said once");
   // A saved folder on its way: the copy's progress under the row, followed without reopening the page.
   const onTheWay = (apply_operation, pointer = { latest: 2, active: 1 }) => ({ ok: true, pointer, latest: { values: { historical_root: "E:\\LM_STK" } },
     active: { values: { historical_root: "D:\\LM_STK" } }, apply_operation });
@@ -452,7 +463,7 @@ async function checks() {
   if (futuRows[1].querySelector("button")) fail("the leaving row has nothing to press");
   if (!subRows()[2].querySelector("[data-remove-row]").disabled) fail("a stock only in a holding cannot be removed from a page");
   if ($("subSaveBtn") || $("subResetBtn")) fail("no 儲存 or 還原: a change takes effect at once");
-  // Layout (user 11-14): both quotas side by side at the top, 零股 with 大盤, one list at a time under 台股 / 美股與加密貨幣.
+  // Layout (user 11-14): both quotas side by side at the top, 零股 with 大盤, one list at a time under 永豐 / 富途.
   const subPanel = document.querySelector('[data-settings-panel="subscription"]');
   const pair = subPanel.querySelector(".settings-quota-pair");
   const [shioajiBox, futuBox] = [$("subShioajiUsed"), $("subFutuUsed")].map((n) => n.closest(".settings-quota").getBoundingClientRect());
@@ -463,7 +474,8 @@ async function checks() {
   if (!(order[0] < order[1] && order[1] < order[2])) fail(`大盤, then the lists, then 產業指數: ${order}`);
   const listShown = (source) => !document.querySelector(`[data-sub-list="${source}"]`).hidden;
   const thumb = () => $("subSourceSeg").querySelector(".settings-seg-thumb");
-  if (!listShown("shioaji") || listShown("futu") || $("subStockAllOn").hidden) fail("台股 is shown first, with 全部開啟");
+  if (!listShown("shioaji") || listShown("futu") || $("subStockAllOn").hidden) fail("永豐 is shown first, with 全部開啟");
+  if ([...$("subSourceSeg").querySelectorAll("button")].map((b) => b.textContent).join(",") !== "永豐,富途") fail("the lists are named by their broker");
   const shioajiTab = $("subSourceSeg").querySelector('[data-sub-source="shioaji"]');
   // Where the sliding background goes (its CSS transition is not advanced in an offscreen test window).
   const under = (tab) => thumb()?.style.getPropertyValue("--settings-seg-left") === `${tab.offsetLeft}px`
@@ -472,13 +484,13 @@ async function checks() {
   const opsBeforeSwitch = window.__calls.filter((c) => c.path === "/api/subscriptions/ops").length;
   $("subSourceSeg").querySelector('[data-sub-source="futu"]').click();
   await wait(50);
-  if (listShown("shioaji") || !listShown("futu") || !$("subStockAllOn").hidden) fail("美股與加密貨幣 shows the Futu list, without 全部開啟");
+  if (listShown("shioaji") || !listShown("futu") || !$("subStockAllOn").hidden) fail("富途 shows the Futu list, without 全部開啟");
   const futuTab = $("subSourceSeg").querySelector('[data-sub-source="futu"]');
-  if (!under(futuTab)) fail(`the background slides under 美股與加密貨幣: ${thumb()?.getAttribute("style")}`);
+  if (!under(futuTab)) fail(`the background slides under 富途: ${thumb()?.getAttribute("style")}`);
   if (window.__calls.filter((c) => c.path === "/api/subscriptions/ops").length !== opsBeforeSwitch) fail("switching the list changes no subscription");
   shioajiTab.click();
   await wait(50);
-  if (!listShown("shioaji") || listShown("futu")) fail("back to 台股");
+  if (!listShown("shioaji") || listShown("futu")) fail("back to 永豐");
   // 明細 and 五檔 are one switch, 現貨 (user 11-13): no separate pills, on a row or under its 期貨.
   if (document.querySelector('[data-settings-panel="subscription"] [data-lane]')) fail("no separate 明細／五檔 pills");
   if (subRows().map((r) => r.querySelector("[data-spot]")?.textContent).join(",") !== "現貨,現貨,現貨") fail("one 現貨 per stock");
@@ -517,13 +529,14 @@ async function checks() {
   $("subOddLots").click();
   await wait(150);
   if ($("subOddLots").checked || $("subOddLotsNote").textContent !== "額度夠才訂") fail("零股 off again");
-  // A product with only one of the two (富途 US.AAPL: 明細 only) shows 現貨 off; pressing it turns on what is missing.
+  // A product with only one of the two (富途 US.AAPL: 明細 only) shows 訂閱 off; pressing it turns on what is missing.
   const aapl = $("subFutuRows").querySelector("[data-spot]");
-  if (!aapl || aapl.classList.contains("is-active")) fail("明細 alone is not 現貨");
+  if (!aapl || aapl.classList.contains("is-active")) fail("明細 alone is not 訂閱");
+  if (aapl.textContent !== "訂閱") fail(`a Futu product's switch is 訂閱: ${aapl.textContent}`);
   aapl.click();
   await wait(150);
   if (opsOf(sent().at(-1)) !== "US.AAPL.orderbook=true") fail(`only the missing one is sent: ${opsOf(sent().at(-1))}`);
-  if (!$("subFutuRows").querySelector("[data-spot]").classList.contains("is-active")) fail("both on: 現貨 on");
+  if (!$("subFutuRows").querySelector("[data-spot]").classList.contains("is-active")) fail("both on: 訂閱 on");
 
   // The connection slots are a subscription plan: without the SDK, or with the broker not connected, the quota says so
   // instead of reading as live connections (user 11-13).
@@ -619,6 +632,9 @@ app.whenReady().then(async () => {
             document.querySelector(".page-frame-scroll").scrollTop = 520; window.__reduce = false`);
           await new Promise((resolve) => setTimeout(resolve, 500));
           await capture(win, shots, "app-subscription-lower");
+          await win.webContents.executeJavaScript(`document.querySelector('#subSourceSeg [data-sub-source="futu"]').click()`);
+          await new Promise((resolve) => setTimeout(resolve, 500));
+          await capture(win, shots, "app-subscription-futu");
           await win.webContents.executeJavaScript(`document.querySelector(".page-frame-scroll").scrollTop = 0`);
         }
       }

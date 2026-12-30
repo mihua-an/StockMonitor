@@ -38,7 +38,7 @@ for (const [text, want] of clockCases) assert.deepEqual(t.parseExchangeClock(tex
 for (const bad of ["", null, "24:00", "12:60", "12:00:60", "abc", "1205", "x 09:05"]) assert.equal(t.parseExchangeClock(bad), null, String(bad));
 
 // The features read the clock through it: the same input gives the same answer everywhere.
-const { replayClockSeconds } = await import("../ui/renderer/js/features/account/analytics.js");
+const { replayClockSeconds } = await import("../ui/renderer/js/features/account/pair_replay_model.js");
 const { normalizeHistoryClockText } = await import("../ui/renderer/js/features/history/history_values.js");
 for (const [text, want] of clockCases) {
   assert.equal(replayClockSeconds(text), want.secondsOfDay, text);

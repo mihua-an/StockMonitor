@@ -7,7 +7,7 @@
 // stock's `futures` with the months the contract table lists, an index future's `index_futures`), read again when any
 // window saves the pages or the 訂閱偏好.
 
-import { apiGet } from "../../core/api.js";
+import { apiGetOk } from "../../core/api.js";
 import { notifyEach } from "../../core/listeners.js";
 import { readJsonPreference, writePreference } from "../../core/preferences.js";
 import { setProductDerivedNames } from "../../core/instrument_names.js";
@@ -60,8 +60,13 @@ export function setProductSidesView(view = {}) {
   notifyEach(listeners, "product sides", null);
 }
 
+// The answer names each product, so it waits for the product catalog: after a provider rewrote its master, a starting
+// app_api builds that first (22 s measured), longer than the ordinary request deadline.
+const SIDES_TIMEOUT_MS = 120_000;
+
+/** Reads every product's sides again. A read that fails throws and leaves the sides as they are. */
 export async function loadProductSides() {
-  setProductSidesView(await apiGet("/api/subscriptions"));
+  setProductSidesView(await apiGetOk("/api/subscriptions", { timeoutMs: SIDES_TIMEOUT_MS }));
 }
 
 export function subscribeProductSides(listener) {

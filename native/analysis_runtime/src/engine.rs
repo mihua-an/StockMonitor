@@ -404,7 +404,7 @@ impl Engine {
         match id.trading_date.as_str().cmp(date.as_str()) {
             std::cmp::Ordering::Less => true,
             std::cmp::Ordering::Greater => false,
-            std::cmp::Ordering::Equal => self.cal.segments(id.cal_key()).iter().map(|s| s.start).min().is_none_or(|start| start <= minute),
+            std::cmp::Ordering::Equal => self.cal.segments(id.cal_key(false)).iter().map(|s| s.start).min().is_none_or(|start| start <= minute),
         }
     }
 

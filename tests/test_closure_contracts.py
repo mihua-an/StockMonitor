@@ -10,7 +10,7 @@ from unittest.mock import Mock
 from zoneinfo import ZoneInfo
 
 from service.market.history.historical_store import HistoricalStore
-from tests.historical_fixtures import event, needs_verifier, write_partition
+from tests.historical_fixtures import event, needs_verifier, write_events, write_partition
 from service.market.lifecycle.rollover import ActiveMarketSession, SessionOrchestrator
 from service.market.shared import materialization_ledger as ml
 from tests.market_runtime_evidence_fake import FakeMarketRuntimeEvidence, FakeSink
@@ -212,7 +212,7 @@ def _artifact(root, code="2330", *, events=2, tamper=False, market="STK", sessio
                           source="shioaji", market=market, logical_code=code, trading_date=DATE, session=session,
                           completeness="complete", schema="v1")
     if tamper:
-        (part / "events.jsonl").write_bytes(raw + b"x\n")
+        write_events(part, raw + b"x\n")
 
 
 @needs_verifier

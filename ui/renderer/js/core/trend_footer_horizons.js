@@ -1,4 +1,4 @@
-// Which two model horizons the 個股走勢 footer shows as "N分上漲 / N分下跌".
+// Which two model horizons the 個股走勢 footer shows as 波動 N (up / down).
 //
 // The horizon list itself is owned by config/prediction_horizons.json (allowed_minutes / default_enabled_minutes);
 // tests/trend_footer_horizons_contract.mjs keeps these two constants equal to it.

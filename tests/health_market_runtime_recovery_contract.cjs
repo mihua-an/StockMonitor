@@ -6,7 +6,7 @@ const { MarketRuntimeHost } = require("../health/services/market_runtime_host.js
 
 function host(sequence, timing) {
   const h = new MarketRuntimeHost({ fs: {}, path: {}, effective: { services: { market_runtime: { host: "127.0.0.1", port: 1 } } },
-    timing: { firstAnswerMs: 200, scanLimitMs: 300, stallMs: 120, limitMs: 2000, pollMs: 10, ...timing } });
+    timing: { firstAnswerMs: 200, scanLimitMs: 300, stallMs: 120, pollMs: 10, ...timing } });
   let i = 0;
   h.portPresent = async () => true;   // A listens at once; what it answers is the sequence
   h.health = async () => sequence[Math.min(i++, sequence.length - 1)];
@@ -28,10 +28,12 @@ const recovering = (phase, replayed, total = 100) => ({ ...id, status: "recoveri
   const stuck = host([recovering("replaying", 40)]);
   await assert.rejects(stuck.waitServing(null), /stalled/);
 
-  // A replay that keeps advancing past the old fixed timeout is NOT killed.
+  // A replay that keeps advancing is NOT killed, however long it runs (300 polls here, ~3 s: longer than any fixed
+  // limit this test once allowed; 12-17 the whole-WAL replay after a checkpoint change ran ~1.7 h and a 20-minute cap
+  // killed it and restarted it from zero).
   let n = 0;
   const slow = host([], { stallMs: 200 });
-  slow.health = async () => (++n < 40 ? recovering("replaying", n) : { ...id, status: "healthy" });
+  slow.health = async () => (++n < 300 ? recovering("replaying", n, 1000) : { ...id, status: "healthy" });
   assert.equal((await slow.waitServing(null)).status, "healthy");
 
   // Nothing answering at all still fails.

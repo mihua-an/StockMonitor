@@ -25,8 +25,8 @@ const holdingsModule = await import("../ui/renderer/js/features/realtime/ledger_
 // the 庫存 page's net 未實現 under the position's closing_terms (AccountingCore.closing_terms).
 const tw = { amount_rounding: "floor", fee_rate: "0.000399", min_fee: "1", fee_rounding: "ceil", sell_tax_rate: "0.003", tax_rounding: "floor" };
 const us = { amount_rounding: "cent", fee_rate: "0.0008", min_fee: "0", fee_rounding: "cent", sell_tax_rate: "0.0000206", tax_rounding: "cent" };
-const holdings = [{ code: "2330", position_qty: 2000, avg_cost: 100, cost_amount: 200080, closing_terms: tw },
-  { code: "2344", position_qty: 1000, avg_cost: 50, cost_amount: 50020, closing_terms: tw }];
+const holdings = [{ code: "2330", market: "tw", position_qty: 2000, avg_cost: 100, cost_amount: 200080, closing_terms: tw },
+  { code: "2344", market: "tw", position_qty: 1000, avg_cost: 50, cost_amount: 50020, closing_terms: tw }];
 const priced = renderedCells(rowCells({ code: "2330", name: "台積電", current: 110 }, ["name", "position_qty", "position_avg_cost", "position_pnl", "position_pnl_pct"],
   new Map(holdings.map((item) => [item.code, item]))));
 assert.match(priced, /<td class="">2,000<\/td>/, "持股");
@@ -37,12 +37,18 @@ const unpriced = renderedCells(rowCells({ code: "2344", name: "華邦電" }, ["p
   new Map(holdings.map((item) => [item.code, item]))));
 assert.equal(unpriced, '<td class="">1,000</td><td class="">--</td><td class="">--</td>', "no live price: 損益 is unavailable, not 0");
 const loss = renderedCells(rowCells({ code: "2344", current: 45 }, ["position_pnl"], new Map(holdings.map((item) => [item.code, item]))));
-assert.equal(loss, '<td class="price-down">-5,173</td>');
+assert.equal(loss, '<td class="price-down">5,173</td>', "the size only: the colour says it is a loss");
 const lossPct = renderedCells(rowCells({ code: "2344", current: 45 }, ["position_pnl_pct"], new Map(holdings.map((item) => [item.code, item]))));
-assert.equal(lossPct, '<td class="price-down">10.34%</td>', "a loss's 損益% has its minus sign, not only the colour");
-const usd = renderedCells(rowCells({ code: "NOK", current: 10.33 }, ["position_pnl"],
-  new Map([["NOK", { code: "NOK", position_qty: 4, avg_cost: 9.4275, cost_amount: 37.71, closing_terms: us }]])));
-assert.equal(usd, '<td class="price-up">3.58</td>', "a US holding keeps cents (41.32 - fee 0.03 - 37.71), not a rounded 4");
+assert.equal(lossPct, '<td class="price-down">10.34%</td>', "and so does 損益%");
+const nok = (price, more = {}) => renderedCells(rowCells({ code: "NOK", current: price }, ["position_pnl", "position_pnl_pct", "position_avg_cost"],
+  new Map([["NOK", { code: "NOK", market: "us", position_qty: 4, avg_cost: 9.4275, cost_amount: 37.71, closing_terms: us, ...more }]])));
+assert.equal(nok(10.33), '<td class="price-up">3.58</td><td class="price-up">9.49%</td><td class="">9.4275</td>', "a US holding keeps cents (41.32 - fee 0.03 - 37.71), not a rounded 4, and its price a share up to four decimals");
+// Breaking even: 41.32 - 0.03 - 41.29 leaves 7e-15 in floats, which is no gain.
+assert.equal(nok(10.33, { cost_amount: 41.29 }), '<td class="price-flat">0.00</td><td class="price-flat">0.00%</td><td class="">9.4275</td>', "nothing gained is flat");
+const dear = new Map([["2330", { code: "2330", market: "tw", position_qty: 1000, avg_cost: 1085.5, cost_amount: 1085500 }], ["US.BRK", { code: "US.BRK", market: "us", position_qty: 1, avg_cost: 1234.5, cost_amount: 1234.5 }]]);
+assert.deepEqual(["2330", "US.BRK"].map((code) => renderedCells(rowCells({ code }, ["position_avg_cost"], dear))), ['<td class="">1,085.50</td>', '<td class="">1,234.50</td>'], "as the ledger pages write it");
+// A move of nothing is written with its decimals too, like the card's.
+assert.equal(renderedCells(rowCells({ code: "2330", chg_1m: 0 }, ["chg_1m"])), '<td class="price-flat">0.00%</td>');
 
 // --- sorting by 損益 uses the same computation
 const sortBody = { matches: () => false };
@@ -57,8 +63,8 @@ assert.ok(!REALTIME_QUOTE_COLUMNS.some((column) => column.id.startsWith("positio
 assert.deepEqual(REALTIME_HOLDING_COLUMNS.map((column) => column.title), ["股數", "損益", "損益%", "成本/股", "成本"]);
 
 // --- 成本 (total) cell: the ledger's cost_amount; whole NT dollars, cents for a US holding
-const costs = new Map([["2330", { code: "2330", position_qty: 2000, avg_cost: 100, cost_amount: 200000 }],
-  ["NOK", { code: "NOK", position_qty: 4, avg_cost: 9.42, cost_amount: 37.68 }]]);
+const costs = new Map([["2330", { code: "2330", market: "tw", position_qty: 2000, avg_cost: 100, cost_amount: 200000 }],
+  ["NOK", { code: "NOK", market: "us", position_qty: 4, avg_cost: 9.42, cost_amount: 37.68 }]]);
 assert.equal(renderedCells(rowCells({ code: "2330" }, ["position_cost_amount"], costs)), '<td class="">200,000</td>');
 assert.equal(renderedCells(rowCells({ code: "NOK" }, ["position_cost_amount"], costs)), '<td class="">37.68</td>');
 
@@ -123,7 +129,7 @@ const holdingsSource = readFileSync(new URL("../ui/renderer/js/features/realtime
 assert.ok(!holdingsSource.includes("stock-monitor:actual-positions-changed"));
 assert.ok(!holdingsSource.includes('setInterval('), "no polling");
 const realtimeSource = realtimePageSource();
-assert.match(realtimeSource, /setRealtimeQuoteHoldings\(!productListOverviewOnly && holdingPages\.has\(activeWatchPageId\) \? page\.items : null\)/);
+assert.match(realtimeSource, /setRealtimeQuoteHoldings\(holdingPages\.has\(activeWatchPageId\) \? page\.items : null\)/);
 const futuSource = readFutuComponentSources();
 assert.match(futuSource, /holdings:this\.holdingPages\.get\(this\.activePageId\)\?\.items\?\?null/);
 assert.match(futuSource, /holdings:current\.holdings/);

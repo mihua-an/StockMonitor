@@ -308,8 +308,14 @@ fn a_writes_its_cutoffs_and_the_manager_keeps_only_the_current_and_previous_futu
     assert!(old_us.exists() && crypto.exists(), "A never removes stored history");
     let rolled = market_runtime::historical_store::read_cutoffs(&cutoffs).unwrap();
     assert!(rolled.contains_key("futu|US|FULL"), "{rolled:?}");
+    // The user keeps Futu for its own session only (設定 → 資料儲存).
+    let retention = root.join("settings").join("storage_retention");
+    std::fs::create_dir_all(retention.join("revisions")).unwrap();
+    std::fs::write(retention.join("pointer.json"), r#"{"active":1}"#).unwrap();
+    std::fs::write(retention.join("revisions").join("r000001.json"), json!({"revision": 1, "values": {"sources": {
+        "shioaji": {"persist": true, "retention_days": 3}, "futu": {"persist": false, "retention_days": null}}}}).to_string()).unwrap();
     let store = market_runtime::historical_store::Store::new(market_runtime::historical_store::StoreConfig {
-        root: historical.clone(), cutoffs: Some(cutoffs), config_root: None, traded_codes_dir: None });
+        root: historical.clone(), cutoffs: Some(cutoffs), config_root: Some(root.join("settings")), traded_codes_dir: None });
     store.prune().unwrap();
     assert!(!old_us.exists(), "a US session before the previous one is removed");
     assert!(new_us.exists(), "the current / previous session stays");

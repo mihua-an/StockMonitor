@@ -110,7 +110,7 @@ mod replay_timeline_tests {
             e
         }).collect();
         let due = crate::replay::due_times(&events);
-        let committed = crate::replay::Committed { content_hash: "h".into(), lines: events.len() as u64 };
+        let committed = crate::replay::Committed { content_hash: "h".into(), lines: events.len() as u64, manifest: serde_json::Value::Null };
         let loaded = crate::replay::Loaded { events, due, unreadable: 0, committed };
         let recording = std::sync::Arc::new(crate::replay::Recording::new(partition, std::path::PathBuf::from("p"), loaded));
         let steps = recording.steps.len();

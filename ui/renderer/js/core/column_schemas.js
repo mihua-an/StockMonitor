@@ -15,11 +15,11 @@ export const EVENT_FEED_COLUMNS = defineColumnSchema(withCapabilities([
   { id: "name", title: "股名", width: 82, minWidth: 60, flex: 1.0, className: "event-feed-col-name", colClassName: "event-feed-col-name" },
   { id: "info", title: "資訊", minWidth: 82, flex: 3.5, align: "center", className: "event-feed-col-info", colClassName: "event-feed-col-info" },
   // The model's predictions when the event triggered (Rust B writes them into the event: model_predictions[slot]).
-  // Shown as the minutes and a trend icon in the user's 漲跌 colours; the full title is the tooltip.
-  { id: "model_3m_up", slot: "3m_up", title: slotLabel("3m_up"), shortTitle: "3", icon: "trend-up", width: 64, minWidth: 54, flex: 1, className: "event-feed-col-up", colClassName: "event-feed-col-up" },
-  { id: "model_3m_down", slot: "3m_down", title: slotLabel("3m_down"), shortTitle: "3", icon: "trend-down", width: 64, minWidth: 54, flex: 1, className: "event-feed-col-down", colClassName: "event-feed-col-down" },
-  { id: "model_5m_up", slot: "5m_up", title: slotLabel("5m_up"), shortTitle: "5", icon: "trend-up", width: 64, minWidth: 54, flex: 1, className: "event-feed-col-up", colClassName: "event-feed-col-up" },
-  { id: "model_5m_down", slot: "5m_down", title: slotLabel("5m_down"), shortTitle: "5", icon: "trend-down", width: 64, minWidth: 54, flex: 1, className: "event-feed-col-down", colClassName: "event-feed-col-down" },
+  // Shown as 波動, the minutes and a trend icon in the user's 漲跌 colours; the full title is the tooltip.
+  { id: "model_3m_up", slot: "3m_up", title: slotLabel("3m_up"), shortTitle: "波動3", icon: "trend-up", width: 64, minWidth: 60, flex: 1, className: "event-feed-col-up", colClassName: "event-feed-col-up" },
+  { id: "model_3m_down", slot: "3m_down", title: slotLabel("3m_down"), shortTitle: "波動3", icon: "trend-down", width: 64, minWidth: 60, flex: 1, className: "event-feed-col-down", colClassName: "event-feed-col-down" },
+  { id: "model_5m_up", slot: "5m_up", title: slotLabel("5m_up"), shortTitle: "波動5", icon: "trend-up", width: 64, minWidth: 60, flex: 1, className: "event-feed-col-up", colClassName: "event-feed-col-up" },
+  { id: "model_5m_down", slot: "5m_down", title: slotLabel("5m_down"), shortTitle: "波動5", icon: "trend-down", width: 64, minWidth: 60, flex: 1, className: "event-feed-col-down", colClassName: "event-feed-col-down" },
 ], { divider: false, sortable: false, resizable: true }), { id: "eventFeed" });
 
 const tickDetailsColumns = (volume) => defineColumnSchema(withCapabilities([
@@ -38,56 +38,21 @@ export const TICK_DETAILS_COLUMNS = tickDetailsColumns();
 // (its text and the cell's padding beside the scrollbar), taken from the other columns when the pane is narrow.
 export const FUTU_TICK_DETAILS_COLUMNS = tickDetailsColumns({ minWidth: 80, hardMinWidth: 80 });
 
-export const ACCOUNT_STOCK_NORMAL_TRADE_COLUMNS = defineColumnSchema(withCapabilities([
-  { id: "date", title: "日期" }, { id: "qty", title: "股數" }, { id: "entry", title: "進場" },
-  { id: "exit", title: "出場" }, { id: "hold", title: "持有" }, { id: "buy", title: "買進" },
-  { id: "sell", title: "賣出" }, { id: "profit", title: "損益" }, { id: "roi", title: "收益%" },
-  { id: "fee", title: "手續費" }, { id: "tax", title: "交易稅" },
-], { divider: false, sortable: false, resizable: false }), { id: "accountStockNormalTrade" });
-
-export const ACCOUNT_STOCK_DAYTRADE_COLUMNS = defineColumnSchema(withCapabilities([
-  { id: "date", title: "日期" }, { id: "direction", title: "方向" }, { id: "qty", title: "股數" },
-  { id: "entry", title: "進場" }, { id: "exit", title: "出場" }, { id: "hold", title: "持有" },
-  { id: "buy", title: "買進" }, { id: "sell", title: "賣出" }, { id: "profit", title: "損益" },
-  { id: "roi", title: "收益%" }, { id: "fee", title: "手續費" }, { id: "tax", title: "交易稅" },
-  { id: "action", title: "" },
-], { divider: false, sortable: false, resizable: false }), { id: "accountStockDaytrade" });
-
 // 模擬帳務 (paper_ledger_component.js): fixed shares of the pane's width, so a vertical scrollbar never makes a row
 // scroll sideways; an opened row's lines sit under the same columns.
 export const PAPER_LEDGER_ORDER_COLUMNS = defineColumnSchema(withCapabilities([
-  { id: "name", title: "股名", align: "left", width: "20%" }, { id: "price", title: "價格", width: "15%" },
-  { id: "qty", title: "數量", width: "24%" }, { id: "state", title: "狀態／時間", width: "25%" }, { id: "op", title: "", width: "16%" },
+  { id: "name", title: "股名", align: "left", width: "20%" }, { id: "price", title: "價格", width: "18%" },
+  { id: "qty", title: "數量", width: "22%" }, { id: "state", title: "狀態／時間", width: "24%" }, { id: "op", title: "", width: "16%" },
 ], { divider: false, sortable: false, resizable: false }), { id: "paperLedgerOrders" });
 
-// 模擬帳務 委託紀錄 (paper_order_history_view.js): 歷史委託, whose first cell holds a row's expand caret, and 歷史成交.
-export const PAPER_HISTORY_ORDER_COLUMNS = defineColumnSchema(withCapabilities([
-  { id: "time", title: "時間" }, { id: "name", title: "股名" }, { id: "price", title: "價格" }, { id: "qty", title: "委託" },
-  { id: "filled", title: "成交" }, { id: "avg", title: "均價" }, { id: "tif", title: "條件" }, { id: "kind", title: "類型" },
-  { id: "state", title: "狀態" }, { id: "reason", title: "原因" },
-], { divider: false, sortable: false, resizable: false }), { id: "paperHistoryOrders" });
-
-export const PAPER_HISTORY_FILL_COLUMNS = defineColumnSchema(withCapabilities([
-  { id: "time", title: "時間" }, { id: "name", title: "股名" }, { id: "price", title: "價格" }, { id: "qty", title: "股數" },
-  { id: "gross", title: "價金" }, { id: "fee", title: "手續費" }, { id: "tax", title: "稅" }, { id: "cash", title: "應收付" },
-  { id: "kind", title: "類型" }, { id: "origin", title: "來源" },
-], { divider: false, sortable: false, resizable: false }), { id: "paperHistoryFills" });
-
 export const PAPER_LEDGER_REALIZED_COLUMNS = defineColumnSchema(withCapabilities([
-  { id: "name", title: "股名", align: "left", width: "27%" }, { id: "qty", title: "股數", width: "14%" },
-  { id: "buy", title: "買價", width: "17%" }, { id: "sell", title: "賣價", width: "23%" }, { id: "profit", title: "損益", width: "19%" },
+  { id: "name", title: "股名", align: "left", width: "25%" }, { id: "qty", title: "股數", width: "14%" },
+  { id: "buy", title: "買價", width: "21%" }, { id: "sell", title: "賣價", width: "21%" }, { id: "profit", title: "損益", width: "19%" },
 ], { divider: false, sortable: false, resizable: false }), { id: "paperLedgerRealized" });
 
 export const PAPER_LEDGER_POSITION_COLUMNS = defineColumnSchema(withCapabilities([
   { id: "name", title: "股名", align: "left", width: "40%" }, { id: "qty", title: "股數", width: "28%" }, { id: "pnl", title: "總損益", width: "32%" },
 ], { divider: false, sortable: false, resizable: false }), { id: "paperLedgerPositions" });
-
-export const ACCOUNT_DAYTRADE_DETAIL_COLUMNS = defineColumnSchema(withCapabilities([
-  { id: "date", title: "日期" }, { id: "code", title: "股號" }, { id: "name", title: "股名" },
-  { id: "direction", title: "方向" }, { id: "entry", title: "進場" }, { id: "exit", title: "出場" },
-  { id: "hold", title: "持有" }, { id: "profit", title: "損益" }, { id: "roi", title: "收益%" },
-  { id: "buy", title: "買進" }, { id: "sell", title: "賣出" }, { id: "trend", title: "走勢" },
-], { divider: false, sortable: false, resizable: false }), { id: "accountDaytradeDetail" });
 
 // No column declares a minimum: each one's is what its title and the values in its rows need now, measured as they
 // are drawn (realtime_quote_table.js, core/column_content_width.js). A fixed minimum sized for the widest value a
@@ -146,76 +111,6 @@ export function realtimeQuoteColumnsFor(keys = [], { holdings = false } = {}) {
   return [...wanted].map((id) => byId.get(id)).filter(Boolean);
 }
 
-export const ACCOUNT_HOLDINGS_COLUMNS = defineColumnSchema(withCapabilities([
-  { id: "code", title: "股號" },
-  { id: "name", title: "股名" },
-  { id: "qty", title: "庫存" },
-  { id: "avg_cost", title: "平均成本" },
-  { id: "cost_amount", title: "成本總額" },
-  { id: "unrealized_pnl", title: "未實現損益" },
-  { id: "unrealized_pnl_pct", title: "未實現損益%" },
-], { divider: false, sortable: false, resizable: false }), { id: "accountHoldings" });
-
-export const ACCOUNT_STOCK_STATS_COLUMNS = defineColumnSchema(withCapabilities([
-  { id: "code", title: "股號", sortKey: "code", colClassName: "stock-col-code" },
-  { id: "name", title: "股名", sortKey: "name", colClassName: "stock-col-name" },
-  { id: "holding_qty", title: "庫存", sortKey: "holding_qty", colClassName: "stock-col-qty" },
-  { id: "holding_cost", title: "庫存成本", sortKey: "holding_cost", colClassName: "stock-col-money" },
-  { id: "total_profit", title: "淨損益", sortKey: "total_profit", colClassName: "stock-col-money" },
-  { id: "daytrade_profit", title: "當沖淨損益", sortKey: "daytrade_profit", colClassName: "stock-col-money" },
-  { id: "daytrade_win_rate", title: "當沖勝率", sortKey: "daytrade_win_rate", colClassName: "stock-col-rate" },
-  { id: "long_profit", title: "多單收益", sortKey: "long_profit", colClassName: "stock-col-money" },
-  { id: "short_profit", title: "空單收益", sortKey: "short_profit", colClassName: "stock-col-money" },
-  { id: "daytrade_profit_loss_ratio", title: "當沖盈虧比", sortKey: "daytrade_profit_loss_ratio", colClassName: "stock-col-ratio" },
-  { id: "long_profit_loss_ratio", title: "多單盈虧比", sortKey: "long_profit_loss_ratio", colClassName: "stock-col-ratio" },
-  { id: "short_profit_loss_ratio", title: "空單盈虧比", sortKey: "short_profit_loss_ratio", colClassName: "stock-col-ratio" },
-].map((column) => ({ ...column, sortable: Boolean(column.sortKey) })), { divider: false, resizable: false }), { id: "accountStockStats" });
-
-export const ACCOUNT_DAILY_COLUMNS = defineColumnSchema(withCapabilities([
-  { id: "date", title: "日期", sortKey: "date" },
-  { id: "settlement", title: "交割款", sortKey: "settlement" },
-  { id: "today_realized", title: "交易實現", sortKey: "today_realized" },
-  { id: "normal_profit", title: "現股實現", sortKey: "normal_profit" },
-  { id: "daytrade_profit", title: "當沖實現", sortKey: "daytrade_profit" },
-  { id: "daytrade_profit_loss_ratio", title: "當沖盈虧比", sortKey: "daytrade_profit_loss_ratio" },
-  { id: "normal_trade_diff", title: "現股買賣", sortKey: "normal_trade_diff" },
-  { id: "long_profit", title: "多單收益", sortKey: "long_profit" },
-  { id: "short_profit", title: "空單收益", sortKey: "short_profit" },
-  { id: "cumulative_normal_profit", title: "現股累積實現", sortKey: "cumulative_normal_profit" },
-  { id: "cumulative_daytrade_profit", title: "當沖累積實現", sortKey: "cumulative_daytrade_profit" },
-].map((column) => ({ ...column, sortable: Boolean(column.sortKey) })), { divider: false, resizable: false }), { id: "accountDaily" });
-
-export const ACCOUNT_RANKING_COLUMNS = defineColumnSchema(withCapabilities([
-  { id: "date", title: "日期" }, { id: "code", title: "股號" }, { id: "direction", title: "方向" },
-  { id: "entry", title: "進場" }, { id: "exit", title: "出場" }, { id: "hold", title: "持有" },
-  { id: "profit", title: "損益" }, { id: "roi", title: "收益%" }, { id: "trend", title: "走勢" },
-], { divider: false, sortable: false, resizable: false }), { id: "accountRanking" });
-
-export const ACCOUNT_DIRECTION_REPORT_COLUMNS = defineColumnSchema(withCapabilities([
-  { id: "date", title: "日期" }, { id: "code", title: "股號" }, { id: "name", title: "股名" },
-  { id: "entry", title: "進場" }, { id: "exit", title: "出場" }, { id: "hold", title: "持有" },
-  { id: "direction", title: "方向" }, { id: "buy", title: "買進" }, { id: "sell", title: "賣出" },
-  { id: "profit", title: "損益" }, { id: "roi", title: "收益%", headerId: "actualDirectionReportCount" },
-], { divider: false, sortable: false, resizable: false }), { id: "accountDirectionReport" });
-
-export const ACCOUNT_RAW_TRADES_COLUMNS = defineColumnSchema(withCapabilities([
-  { id: "date", title: "日期" }, { id: "time", title: "時間" }, { id: "code", title: "股號" },
-  { id: "name", title: "股名" }, { id: "action", title: "買賣" }, { id: "qty", title: "股數" },
-  { id: "price", title: "單價" }, { id: "avg_price", title: "均價" }, { id: "fee", title: "手續費" },
-  { id: "tax", title: "交易稅" },
-], { divider: false, sortable: false, resizable: false }), { id: "accountRawTrades" });
-
-export const ACCOUNT_PAIR_COLUMNS = defineColumnSchema(withCapabilities([
-  { id: "date", title: "日期", sortKey: "date" },
-  { id: "total_profit", title: "總損益", sortKey: "total_profit" },
-  { id: "daytrade_profit", title: "當沖收益", sortKey: "daytrade_profit" },
-  { id: "normal_profit", title: "一般收益", sortKey: "normal_profit" },
-  { id: "long_profit", title: "多單收益", sortKey: "long_profit" },
-  { id: "short_profit", title: "空單收益", sortKey: "short_profit" },
-  { id: "cumulative_normal_profit", title: "現股累積實現", sortKey: "cumulative_normal_profit" },
-  { id: "cumulative_daytrade_profit", title: "當沖累積實現", sortKey: "cumulative_daytrade_profit" },
-].map((column) => ({ ...column, sortable: Boolean(column.sortKey) })), { divider: false, resizable: false }), { id: "accountPairs" });
-
 
 
 // Model Center/DataGrid headers are not static HTML. They use
@@ -234,11 +129,152 @@ export const TRAINING_MODEL_REGISTRY_COLUMNS = defineColumnSchema([
   ["target","Target"],["model_id","Champion"],["model","Model"],["val_auc","Val AUC"],["dataset","Dataset"],["feature","Feature Spec"],["status","Status"],["reason","Reason"],
 ].map(([id,title])=>({id,title})), { id: "trainingModelRegistry" });
 
+// 帳務中心's tables (features/account/): one header each, drawn with their page (renderColumnHeaderHtml). A column of the
+// 多單 / 空單 figures wears its side's colour.
+const accountTable = (id, columns, capabilities = {}) => defineColumnSchema(
+  withCapabilities(columns, { divider: false, sortable: false, resizable: false, ...capabilities }), { id });
+const ACCOUNT_STOCK_TITLE = { id: "code", title: "股名", align: "left", className: "account-stock-cell" };
+const ACCOUNT_LONG_TITLE = { title: "多單", className: "price-up" }, ACCOUNT_SHORT_TITLE = { title: "空單", className: "price-down" };
+
+const accountTradeColumns = (id, { sortable = false, stock = true } = {}) => accountTable(id, [
+  { id: "date", title: "日期", sortable }, { id: "time", title: "時間" }, ...(stock ? [ACCOUNT_STOCK_TITLE] : []),
+  { id: "kind", title: "類別" }, { id: "action", title: "買賣" }, { id: "qty", title: "股數" }, { id: "price", title: "成交價" },
+  { id: "amount", title: "金額" }, { id: "fee", title: "手續費" }, { id: "tax", title: "交易稅" }, { id: "cash", title: "應收付" },
+  { id: "after_qty", title: "交易後庫存" }, { id: "edit", title: "" },
+]);
+export const ACCOUNT_TRADE_COLUMNS = accountTradeColumns("accountTrades", { sortable: true });
+export const ACCOUNT_TRADE_LIST_COLUMNS = accountTradeColumns("accountTradeList");
+export const ACCOUNT_STOCK_TRADE_COLUMNS = accountTradeColumns("accountStockTrades", { stock: false });
+
+const accountPairColumns = (id, { sortable = false, stock = true } = {}) => accountTable(id, [
+  { id: "date", title: "日期", sortable }, ...(stock ? [{ ...ACCOUNT_STOCK_TITLE, sortable }] : []), { id: "kind", title: "類別" },
+  { id: "qty", title: "股數", sortable }, { id: "entry", title: "進場" }, { id: "entry_price", title: "進場價" },
+  { id: "exit", title: "出場" }, { id: "exit_price", title: "出場價" }, { id: "hold", title: "持有", sortable },
+  { id: "total_profit", title: "損益", sortable }, { id: "roi", title: "報酬率", sortable },
+]);
+export const ACCOUNT_PAIR_COLUMNS = accountPairColumns("accountPairs", { sortable: true });
+export const ACCOUNT_PAIR_LIST_COLUMNS = accountPairColumns("accountPairList");
+export const ACCOUNT_STOCK_PAIR_COLUMNS = accountPairColumns("accountStockPairs", { stock: false });
+
+export const ACCOUNT_HOLDINGS_COLUMNS = accountTable("accountHoldings", [
+  ACCOUNT_STOCK_TITLE, { id: "qty", title: "股數" }, { id: "avg_cost", title: "平均成本" }, { id: "cost", title: "庫存成本" },
+  { id: "mark", title: "現價" }, { id: "unrealized", title: "未實現損益" }, { id: "last_trade", title: "最後一筆交易" },
+]);
+
+export const ACCOUNT_DAILY_COLUMNS = accountTable("accountDaily", [
+  { id: "date", title: "日期" }, { id: "settlement", title: "交割款" }, { id: "today_realized", title: "已實現" },
+  { id: "normal_profit", title: "一般" }, { id: "daytrade_profit", title: "當沖" },
+  { id: "long_profit", ...ACCOUNT_LONG_TITLE }, { id: "short_profit", ...ACCOUNT_SHORT_TITLE },
+  { id: "daytrade_profit_loss_ratio", title: "當沖盈虧比" }, { id: "normal_trade_diff", title: "一般買賣差" },
+  { id: "cumulative_normal_profit", title: "一般累積" }, { id: "cumulative_daytrade_profit", title: "當沖累積" },
+], { sortable: true });
+
+// One day's trades and pairs, beside a calendar or under a day's row.
+export const ACCOUNT_DAY_TRADE_COLUMNS = accountTable("accountDayTrades", [
+  { id: "time", title: "時間" }, ACCOUNT_STOCK_TITLE, { id: "action", title: "買賣" }, { id: "qty", title: "股數" }, { id: "price", title: "成交價" },
+]);
+export const ACCOUNT_DAY_PAIR_COLUMNS = accountTable("accountDayPairs", [
+  ACCOUNT_STOCK_TITLE, { id: "kind", title: "類別" }, { id: "qty", title: "股數" }, { id: "entry_price", title: "進場價" },
+  { id: "exit_price", title: "出場價" }, { id: "total_profit", title: "損益" },
+]);
+
+/** 當沖分析's 損益分布 by `title` (進場時間, 星期, ...); the two sides' columns only where both sides are shown. */
+export function accountBandColumns(title, bothSides) {
+  return accountTable("accountBands", [
+    { id: "bucket_index", title }, { id: "bar", title: "", sortable: false }, { id: "total_profit", title: "損益" },
+    { id: "total_count", title: "筆數" }, { id: "win_rate", title: "勝率" }, { id: "expectancy", title: "平均每筆" },
+    { id: "avg_win", title: "平均賺" }, { id: "avg_loss", title: "平均賠" },
+    ...(bothSides ? [{ id: "long_profit", ...ACCOUNT_LONG_TITLE }, { id: "short_profit", ...ACCOUNT_SHORT_TITLE }] : []),
+  ], { sortable: true });
+}
+
+// 當沖's tables: its groups of trades.
+export function accountReviewGroupColumns(title, unit, extraTitles) {
+  return accountTable("accountReviewGroups", [{ id: "label", title }, { id: "count", title: unit }, { id: "total_profit", title: "損益" },
+    ...extraTitles.map((extra, index) => ({ id: `extra${index}`, title: extra }))]);
+}
+export const ACCOUNT_REVIEW_LOSS_COLUMNS = accountTable("accountReviewLosses", [
+  { id: "date", title: "日期" }, { id: "side", title: "多空" }, { id: "entry", title: "進場" }, { id: "exit", title: "出場" }, { id: "hold", title: "抱多久" },
+  { id: "profit", title: "損益" }, { id: "roi", title: "報酬率" }, { id: "market", title: "市場" }, { id: "discipline", title: "停損" },
+]);
+export const ACCOUNT_REVIEW_PLAN_COLUMNS = accountTable("accountReviewPlan", [
+  { id: "date", title: "日期" }, ACCOUNT_STOCK_TITLE, { id: "side", title: "多空" }, { id: "by", title: "先碰到哪個條件" },
+  { id: "actual", title: "實際" }, { id: "result", title: "調整後" }, { id: "change", title: "差多少" }, { id: "rest", title: "少了這些後" }, { id: "without", title: "" },
+]);
+export const ACCOUNT_REVIEW_HOLD_COLUMNS = accountTable("accountReviewHold", [
+  { id: "date", title: "日期" }, ACCOUNT_STOCK_TITLE, { id: "side", title: "多空" }, { id: "hold", title: "抱多久" }, { id: "exit", title: "出場" },
+  { id: "actual", title: "實際" }, { id: "held", title: "抱到那時" }, { id: "best", title: "最多" }, { id: "worst", title: "最少" },
+]);
+const ACCOUNT_REVIEW_RESULT_TITLES = [
+  { id: "count", title: "筆數" }, { id: "wins", title: "最後賺" }, { id: "win_rate", title: "賺錢比例" }, { id: "avg_win", title: "平均賺" }, { id: "avg_loss", title: "平均賠" },
+  { id: "ratio", title: "盈虧比" }, { id: "total_profit", title: "損益" },
+];
+export const ACCOUNT_REVIEW_WAY_COLUMNS = accountTable("accountReviewWays", [{ id: "way", title: "中途" }, { id: "side", title: "多空" }, ...ACCOUNT_REVIEW_RESULT_TITLES]);
+export const ACCOUNT_REVIEW_DEPTH_COLUMNS = accountTable("accountReviewDepths", [{ id: "depth", title: "中途最多賠" }, { id: "bar", title: "" }, ...ACCOUNT_REVIEW_RESULT_TITLES]);
+export const ACCOUNT_REVIEW_END_COLUMNS = accountTable("accountReviewEnds", [
+  { id: "end", title: "中途和最後" }, { id: "count", title: "筆數" }, { id: "share", title: "占賺錢或賠錢的單" }, { id: "average", title: "平均一筆" }, { id: "reached", title: "中途最差或最好" }, { id: "total_profit", title: "損益" },
+]);
+export const ACCOUNT_REVIEW_AFTER_COLUMNS = accountTable("accountReviewAfter", [
+  { id: "at", title: "進場後" }, { id: "long_count", title: "多單" }, { id: "long_move", title: "平均" }, { id: "long_right", title: "走對比例" },
+  { id: "short_count", title: "空單" }, { id: "short_move", title: "平均" }, { id: "short_right", title: "走對比例" },
+]);
+export const ACCOUNT_REVIEW_SQUEEZE_COLUMNS = accountTable("accountReviewSqueeze", [
+  { id: "condition", title: "當時看到的" }, { id: "value", title: "情況" }, { id: "count", title: "筆數" }, { id: "days", title: "天數" },
+  { id: "hold", title: "抱著" }, { id: "hold_better", title: "比停損好" }, { id: "add", title: "加碼" }, { id: "add_better", title: "比停損好" },
+  { id: "turn", title: "反過來" }, { id: "turn_better", title: "比停損好" },
+]);
+export const ACCOUNT_REVIEW_SQUEEZED_COLUMNS = accountTable("accountReviewSqueezed", [
+  { id: "date", title: "日期" }, ACCOUNT_STOCK_TITLE, { id: "side", title: "原本" }, { id: "at", title: "被軋的時候" }, { id: "actual", title: "實際" },
+  { id: "stop", title: "停損" }, { id: "hold", title: "抱著" }, { id: "add", title: "加碼" }, { id: "turn", title: "反過來" },
+]);
+export const ACCOUNT_REVIEW_RULE_COLUMNS = accountTable("accountReviewRules", [
+  { id: "date", title: "日期" }, ACCOUNT_STOCK_TITLE, { id: "side", title: "多空" }, { id: "by", title: "沒守哪一條" }, { id: "actual", title: "實際" }, { id: "change", title: "有守會差多少" },
+]);
+export const ACCOUNT_RULE_DAY_COLUMNS = accountTable("accountRuleDays", [
+  { id: "date", title: "日期" }, { id: "count", title: "筆數" }, { id: "kept", title: "有守" }, { id: "broken", title: "沒守" }, { id: "unseen", title: "沒有走勢" }, { id: "total_profit", title: "損益" }, { id: "change", title: "都有守會差多少" },
+]);
+export const ACCOUNT_COURSE_COLUMNS = accountTable("accountCourse", [
+  { id: "date", title: "日期" }, ACCOUNT_STOCK_TITLE, { id: "side", title: "多空" }, { id: "minutes", title: "每一分鐘", align: "left" }, { id: "first", title: "第一次出方向" }, { id: "turned", title: "後來" }, { id: "kind", title: "整個過程" }, { id: "hold", title: "抱多久" }, { id: "profit", title: "損益" },
+]);
+export const ACCOUNT_BIG_LOSS_COLUMNS = accountTable("accountBigLosses", [
+  { id: "date", title: "日期" }, ACCOUNT_STOCK_TITLE, { id: "side", title: "多空" }, { id: "profit", title: "損益" }, { id: "market", title: "大盤" }, { id: "industry", title: "產業" }, { id: "stock", title: "個股" },
+  { id: "before", title: "前 15 分個股" }, { id: "first", title: "一進場" }, { id: "added", title: "加碼" }, { id: "stop", title: "停損差多少" },
+]);
+export const ACCOUNT_REVIEW_PAST_COLUMNS = accountTable("accountReviewPast", [
+  { id: "since", title: "從" }, { id: "until", title: "到" }, { id: "rules", title: "規則" }, { id: "count", title: "筆數" }, { id: "broken", title: "沒守" }, { id: "average", title: "平均一筆" },
+  { id: "total_profit", title: "損益" }, { id: "again", title: "" },
+]);
+export function accountReviewConditionColumns(title) {
+  return accountTable("accountReviewConditions", [
+    { id: "label", title }, { id: "bar", title: "" }, { id: "total_profit", title: "損益" }, { id: "total_count", title: "筆數" }, { id: "day_count", title: "天數" },
+    { id: "win_rate", title: "勝率" }, { id: "expectancy", title: "平均每筆" },
+  ]);
+}
+
+/** 個股數據's figures, a column per kind of trade ({id, title, side}). */
+export function accountKindColumns(kinds) {
+  const side = { long: ACCOUNT_LONG_TITLE, short: ACCOUNT_SHORT_TITLE };
+  return accountTable("accountKinds", [{ id: "label", title: "" }, ...kinds.map(({ id, title }) => ({ id, title, ...side[id] }))]);
+}
+
+/** A 手機卡片's table: its titles as the phone shows them; a 股名 column is left-aligned. */
+export function accountPhoneColumns(titles) {
+  return accountTable("accountPhone", titles.map((title, index) => (title === "股名" ? { ...ACCOUNT_STOCK_TITLE, id: `c${index}` } : { id: `c${index}`, title })));
+}
+
+export const PAPER_HISTORY_ORDER_COLUMNS = accountTable("paperHistoryOrders", [
+  { id: "date", title: "日期" }, { id: "time", title: "時間" }, ACCOUNT_STOCK_TITLE, { id: "action", title: "買賣" }, { id: "kind", title: "類別" },
+  { id: "price", title: "委託價" }, { id: "filled", title: "成交／委託" }, { id: "avg", title: "均價" }, { id: "tif", title: "條件" },
+  { id: "state", title: "狀態" }, { id: "reason", title: "原因" },
+]);
+
 export const COLUMN_SCHEMA_REGISTRY = Object.freeze(new Map([
   EVENT_FEED_COLUMNS, TICK_DETAILS_COLUMNS,
-  ACCOUNT_STOCK_NORMAL_TRADE_COLUMNS, ACCOUNT_STOCK_DAYTRADE_COLUMNS, ACCOUNT_DAYTRADE_DETAIL_COLUMNS, REALTIME_QUOTE_COLUMNS, REALTIME_HOLDING_COLUMNS,
-  ACCOUNT_HOLDINGS_COLUMNS, ACCOUNT_STOCK_STATS_COLUMNS, ACCOUNT_DAILY_COLUMNS, ACCOUNT_RANKING_COLUMNS,
-  ACCOUNT_DIRECTION_REPORT_COLUMNS, ACCOUNT_RAW_TRADES_COLUMNS, ACCOUNT_PAIR_COLUMNS,
+  REALTIME_QUOTE_COLUMNS, REALTIME_HOLDING_COLUMNS,
+  ACCOUNT_TRADE_COLUMNS, ACCOUNT_TRADE_LIST_COLUMNS, ACCOUNT_STOCK_TRADE_COLUMNS, ACCOUNT_PAIR_COLUMNS, ACCOUNT_PAIR_LIST_COLUMNS,
+  ACCOUNT_REVIEW_LOSS_COLUMNS, ACCOUNT_REVIEW_PLAN_COLUMNS, ACCOUNT_REVIEW_HOLD_COLUMNS, ACCOUNT_REVIEW_AFTER_COLUMNS, ACCOUNT_REVIEW_SQUEEZE_COLUMNS, ACCOUNT_REVIEW_SQUEEZED_COLUMNS, ACCOUNT_REVIEW_RULE_COLUMNS, ACCOUNT_REVIEW_PAST_COLUMNS,
+  ACCOUNT_REVIEW_WAY_COLUMNS, ACCOUNT_REVIEW_DEPTH_COLUMNS, ACCOUNT_REVIEW_END_COLUMNS, ACCOUNT_RULE_DAY_COLUMNS, ACCOUNT_COURSE_COLUMNS, ACCOUNT_BIG_LOSS_COLUMNS,
+  ACCOUNT_STOCK_PAIR_COLUMNS, ACCOUNT_HOLDINGS_COLUMNS, ACCOUNT_DAILY_COLUMNS, ACCOUNT_DAY_TRADE_COLUMNS, ACCOUNT_DAY_PAIR_COLUMNS,
   PAPER_LEDGER_ORDER_COLUMNS, PAPER_LEDGER_REALIZED_COLUMNS, PAPER_LEDGER_POSITION_COLUMNS,
   TRAINING_TOURNAMENT_COLUMNS, TRAINING_DATASET_HEALTH_COLUMNS, TRAINING_LABEL_SET_COLUMNS, TRAINING_MODEL_REGISTRY_COLUMNS,
 ].map((schema) => [schema.schemaId, schema])));

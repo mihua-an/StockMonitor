@@ -94,6 +94,10 @@ class MarketStorageLayout:
     @property
     def paper_accounts_root(self) -> Path: return self.accounts_root / "paper"
     @property
+    def trade_day_bars_file(self) -> Path: return self.accounts_root / "trade_day_bars.db"
+    @property
+    def practice_rounds_file(self) -> Path: return self.data_root / "trade_simulator" / "rounds.json"
+    @property
     def traded_codes_root(self) -> Path:
         """Each ledger's traded codes, read by Market Runtime's raw-history prune (config/system_contract.json
         data_children)."""

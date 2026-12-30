@@ -39,4 +39,17 @@ assert.ok(report.payload.samples.every((s) => Number.isFinite(s.painted_us) && s
 // The next delta asks for a frame again.
 socket.frame({ type: "view.delta", payload: item(6000) });
 assert.equal(frames.size, 1);
+runFrames();
+live.fireTimers(({ delay }) => delay === 1000);
+
+// Windows sets the clock back 2 s while the page is open: the samples follow it, so the correction is no delay.
+const realNow = Date.now;
+Date.now = () => realNow() - 2000;
+socket.frame({ type: "view.delta", payload: item(7000) });
+runFrames();
+live.fireTimers(({ delay }) => delay === 1000);
+const [corrected] = socket.sentOfType("latency.report").at(-1).payload.samples;
+assert.equal(corrected.version, 7000);
+for (const field of ["applied_us", "painted_us"]) assert.ok(Math.abs(corrected[field] / 1000 - Date.now()) < 1000, `${field} is the corrected clock`);
+Date.now = realNow;
 console.log("renderer latency paint frame contract passed");

@@ -309,6 +309,21 @@ test("monitoring: 系統 CPU counts Electron's processes beside the services, an
   assert.ok(!samples.at(-1).includes(501));
 });
 
+test("monitoring: a service's worker processes are sampled and counted as that service", async () => {
+  const usage = new Map([[21, [2, 100]], [22, [5, 40]], [23, [6, 41]], [process.pid, [1, 10]], [501, [1, 1]]]
+    .map(([pid, [cpu, bytes]]) => [pid, { availability: "OK", cpu_percent: cpu, memory_bytes: bytes }]));
+  const resources = { cpus: 12, sample: async (pids) => new Map(pids.filter((pid) => usage.has(pid)).map((pid) => [pid, usage.get(pid)])) };
+  const host = { supervisorProbe: async () => ({ alive: true, verified: true, pid: 21, instance_id: "p", payload: { worker_pids: [22, 23, null] } }) };
+  const collector = collectorWith({ provider_futu: { host, state: () => "RUNNING" } }, { resources });
+  collector.setAppProcesses([501]);
+  collector.requestDetail();
+  const snap = await collector.collect();
+  const service = snap.services.find((s) => s.service_id === "provider_futu");
+  assert.deepEqual([service.pid, service.resources.cpu_percent, service.resources.memory_bytes], [21, 13, 181]);
+  assert.deepEqual(snap.system.parts.find((p) => p.id === "provider_futu"), { id: "provider_futu", service_ids: ["provider_futu"], cpu_percent: 13, bytes: 181 });
+  assert.equal(snap.system.memory_bytes, 192, "each process once");
+});
+
 test("monitoring: 儲存空間 is walked at most once a minute, only while detail is wanted, parts never counted twice", async () => {
   const fs = require("node:fs");
   const os = require("node:os");
@@ -321,6 +336,7 @@ test("monitoring: 儲存空間 is walked at most once a minute, only while detai
     put("var/data/historical/source=shioaji/a.parquet", 1000);
     put("var/data/historical/analysis-events/2026-10-27.jsonl", 400);
     put("var/data/historical/model/online_registry/m.onnx", 70);
+    put("var/data/historical/trade-simulator/2026-10-27/trades.zst", 30);
     put("var/data/live-engine/wal/seg-1", 300);
     put("var/data/analysis-runtime/state.bin", 200);
     put("var/data/market/cache.json", 50);
@@ -341,9 +357,9 @@ test("monitoring: 儲存空間 is walked at most once a minute, only while detai
     assert.equal(usage.current().availability, "NO_SAMPLE");
     const walk = await usage.walk();
     assert.deepEqual(walk.parts.map((p) => [p.id, p.label, p.bytes]),
-      [["historical", "歷史資料", 1000], ["events", "分析事件", 400], ["model", "模型訓練", 70], ["wal", "WAL", 300], ["analysis", "分析", 200],
+      [["historical", "歷史資料", 1000], ["events", "分析事件", 400], ["model", "模型訓練", 70], ["trade_simulator", "交易模擬", 30], ["wal", "WAL", 300], ["analysis", "分析", 200],
         ["market", "行情", 50], ["other", "其他", 25]], "the storage children are counted once: not in 歷史資料, not in 其他");
-    assert.equal(walk.total_bytes, 2045);
+    assert.equal(walk.total_bytes, 2075);
     // The disk the storage location is on (user 10-28): here VAR_ROOT's own.
     assert.equal(walk.disk.root.toLowerCase(), path.parse(path.resolve(varRoot)).root.toLowerCase());
     assert.ok(walk.disk.total_bytes > 0 && walk.disk.free_bytes >= 0 && walk.disk.free_bytes <= walk.disk.total_bytes);
@@ -352,7 +368,7 @@ test("monitoring: 儲存空間 is walked at most once a minute, only while detai
     storageAt = "Z:\\store";
     const moved = await usage.walk();
     assert.deepEqual(moved.parts.map((p) => [p.id, p.bytes]),
-      [["historical", 4000], ["events", 600], ["model", 0], ["wal", 300], ["analysis", 200], ["market", 50], ["other", 1495]]);
+      [["historical", 4000], ["events", 600], ["model", 0], ["trade_simulator", 0], ["wal", 300], ["analysis", 200], ["market", 50], ["other", 1525]]);
     assert.deepEqual([moved.disk.root.toLowerCase(), moved.disk.total_bytes, moved.disk.free_bytes], ["z:\\", 9000, 4000]);
     storageAt = path.join(dataRoot, "historical");
 

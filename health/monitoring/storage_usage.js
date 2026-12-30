@@ -9,6 +9,7 @@
 //   歷史資料  the raw history at the storage location's root (設定 → 資料儲存, config/var_layout.json "storage")
 //   分析事件  Analysis Runtime's rule events (storage location)
 //   模型訓練  the training data (feature shards, daily summaries), datasets and model registry (storage location)
+//   交易模擬  the recorded days it replays (storage location)
 //   WAL       Market Runtime's write-ahead log (data/live-engine)
 //   分析      Analysis Runtime's state (data/analysis-runtime)
 //   行情      session caches and market files (data/market)
@@ -114,9 +115,10 @@ class StorageUsage {
     const model = path.dirname(storage.model_registry);
     const parts = [
       // The raw history is the storage location's root less its children.
-      { id: "historical", label: "歷史資料", dir: storage.root, skip: [storage.analysis_events, model] },
+      { id: "historical", label: "歷史資料", dir: storage.root, skip: [storage.analysis_events, model, storage.trade_simulator] },
       { id: "events", label: "分析事件", dir: storage.analysis_events },
       { id: "model", label: "模型訓練", dir: model },
+      { id: "trade_simulator", label: "交易模擬", dir: storage.trade_simulator },
       { id: "wal", label: "WAL", dir: dataChildPath(this.dataRoot, "market_runtime") },
       { id: "analysis", label: "分析", dir: dataChildPath(this.dataRoot, "analysis_runtime") },
       { id: "market", label: "行情", dir: path.join(this.dataRoot, "market") },

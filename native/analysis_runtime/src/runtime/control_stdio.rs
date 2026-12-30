@@ -51,6 +51,7 @@ pub(crate) fn metrics(shared: &Shared) -> Value {
                         "captured": load(&c.checkpoints_captured), "failed_by_stage": shared.checkpoint_failed_by_stage.lock().unwrap().clone()},
         "reconnects": load(&c.reconnects),
         "event_archive": shared.archive.lock().unwrap().status(),
+        "prediction_log": shared.predictions.lock().unwrap().status(),
         "volume_baseline": shared.baselines.status(),
         "inference_config": shared.config_state.lock().unwrap().clone(),
         "status_write_failures": STATUS_WRITE_FAILURES.snapshot(),

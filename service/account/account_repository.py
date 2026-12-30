@@ -20,6 +20,52 @@ logger = logging.getLogger(__name__)
 LEDGER_REVISION = "ledger_revision"
 
 
+# The realized pairs, a derived table: a rebuild drops it and writes it again from this definition (replace_derived), so
+# a ledger built by another DERIVED_VERSION takes the current columns with its rebuild.
+REALIZED_MATCHES_SCHEMA = (
+    """
+    CREATE TABLE IF NOT EXISTS realized_matches (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        realized_date TEXT NOT NULL,
+        market TEXT NOT NULL,
+        code TEXT NOT NULL,
+        trade_type TEXT NOT NULL,
+        direction TEXT NOT NULL DEFAULT '',
+        qty TEXT NOT NULL,
+        buy_price TEXT NOT NULL,
+        sell_price TEXT NOT NULL,
+        buy_amount TEXT NOT NULL,
+        sell_amount TEXT NOT NULL,
+        tax TEXT NOT NULL,
+        fee TEXT NOT NULL,
+        buy_fee TEXT NOT NULL DEFAULT '0',
+        sell_fee TEXT NOT NULL DEFAULT '0',
+        profit TEXT NOT NULL,
+        buy_ref TEXT NOT NULL,
+        sell_ref TEXT NOT NULL,
+        hold_period TEXT NOT NULL DEFAULT '',
+        sort_order INTEGER NOT NULL DEFAULT 0,
+        buy_trade_id TEXT NOT NULL,
+        sell_trade_id TEXT NOT NULL,
+        buy_time TEXT NOT NULL,
+        sell_time TEXT NOT NULL
+    )
+    """,
+    """
+    CREATE INDEX IF NOT EXISTS idx_realized_date
+        ON realized_matches(realized_date, market, code)
+    """,
+    """
+    CREATE INDEX IF NOT EXISTS idx_realized_market_type_date_order
+        ON realized_matches(market, trade_type, realized_date DESC, sort_order DESC, id DESC)
+    """,
+    """
+    CREATE INDEX IF NOT EXISTS idx_realized_market_type_code_date_order
+        ON realized_matches(market, trade_type, code, realized_date DESC, sort_order DESC, id DESC)
+    """,
+)
+
+
 class AccountRepository:
     """Own SQLite connection admission, diagnostics, WAL and final checkpoint.
 
@@ -161,12 +207,6 @@ class AccountRepository:
                     "open_by_caller": dict(self._open_by_caller), "last_open_at": self._last_open_at,
                     "active_connections": self.active_connections}
 
-    def reset_diagnostics(self) -> None:
-        with self._lock:
-            self._open_total = 0
-            self._open_by_caller.clear()
-            self._last_open_at = ""
-
     def initialize(self):
         with self.connection(caller="startup.init_db") as conn:
             conn.executescript(
@@ -219,41 +259,6 @@ class AccountRepository:
                     FOREIGN KEY(trade_id) REFERENCES raw_trades(trade_id) ON DELETE CASCADE
                 );
 
-                CREATE TABLE IF NOT EXISTS realized_matches (
-                    id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    realized_date TEXT NOT NULL,
-                    market TEXT NOT NULL,
-                    code TEXT NOT NULL,
-                    trade_type TEXT NOT NULL,
-                    direction TEXT NOT NULL DEFAULT '',
-                    qty TEXT NOT NULL,
-                    buy_price TEXT NOT NULL,
-                    sell_price TEXT NOT NULL,
-                    buy_amount TEXT NOT NULL,
-                    sell_amount TEXT NOT NULL,
-                    tax TEXT NOT NULL,
-                    fee TEXT NOT NULL,
-                    buy_fee TEXT NOT NULL DEFAULT '0',
-                    sell_fee TEXT NOT NULL DEFAULT '0',
-                    profit TEXT NOT NULL,
-                    buy_ref TEXT NOT NULL,
-                    sell_ref TEXT NOT NULL,
-                    hold_period TEXT NOT NULL DEFAULT '',
-                    sort_order INTEGER NOT NULL DEFAULT 0
-                );
-
-                CREATE INDEX IF NOT EXISTS idx_realized_date
-                    ON realized_matches(realized_date, market, code);
-
-                -- History trade-detail reads are query-shaped and always paginated.
-                -- The market/type/date index serves global overview + Replay-date pages; the
-                -- market/type/code/date index serves selected-symbol history pages.
-                CREATE INDEX IF NOT EXISTS idx_realized_market_type_date_order
-                    ON realized_matches(market, trade_type, realized_date DESC, sort_order DESC, id DESC);
-
-                CREATE INDEX IF NOT EXISTS idx_realized_market_type_code_date_order
-                    ON realized_matches(market, trade_type, code, realized_date DESC, sort_order DESC, id DESC);
-
                 CREATE TABLE IF NOT EXISTS positions (
                     market TEXT NOT NULL,
                     code TEXT NOT NULL,
@@ -272,6 +277,8 @@ class AccountRepository:
             )
 
         with self.connection(caller="startup.init_db") as conn:
+            for statement in REALIZED_MATCHES_SCHEMA:
+                conn.execute(statement)
             meta_rows = conn.execute("SELECT key,value FROM meta").fetchall()
             meta_cache = {str(row[0]): str(row[1]) for row in meta_rows}
             if not str(meta_cache.get("bridge_instance_id") or "").strip():
@@ -303,7 +310,9 @@ class AccountRepository:
         """Persist a computed ledger in its caller-owned rebuild transaction."""
         conn.execute("DELETE FROM fills")
         conn.execute("DELETE FROM order_legs")
-        conn.execute("DELETE FROM realized_matches")
+        conn.execute("DROP TABLE IF EXISTS realized_matches")
+        for statement in REALIZED_MATCHES_SCHEMA:
+            conn.execute(statement)
         conn.execute("DELETE FROM positions")
         conn.execute("DELETE FROM rebuild_errors")
 
@@ -334,8 +343,9 @@ class AccountRepository:
                 """
                 INSERT INTO realized_matches(
                     realized_date,market,code,trade_type,direction,qty,buy_price,sell_price,
-                    buy_amount,sell_amount,tax,fee,buy_fee,sell_fee,profit,buy_ref,sell_ref,hold_period,sort_order
-                ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                    buy_amount,sell_amount,tax,fee,buy_fee,sell_fee,profit,buy_ref,sell_ref,hold_period,sort_order,
+                    buy_trade_id,sell_trade_id,buy_time,sell_time
+                ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
                 """,
                 (
                     match["realized_date"], match["market"], match["code"], match["trade_type"], match["direction"],
@@ -344,6 +354,7 @@ class AccountRepository:
                     format_decimal(match["fee"]), format_decimal(match["buy_fee"]), format_decimal(match["sell_fee"]),
                     format_decimal(match["profit"]), match["buy_ref"], match["sell_ref"],
                     match["hold_period"], int(match["sort_order"]),
+                    match["buy_trade_id"], match["sell_trade_id"], match["buy_time"], match["sell_time"],
                 ),
             )
 

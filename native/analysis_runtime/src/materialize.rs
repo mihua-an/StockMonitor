@@ -1,6 +1,7 @@
 //! The one-shot historical materialization job (`analysis_runtime --materialize ...`): sealed durable market data ->
-//! the historical store (`<out-dir>/source=../market=../trading_date=../session=../<CODE>/{events.jsonl, state.json,
-//! manifest.json}`), read by service/market/history/historical_store.py. The job never writes into the store itself:
+//! the historical store (`<out-dir>/source=../market=../trading_date=../session=../<CODE>/{events.jsonl.gz, state.json,
+//! manifest.json}`), read by service/market/history/historical_store.py; the events are packed as they are written
+//! (market_runtime partition_events.rs). The job never writes into the store itself:
 //! each partition is written and verified in the job's staging folder, then handed to the store's manager
 //! (market_runtime historical_store.rs), which under the store lock either renames it into place and updates the
 //! date's `totals.json`, or drops it when retention (設定 → 資料儲存, against A's rollover cutoffs at that moment)
@@ -43,19 +44,31 @@
 //! Runtime accepted, plus what a fill added: `backfill_event_count`) and `control_event_count` (Market Runtime's own
 //! coverage and loss records, which its session evidence never counts as accepted); `total_event_count` is both.
 //!
+//! An instrument the session holds nothing of but Market Runtime's subscription records (subscribed, never sent a quote, a
+//! print, a book or a reference) is no partition: a partition says what traded, and the earliest TXF month stored in a session is
+//! read as its near month (market_runtime storage.rs `category`) -- the expired month's subscription record on its last
+//! night made the new near month a far one, which retention removes. It does not vanish either: the result names it
+//! (`no_market_data`, with the loss evidence it had; the ledger keeps the result and the 收盤整理 card shows it), the daily
+//! summary keeps its name and counts its loss in the day's verdict, and to the fill it is a code without a partition.
+//! Only a session read from the WAL is sorted so: a refold from the store re-reads the partitions that are there.
+//!
 //! Progress: a whole STK session is minutes of work, so the job reports where it is on stderr with the export's
-//! progress lines (dataset.rs `Progress`, `date` = the trading date): `scan` (the WAL's segments indexed and checked),
-//! `read` (WAL records streamed; total = every record the WAL holds), `write` (partitions folded, written and verified;
-//! total = the events of the codes found, so its rate is events a second like read's) and, for a summarized market,
+//! progress lines (dataset.rs `Progress`, `date` = the trading date): `read` (the WAL's segments checked and the
+//! session's events picked from them, market_runtime wal.rs `scan_session`; counted in MB of WAL), `write` (partitions
+//! folded, written and verified, by `WRITERS` codes at a time; counted in the events of the codes found) and, for a summarized market,
 //! `summary` (the session's daily summary). Health turns them into the 收盤整理 progress the data center shows
 //! (health/materializer_job_runner.js); its time left is estimated from these counts (closing_progress.py).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{mpsc, Mutex};
 
 use market_runtime::event::{MarketEvent, Payload, COVERAGE_CONTROL, LOSS_CONTROL};
 use market_runtime::wal_session::{belongs, clean, Ledger};
+use market_runtime::partition_events;
 use market_runtime::replay::Partition;
 use market_runtime::volume as vol;
 use market_runtime::voided::Voided;
@@ -130,7 +143,7 @@ fn state_of(inst: &Instrument, events: &[MarketEvent]) -> Value {
     let levels = |side: Option<&Vec<market_runtime::event::BookLevel>>| -> Value {
         Value::Array(side.into_iter().flatten().map(|l| json!({"price": l.price, "volume": l.volume})).collect())
     };
-    json!({
+    let mut state = json!({
         "summary": {"open": open, "high": high, "low": low, "current": current,
                     // The price the day's move is measured from (Reference::comparison_price: the reference price, else
                     // 昨收); null when the provider published neither.
@@ -142,7 +155,13 @@ fn state_of(inst: &Instrument, events: &[MarketEvent]) -> Value {
                     "total_amount": inst.price.total_amount.unwrap_or(amount)},
         "minute_trend": trend,
         "bids": levels(book.map(|(b, _)| b)), "asks": levels(book.map(|(_, a)| a)),
-    })
+    });
+    // The minute a US date's regular session closed (exclusive: 960, or 780 on a half day): which days close early is this
+    // process's calendar to say, and a reader of the stored day has none (service/trade_simulator/day_file.py).
+    if let Some(regular) = Calendar::bundled().segments(inst.cal_key()).iter().find(|s| s.name == "REGULAR") {
+        state["regular_close"] = json!(regular.end + 1);
+    }
+    state
 }
 
 struct Outcome {
@@ -473,13 +492,13 @@ fn session_timeline(job: &Job, held: &BTreeMap<String, Vec<MarketEvent>>) -> Res
             // No folder: that market has no such session.
             let codes = market_runtime::fsutil::list_dir(&session_dir).map_err(|e| format!("{}: {e}", session_dir.display()))?;
             for code in codes.into_iter().filter(|p| p.is_dir() && !is_hidden(p)) {
-                crate::verify::read_partition(&code, |number, line| {
+                partition_events::read(&code, |number, line| {
                     let stamp: Stamp = serde_json::from_slice(line)
-                        .map_err(|e| format!("{} line {number}: {e}", code.join("events.jsonl").display()))?;
+                        .map_err(|e| format!("{} line {number}: {e}", code.display()))?;
                     if !stamp.flags.backfill {
                         stamps.push((stamp.exchange_ts_ns, stamp.durable_sequence));
                     }
-                    Ok(())
+                    Ok::<(), String>(())
                 })?;
             }
         }
@@ -502,48 +521,41 @@ fn sequence_at(timeline: &[(i64, u64)], ts: i64) -> u64 {
     }
 }
 
-/// Integrity first: a session read across WAL damage is never complete. Records are
-/// streamed and only this session's are kept; a single-code job keeps only its own symbol while the WAL streams by
-/// (never every instrument of the date/session, picked from afterwards).
+/// `read` counts the WAL in these.
+const MB: u64 = 1_000_000;
+
+/// Integrity first: a session read across WAL damage is never complete. Only this session's records are decoded and
+/// kept; a single-code job keeps only its own symbol (never every instrument of the date/session, picked from afterwards).
 fn read_session(job: &Job, progress: &mut Progress) -> Result<SessionInput, String> {
     if !job.data_dir.exists() {
         return Err(format!("WAL data dir does not exist: {}", job.data_dir.display()));
     }
     let date = job.trading_date.as_str();
-    progress.start(date, "scan", 0);
-    let (index, integrity) = wal::scan(&job.data_dir, false).map_err(|e| format!("WAL scan failed: {e}"))?;
-    progress.end(date, "scan", index.segments.len() as u64);
-    let records: u64 = index.segments.iter().map(|s| s.records).sum();
-    let mut read = 0u64;
-    progress.start(date, "read", records);
     let prefix = job.symbol_prefix();
-    let only_symbol = (!job.wildcard()).then(|| format!("{}{}", prefix, job.code.to_uppercase()));
-    let mut by_symbol: BTreeMap<String, Vec<MarketEvent>> = BTreeMap::new();
-    // The durable-sequence span of this trading date and session, every instrument: a sequence gap touching it may
-    // have held this session's events.
-    let mut span: Option<(u64, u64)> = None;
-    // WAL records of an older format are refused by the reader (counted in wal::OLD_FORMAT_RECORDS, logged); how many
-    // this job met is reported with the WAL integrity.
-    let mut voided = 0u64;
-    let refused_before = wal::OLD_FORMAT_RECORDS.load(std::sync::atomic::Ordering::Relaxed);
-    wal::for_each_record(&job.data_dir, &index, |event| {
-        read += 1;
-        progress.tick(date, "read", read, records);
-        if event.trading_date == job.trading_date && event.session.eq_ignore_ascii_case(&job.session) {
-            let seq = event.durable_sequence;
-            span = Some(span.map_or((seq, seq), |(lo, hi)| (lo.min(seq), hi.max(seq))));
-        }
-        // Which events are the session's history is the one rule the WAL session read shares (wal_session.rs).
-        if belongs(&event, &job.trading_date, &job.session) && event.symbol.starts_with(&prefix)
-            && only_symbol.as_ref().is_none_or(|only| &event.symbol == only) {
-            if job.voided.covers(&event) {
-                voided += 1;
-            } else {
-                by_symbol.entry(event.symbol.clone()).or_default().push(event);
-            }
-        }
+    let select = wal::SessionSelect { trading_date: job.trading_date.clone(), session: job.session.clone(),
+        only_symbol: (!job.wildcard()).then(|| format!("{}{}", prefix, job.code.to_uppercase())), symbol_prefix: prefix };
+    progress.start(date, "read", 0);
+    let mut megabytes = 0u64;
+    // `span`: the durable sequences of this trading date and session, every instrument -- a sequence gap touching it may
+    // have held this session's events. Records of an older format are refused by the reader and reported with the integrity.
+    let wal::SessionScan { events, span, old_format, integrity, removed } = wal::scan_session(&job.data_dir, &select, |read, total| {
+        megabytes = total.div_ceil(MB);
+        progress.tick(date, "read", read / MB, megabytes);
     }).map_err(|e| format!("WAL read failed: {e}"))?;
-    progress.end(date, "read", records);
+    progress.end(date, "read", megabytes);
+    let mut by_symbol: BTreeMap<String, Vec<MarketEvent>> = BTreeMap::new();
+    let mut voided = 0u64;
+    for event in events {
+        // Which events are the session's history is the one rule the WAL session read shares (wal_session.rs).
+        if !belongs(&event, &job.trading_date, &job.session) {
+            continue;
+        }
+        if job.voided.covers(&event) {
+            voided += 1;
+        } else {
+            by_symbol.entry(event.symbol.clone()).or_default().push(event);
+        }
+    }
     // A gap (p, n) misses p+1..n-1. One that touches the session's span (adjacent included: the session's first or
     // last events) cannot be proven unrelated to it; one wholly outside it lies between events of other sessions.
     let gaps: Vec<(u64, u64)> = match span {
@@ -562,7 +574,7 @@ fn read_session(job: &Job, progress: &mut Progress) -> Result<SessionInput, Stri
     };
     Ok(SessionInput { by_symbol, wal_loss,
         wal_integrity: json!({"status": integrity.status, "corruption": integrity.corruption.len(), "sequence_gaps": gaps,
-            "old_format_refused": wal::OLD_FORMAT_RECORDS.load(std::sync::atomic::Ordering::Relaxed) - refused_before,
+            "old_format_refused": old_format, "segments_removed_while_read": removed,
             "voided_events": voided, "voided": job.voided.fingerprint()}) })
 }
 
@@ -591,6 +603,39 @@ fn loss_evidence(claimed: &str, outage: bool, wal_loss: Option<&str>, ledger: &L
     (loss, detected)
 }
 
+/// Whether Market Runtime recorded nothing of an instrument but its subscription (event::COVERAGE_CONTROL): no market data,
+/// and no loss record saying some was dropped.
+fn subscription_only(events: &[MarketEvent]) -> bool {
+    events.iter().all(|e| e.time_quality == COVERAGE_CONTROL)
+}
+
+/// An instrument no partition is written for (`subscription_only`), with the completeness its partition would have had.
+struct Unseen {
+    code: String,
+    control_count: usize,
+    completeness: &'static str,
+    loss: Vec<String>,
+}
+
+impl Unseen {
+    fn new(job: &Job, code: String, events: &[MarketEvent], wal_loss: Option<&str>) -> Self {
+        let name = code.to_uppercase();
+        let (loss, _) = loss_evidence(&job.claimed, job.gap_codes.contains(&name), wal_loss, &Ledger::default(), None);
+        let completeness = if !loss.is_empty() {
+            "gap_detected"
+        } else if job.claimed == "repaired" || job.repaired_codes.contains(&name) {
+            "repaired"
+        } else {
+            "complete"
+        };
+        Self { code: name, control_count: events.len(), completeness, loss }
+    }
+
+    fn wire(&self) -> Value {
+        json!({"code": self.code, "control_event_count": self.control_count, "completeness": self.completeness, "loss_evidence": self.loss})
+    }
+}
+
 /// The completeness the code's partition in the store had before this refold (None: no such partition).
 fn stored_completeness(job: &Job, logical_code: &str) -> Option<String> {
     let manifest = fs::read(job.key(logical_code).dir(job.store.root()).join("manifest.json")).ok()?;
@@ -598,32 +643,80 @@ fn stored_completeness(job: &Job, logical_code: &str) -> Option<String> {
     manifest["completeness"].as_str().map(str::to_owned)
 }
 
-/// Verify before the result counts: every file re-read, the event count round-trips.
-fn verify_partition(events_path: &Path, manifest_path: &Path, symbol: &str, event_count: usize) -> Result<(), String> {
-    let verify = fs::read(events_path).map_err(|e| format!("verify read events.jsonl: {e}"))?;
-    if verify.iter().filter(|b| **b == b'\n').count() != event_count {
-        return Err(format!("post-write verification failed for {symbol}: event lines differ"));
-    }
-    let readback: Value = serde_json::from_slice(&fs::read(manifest_path).map_err(|e| e.to_string())?)
-        .map_err(|e| format!("verify manifest.json: {e}"))?;
-    if readback["event_count"].as_u64() != Some(event_count as u64) {
-        return Err(format!("post-write verification failed for {symbol}: manifest event_count mismatch"));
-    }
-    Ok(())
+/// Codes written at the same time. Each is folded on its own engine and packed, one core each, while the live market
+/// needs the rest: a few, not every core.
+const WRITERS: usize = 3;
+
+/// The `write` phase: every code of `codes` materialized, the largest first (so the last one running is a small one),
+/// their outcomes in the order given. Err: the first code that failed; the codes already published stay, and the retry
+/// writes every code again. `events_found` = the phase's total.
+fn write_codes(job: &Job, codes: Vec<(String, Vec<MarketEvent>)>, wal_loss: Option<&str>, events_found: u64,
+               progress: &mut Progress) -> Result<Vec<Outcome>, String> {
+    let date = job.trading_date.as_str();
+    let staging = job.stage()?;
+    let staging = &staging;
+    progress.start(date, "write", events_found);
+    let mut waiting: Vec<_> = codes.into_iter().enumerate().collect();
+    let writers = WRITERS.min(waiting.len());
+    waiting.sort_by_key(|(_, (_, events))| events.len());
+    let (waiting, folded) = (&Mutex::new(waiting), &AtomicU64::new(0));
+    let mut done: Vec<(usize, Outcome)> = std::thread::scope(|scope| {
+        let (sender, results) = mpsc::channel();
+        for _ in 0..writers {
+            let sender = sender.clone();
+            scope.spawn(move || loop {
+                let next = waiting.lock().unwrap_or_else(|e| e.into_inner()).pop();
+                let Some((index, (code, events))) = next else { return };
+                let outcome = materialize_one(job, staging, events, &code, wal_loss, folded);
+                if outcome.is_err() {
+                    waiting.lock().unwrap_or_else(|e| e.into_inner()).clear();
+                }
+                if sender.send(outcome.map(|o| (index, o))).is_err() {
+                    return;
+                }
+            });
+        }
+        drop(sender);
+        let mut done = Vec::new();
+        loop {
+            match results.recv_timeout(std::time::Duration::from_millis(500)) {
+                Ok(outcome) => done.push(outcome?),
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                Err(mpsc::RecvTimeoutError::Disconnected) => return Ok::<_, String>(done),
+            }
+            progress.tick(date, "write", folded.load(Ordering::Relaxed), events_found);
+        }
+    })?;
+    progress.end(date, "write", events_found);
+    done.sort_by_key(|(index, _)| *index);
+    Ok(done.into_iter().map(|(_, outcome)| outcome).collect())
+}
+
+/// The partition's `state.json`: the fold of its events (`inst`), as every reader of the stored session gets it.
+pub(crate) fn state_doc(partition: &Partition, events: &[MarketEvent], inst: Option<&Instrument>) -> Value {
+    json!({"schema": STATE_SCHEMA, "fold": "analysis_runtime", "symbol": events[0].symbol, "provider": partition.source,
+        "trading_date": partition.trading_date, "session": partition.session,
+        "durable_sequence": events.iter().map(|e| e.durable_sequence).max().unwrap_or(0), "state": inst.map(|i| state_of(i, events))})
 }
 
 /// Fold and durably write one partition into `staging`, verify it there, then publish it through the store's manager.
 /// Never partial on success.
-fn materialize_one(job: &Job, staging: &Staging, events: Vec<MarketEvent>, logical_code: &str, wal_loss: Option<&str>) -> Result<Outcome, String> {
-    job.partition(logical_code).map_err(|e| format!("refusing to materialize {}:{}:{logical_code}: {e}", job.source, job.market))?;
+/// `folded` counts the code's events as they are folded.
+fn materialize_one(job: &Job, staging: &Staging, events: Vec<MarketEvent>, logical_code: &str, wal_loss: Option<&str>,
+                   folded: &AtomicU64) -> Result<Outcome, String> {
+    let partition = job.partition(logical_code).map_err(|e| format!("refusing to materialize {}:{}:{logical_code}: {e}", job.source, job.market))?;
+    let found = events.len();
     let (events, ledger) = clean(events);
+    folded.fetch_add((found - events.len()) as u64, Ordering::Relaxed);
     let mut engine = Engine::new(Calendar::default(), job.rules.clone());
-    for e in &events {
-        engine.apply(e);
+    for part in events.chunks(4096) {
+        for e in part {
+            engine.apply(e);
+        }
+        folded.fetch_add(part.len() as u64, Ordering::Relaxed);
     }
     let id = events.first().map(InstrumentId::of).ok_or("no events")?;
     let inst = engine.instruments.get(&id);
-    let state = inst.map(|i| state_of(i, &events));
     let outage = job.gap_codes.contains(&logical_code.to_uppercase());
     let filled = events.iter().any(|e| e.flags.backfill);
     // Proven whole where the source can prove it (history_gaps.rs): a stock's prints by the exchange's cumulative
@@ -668,20 +761,18 @@ fn materialize_one(job: &Job, staging: &Staging, events: Vec<MarketEvent>, logic
     let partition_dir = staging.partition_dir(&key);
     fs::create_dir_all(&partition_dir).map_err(|e| format!("mkdir {}: {e}", partition_dir.display()))?;
 
-    let events_path = partition_dir.join("events.jsonl");
-    let mut events_buf = Vec::new();
+    let write_failed = |e: &dyn std::fmt::Display| format!("write {} of {logical_code}: {e}", partition_events::PACKED);
+    let mut writer = partition_events::Writer::create(&partition_dir).map_err(|e| write_failed(&e))?;
     for e in &events {
-        serde_json::to_writer(&mut events_buf, e).map_err(|e| e.to_string())?;
-        events_buf.push(b'\n');
+        serde_json::to_writer(&mut writer, e).map_err(|e| write_failed(&e))?;
+        writer.write_all(b"\n").map_err(|e| write_failed(&e))?;
     }
-    atomic_write(&events_path, &events_buf).map_err(|e| format!("write events.jsonl: {e}"))?;
+    let written = writer.finish().map_err(|e| write_failed(&e))?;
 
-    let (source, session) = (job.source.to_lowercase(), job.session.to_uppercase());
+    let (source, session) = (partition.source.as_str(), partition.session.as_str());
     let symbol = events[0].symbol.clone();
-    let durable_sequence = events.iter().map(|e| e.durable_sequence).max().unwrap_or(0);
-    let state_doc = json!({"schema": STATE_SCHEMA, "fold": "analysis_runtime", "symbol": symbol, "provider": source,
-        "trading_date": job.trading_date, "session": session, "durable_sequence": durable_sequence, "state": state});
-    atomic_write(&partition_dir.join("state.json"), &serde_json::to_vec_pretty(&state_doc).map_err(|e| e.to_string())?)
+    let state = state_doc(&partition, &events, inst);
+    atomic_write(&partition_dir.join("state.json"), &serde_json::to_vec_pretty(&state).map_err(|e| e.to_string())?)
         .map_err(|e| format!("write state.json: {e}"))?;
 
     let generated_at = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
@@ -693,21 +784,21 @@ fn materialize_one(job: &Job, staging: &Staging, events: Vec<MarketEvent>, logic
         "producer_dropped_count": ledger.producer_dropped, "volume_gaps": inst.map_or(0, |i| i.quality.volume_gaps),
         "lane_report": lane_report(&events), "claimed_completeness": job.claimed,
         "rust_detected_gap": detected, "loss_evidence": loss, "completeness": completeness,
-        "has_final_state": state.is_some(),
+        "has_final_state": inst.is_some(),
         "first_exchange_ts_ns": events.first().map(|e| e.exchange_ts_ns), "last_exchange_ts_ns": events.last().map(|e| e.exchange_ts_ns),
-        "content_hash_fnv1a64": market_runtime::replay::fnv1a64(&events_buf), "events_bytes": events_buf.len(), "outcome": "succeeded_with_data",
+        "content_hash_fnv1a64": written.content_hash, "events_bytes": written.bytes, "outcome": "succeeded_with_data",
     });
-    let manifest_path = partition_dir.join("manifest.json");
-    atomic_write(&manifest_path, &serde_json::to_vec_pretty(&manifest).map_err(|e| e.to_string())?)
+    atomic_write(&partition_dir.join("manifest.json"), &serde_json::to_vec_pretty(&manifest).map_err(|e| e.to_string())?)
         .map_err(|e| format!("write manifest.json: {e}"))?;
-    verify_partition(&events_path, &manifest_path, &symbol, events.len())?;
+    // Read back before it counts: what unpacks is what the manifest commits to, hash and count.
+    partition_events::read(&partition_dir, |_, _| Ok(())).map_err(|e: String| format!("post-write verification failed for {symbol}: {e}"))?;
     let store_dir = match job.store.publish(staging, &key)? {
         Published::Stored(dir) => Some(dir),
         Published::Expired => None,
     };
     // The session's daily summary is training context of its own, kept whatever the raw history's retention.
     let summary = daily_summary::summarized(&job.source, &job.market).then(|| daily_summary::code_entry(&job.market, &events, completeness,
-        Some(inst.map_or(0, |i| i.quality.volume_gaps))));
+        Some(inst.map_or(0, |i| i.quality.volume_gaps)), &job.rules));
     let baseline = crate::baseline_publish::scope(&job.source, &job.market, &job.session)
         .then(|| inst.map(crate::baseline_publish::code_minutes).unwrap_or_default());
     let control_count = events.iter().filter(|e| e.time_quality == COVERAGE_CONTROL || e.time_quality == LOSS_CONTROL).count();
@@ -757,18 +848,12 @@ fn run_wildcard(job: &Job, input: SessionInput, not_kept: Vec<String>, progress:
             "error": format!("no WAL events kept for {}:{} {} {} ({} instruments not kept)", job.source, job.market,
                              job.trading_date, job.session, not_kept.len())}));
     }
-    let mut outcomes = Vec::new();
+    let mut codes = Vec::new();
     let mut worst = "complete";
     let mut skipped_invalid_codes: Vec<String> = Vec::new();
-    // Counted in events, not codes: codes differ in size by orders of magnitude, events are the work (as in `read`).
+    let mut unseen: Vec<Unseen> = Vec::new();
     let date = job.trading_date.as_str();
-    let events_found: u64 = input.by_symbol.values().map(|events| events.len() as u64).sum();
-    let mut written = 0u64;
-    let staging = job.stage()?;
-    progress.start(date, "write", events_found);
     for (symbol, events) in input.by_symbol {
-        progress.tick(date, "write", written, events_found);
-        written += events.len() as u64;
         let logical_code = symbol.splitn(3, ':').nth(2).unwrap_or(&symbol).to_owned();
         // A WAL code that is no valid path component is reported, not written (and not fatal for the rest).
         if job.partition(&logical_code).is_err() {
@@ -776,13 +861,26 @@ fn run_wildcard(job: &Job, input: SessionInput, not_kept: Vec<String>, progress:
             worst = "gap_detected";
             continue;
         }
-        let outcome = materialize_one(job, &staging, events, &logical_code, input.wal_loss.as_deref())?;
-        if outcome.completeness != "complete" {
-            worst = "gap_detected";
+        if !job.from_store && subscription_only(&events) {
+            unseen.push(Unseen::new(job, logical_code, &events, input.wal_loss.as_deref()));
+            continue;
         }
-        outcomes.push(outcome);
+        codes.push((logical_code, events));
     }
-    progress.end(date, "write", events_found);
+    let no_market_data: Vec<Value> = unseen.iter().map(Unseen::wire).collect();
+    if codes.is_empty() && !unseen.is_empty() {
+        return Ok(json!({"ok": false, "status": "no_matching_input", "outcome": "no_matching_input", "mode": "wildcard",
+            "source": job.source, "market": job.market, "trading_date": job.trading_date, "session": job.session,
+            "codes_not_kept": not_kept.len(), "codes_no_market_data": unseen.len(), "no_market_data": no_market_data,
+            "error": format!("no market data for {}:{} {} {}: {} instruments were subscribed and sent none", job.source, job.market,
+                             job.trading_date, job.session, unseen.len())}));
+    }
+    // Counted in events, not codes: codes differ in size by orders of magnitude, events are the work (as in `read`).
+    let events_found: u64 = codes.iter().map(|(_, events)| events.len() as u64).sum();
+    let mut outcomes = write_codes(job, codes, input.wal_loss.as_deref(), events_found, progress)?;
+    if outcomes.iter().any(|o| o.completeness != "complete") || unseen.iter().any(|u| u.completeness != "complete") {
+        worst = "gap_detected";
+    }
     let codes: Vec<Value> = outcomes.iter().map(code_result).collect();
     let expired = outcomes.iter().filter(|o| o.store_dir.is_none()).count();
     // The whole session's daily summary, after every partition is written and verified. A failure here fails the job
@@ -790,9 +888,12 @@ fn run_wildcard(job: &Job, input: SessionInput, not_kept: Vec<String>, progress:
     let mut summary_path = Value::Null;
     if let (Some(dir), true) = (&job.daily_summary_dir, daily_summary::summarized(&job.source, &job.market)) {
         let entries: Map<String, Value> = outcomes.iter().filter_map(|o| Some((o.code.clone(), o.summary.clone()?))).collect();
-        let doc = daily_summary::session_doc(&job.source, &job.market, &job.trading_date, &job.session, entries);
+        let names = unseen.iter().map(|u| (u.code.clone(), json!(u.completeness))).collect();
+        let doc = daily_summary::session_doc(&job.source, &job.market, &job.trading_date, &job.session, entries, names);
         progress.start(date, "summary", 1);
-        summary_path = json!(daily_summary::Publisher::new(dir).publish_materialized(&doc)?.to_string_lossy());
+        let publisher = daily_summary::Publisher::new(dir);
+        let path = if job.from_store { publisher.publish_refolded(doc)? } else { publisher.publish_materialized(&doc)? };
+        summary_path = json!(path.to_string_lossy());
         progress.end(date, "summary", 1);
     }
     // The session's 量變 baseline, from the same fold: a failure fails the job (retried) like the summary's.
@@ -805,7 +906,8 @@ fn run_wildcard(job: &Job, input: SessionInput, not_kept: Vec<String>, progress:
     let kbar_aging = age_kbars(job);
     let sum = |count: fn(&Outcome) -> usize| outcomes.iter().map(count).sum::<usize>();
     Ok(json!({"ok": true, "status": "materialized", "outcome": "succeeded_with_data", "mode": "wildcard", "daily_summary": summary_path,
-        "kbar_files": kbar_files, "kbar_aging": kbar_aging, "volume_baseline": baseline, "codes_materialized": codes.len(), "codes_expired": expired, "codes_not_kept": not_kept.len(), "total_event_count": sum(|o| o.event_count),
+        "kbar_files": kbar_files, "kbar_aging": kbar_aging, "volume_baseline": baseline, "codes_materialized": codes.len(), "codes_expired": expired, "codes_not_kept": not_kept.len(),
+        "codes_no_market_data": unseen.len(), "no_market_data": no_market_data, "total_event_count": sum(|o| o.event_count),
         // What the 收盤整理 card counts: the market events (Market Runtime's accepted, plus what a fill added).
         "market_event_count": sum(|o| o.event_count - o.control_count), "control_event_count": sum(|o| o.control_count),
         "backfill_event_count": sum(|o| o.backfill_count),
@@ -821,11 +923,16 @@ fn run_single(job: &Job, mut input: SessionInput, progress: &mut Progress) -> Re
             "source": job.source, "market": job.market, "code": job.code, "trading_date": job.trading_date, "session": job.session,
             "error": format!("no WAL events for {symbol} {} {}", job.trading_date, job.session)}));
     };
+    if !job.from_store && subscription_only(&events) {
+        let unseen = Unseen::new(job, logical_code, &events, input.wal_loss.as_deref());
+        return Ok(json!({"ok": false, "status": "no_matching_input", "outcome": "no_matching_input", "mode": "single",
+            "source": job.source, "market": job.market, "code": job.code, "trading_date": job.trading_date, "session": job.session,
+            "codes_no_market_data": 1, "no_market_data": [unseen.wire()],
+            "error": format!("no market data for {symbol} {} {}: it was subscribed and sent none", job.trading_date, job.session)}));
+    }
     let events_found = events.len() as u64;
-    progress.start(&job.trading_date, "write", events_found);
-    let staging = job.stage()?;
-    let mut outcome = materialize_one(job, &staging, events, &logical_code, input.wal_loss.as_deref())?;
-    progress.end(&job.trading_date, "write", events_found);
+    let mut outcome = write_codes(job, vec![(logical_code, events)], input.wal_loss.as_deref(), events_found, progress)?
+        .pop().ok_or("no outcome")?;
     publish_kbars(job, &[&mut outcome])?;
     let mut result = code_result(&outcome);
     let line = result.as_object_mut().expect("a code result is an object");

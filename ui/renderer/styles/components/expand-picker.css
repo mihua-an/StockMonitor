@@ -34,6 +34,18 @@
   margin-left: 0;
 }
 
+/* At the left end of its owner (個股走勢's header, between the name and the price). Opened it lies over what follows, as
+   far as the owner's --expand-picker-room, then wraps onto a second line. */
+.expand-picker-start {
+  position: absolute;
+  top: 0;
+  left: 0;
+  z-index: 2;
+  flex-wrap: wrap;
+  width: max-content;
+  max-width: var(--expand-picker-room, max-content);
+}
+
 .expand-picker button {
   max-width: 0;
   padding: 0;

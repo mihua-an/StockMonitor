@@ -158,7 +158,8 @@ export const EQUITY_TIME_AXIS = new TimeAxisPolicy({
 export const TAIEX_TIME_AXIS = EQUITY_TIME_AXIS;
 
 // The DAY session ends 13:45 on every trading date (config/trading_sessions.json, the session contract Market Runtime
-// partitions by). One immutable policy per session: the futures adapter asks on every draw, and the trend canvas keeps
+// partitions by); on a contract's last trading day its minutes stop at 13:30 and the axis keeps its 13:45 end. One
+// immutable policy per session: the futures adapter asks on every draw, and the trend canvas keeps
 // its static grid layer while the policy it was drawn with is the same object.
 const futuresTimeAxes = new Map();
 export function createFuturesTimeAxis(session = "full") {

@@ -38,7 +38,10 @@ assert.match(read("ui/renderer/js/features/account/trade_entry.js"), /usMarketSe
 assert.deepEqual(tradeInfoToFillRows("1000@52.3_500@52.4"), [{ qty: "1000", price: "52.3" }, { qty: "500", price: "52.4" }]);
 assert.deepEqual(tradeInfoToFillRows(""), []);
 assert.equal(normalizeTradeTimeText("0930"), "09:30");
-assert.equal(normalizeTradeTimeText("9:05:12"), "09:05");
+assert.equal(normalizeTradeTimeText("093025"), "09:30:25");
+assert.equal(normalizeTradeTimeText("9:05"), "09:05", "only the minute stays only the minute");
+assert.equal(normalizeTradeTimeText("9:05:12"), "09:05:12", "a stored trade keeps its seconds when it is edited");
+for (const bad of ["93025", "09:30:2", "0930256", "093061"]) assert.throws(() => normalizeTradeTimeText(bad), bad);
 assert.throws(() => normalizeTradeTimeText("2460"));
 
 // A new trade's date is its market's date: Saturday 02:00 Taipei is Friday in New York.

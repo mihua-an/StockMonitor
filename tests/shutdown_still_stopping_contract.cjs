@@ -12,7 +12,7 @@ async function quitWith(shutdownError) {
   const controller = new ShutdownController({
     electron: {
       app: { quit() {}, exit() {}, once() {} },
-      dialog: { showErrorBox: (title) => errorBoxes.push(title) },
+      dialog: { showErrorBox: (title, text) => errorBoxes.push({ title, text }) },
       BrowserWindow: { getAllWindows: () => [window] },
     },
     node: { performance: { now: () => 0 }, processRef: { pid: 1234 } },
@@ -34,6 +34,7 @@ async function quitWith(shutdownError) {
   assert.ok(timedOut.logs.some((line) => line.includes("controller_still_stopping=true")));
 
   const unreachable = await quitWith(Object.assign(new Error("connect ECONNREFUSED"), { code: "ECONNREFUSED" }));
-  assert.deepEqual(unreachable.errorBoxes, ["無法聯絡 Service Controller"]);
+  assert.deepEqual(unreachable.errorBoxes.map((box) => box.title), ["無法聯絡 Service Controller"]);
+  assert.match(unreachable.errorBoxes[0].text, /原因：connect ECONNREFUSED/, "the box says why");
   console.log("shutdown still-stopping contract ok");
 })().catch((error) => { console.error(error); process.exit(1); });

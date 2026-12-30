@@ -190,7 +190,7 @@ def validate_flow_rules(values: dict[str, Any]) -> list[dict[str, Any]]:
         problems.extend(_match_problems(rule, i))
         problems.extend(_optional_types(rule, i, {"unit": "string", "currency": "string", "unit_size": "positive",
                                                   "multiplier": "positive"}))
-        # The accumulated attack (Rust B's episode): present when episode_gap_ms is, its other fields only with it.
+        # The accumulated attack (Rust B's AttackRule): its three fields together, or none of them.
         gap = rule.get("episode_gap_ms")
         if gap is None:
             for key in ("episode_max_ms", "member_min_fraction"):
@@ -200,10 +200,10 @@ def validate_flow_rules(values: dict[str, Any]) -> list[dict[str, Any]]:
         if isinstance(gap, bool) or not isinstance(gap, int) or not 1 <= gap <= 60000:
             problems.append(_problem("EPISODE_GAP", "episode_gap_ms must be an integer in [1, 60000]", index=i))
         longest = rule.get("episode_max_ms")
-        if longest is not None and (isinstance(longest, bool) or not isinstance(longest, int) or not 1 <= longest <= 600000):
+        if (isinstance(longest, bool) or not isinstance(longest, int) or not 1 <= longest <= 600000):
             problems.append(_problem("EPISODE_MAX", "episode_max_ms must be an integer in [1, 600000]", index=i))
         member = rule.get("member_min_fraction")
-        if member is not None and (_number(member) is None or not 0 <= _number(member) <= 1):
+        if _number(member) is None or not 0 <= _number(member) <= 1:
             problems.append(_problem("MEMBER_MIN_FRACTION", "member_min_fraction must be a number in [0, 1]", index=i))
     if values.get("side_inference", "quote_rule") not in ("quote_rule", "none"):
         problems.append(_problem("SIDE_INFERENCE", "side_inference must be quote_rule or none"))
@@ -276,16 +276,22 @@ def network_problems(values: dict[str, Any]) -> list[dict[str, Any]]:
     return problems
 
 
+def _default_attack() -> dict[str, Any]:
+    """The attack settings of a rule that has none yet: the first revision's, and what 設定 → 大單 gives a rule it adds."""
+    from config.settings import LARGE_ORDER_EPISODE_GAP_MS, LARGE_ORDER_EPISODE_MAX_MS, LARGE_ORDER_MEMBER_MIN_FRACTION
+
+    return {"episode_gap_ms": int(LARGE_ORDER_EPISODE_GAP_MS), "episode_max_ms": int(LARGE_ORDER_EPISODE_MAX_MS),
+            "member_min_fraction": LARGE_ORDER_MEMBER_MIN_FRACTION}
+
+
 def _seed_flow_rules() -> dict[str, Any]:
-    from config.settings import (LARGE_ORDER_EPISODE_GAP_MS, LARGE_ORDER_EPISODE_MAX_MS, LARGE_ORDER_MEMBER_MIN_FRACTION,
-                                 LARGE_ORDER_PRICE_POINTS)
+    from config.settings import LARGE_ORDER_PRICE_POINTS
 
     return {"rules": [
         {"rule_id": "tw-stock-large-amount-by-price", "match": {"source": "shioaji", "market": "STK"},
          "threshold_type": "amount_by_price",
          "price_points": [{"price": float(price), "amount": float(amount)} for price, amount in LARGE_ORDER_PRICE_POINTS],
-         "unit": "lot", "unit_size": 1000, "currency": "TWD", "episode_gap_ms": int(LARGE_ORDER_EPISODE_GAP_MS),
-         "episode_max_ms": int(LARGE_ORDER_EPISODE_MAX_MS), "member_min_fraction": LARGE_ORDER_MEMBER_MIN_FRACTION},
+         "unit": "lot", "unit_size": 1000, "currency": "TWD", **_default_attack()},
     ], "side_inference": "quote_rule",
         "note": "seeded from config/settings.py LARGE_ORDER_* (single print or accumulated attack reaching the money the reference price calls for); other markets have no rule until one is saved"}
 
@@ -342,7 +348,7 @@ DOMAINS: dict[str, ConfigDomainSpec] = {spec.name: spec for spec in (
                                       "excluded_prefixes": ["00"], "index_symbols": ["shioaji:IDX:TAIEX", "shioaji:IDX:OTC"],
                                       "universe_size": None}),
     ConfigDomainSpec("flow_rules", "flow_event_rules", "analysis_runtime", True, _ACTIVE_ON_SAVE, validate_flow_rules,
-                     default=_seed_flow_rules),
+                     default=_seed_flow_rules, describe_extra=lambda _root: {"choices": {"defaults": _default_attack()}}),
     ConfigDomainSpec("event_rules", "flow_event_rules", "analysis_runtime", True, _ACTIVE_ON_SAVE, validate_event_rules,
                      default=_seed_event_rules),
     ConfigDomainSpec("network", "service_port", "service_controller", False,
@@ -358,7 +364,7 @@ DOMAINS: dict[str, ConfigDomainSpec] = {spec.name: spec for spec in (
                      validate_location, default=lambda: dict(DEFAULT_LOCATION),
                      describe_extra=lambda root: {"apply_operation": location_apply_operation(root)}),
     # 設定 → 資料儲存 → 模型訓練資料 (config/training_data_settings.py): the training job reads it at every run.
-    # Defaults (user decision): training data kept forever, 20 trading dates per run.
+    # Defaults (user decision): training data kept forever, every complete trading date (at most 250) per run.
     ConfigDomainSpec("training_data", "storage_retention", "training_job", True, _ACTIVE_ON_SAVE,
                      training_data_settings.validate, default=lambda: dict(training_data_settings.DEFAULTS)),
     # 設定 → 資料儲存 → K 棒保存 (config/kbar_retention_settings.py): the close-of-day materialization ages the K-bar store by it.

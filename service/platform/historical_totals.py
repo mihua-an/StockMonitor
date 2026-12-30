@@ -3,7 +3,7 @@
 Written only by the store's manager, Rust B (native/market_runtime/src/historical_totals.rs, under the store lock,
 after every publish and removal, and checked against the partitions at each of its prunes): every committed partition
 of the date -- session, code, events per lane (``lanes``, by Rust B's lane names: trade, orderbook, quote, ...), the
-events file's bytes (``events_bytes``), the partition's ``completeness`` and the bytes of all its files (``bytes``). A reader that wants a date's counts or
+events' bytes unpacked (``events_bytes``), the partition's ``completeness``, when it was materialized or last filled (``generated_at``, epoch seconds) and the bytes of all its files (``bytes``). A reader that wants a date's counts or
 size reads this one file instead of every partition's manifest. No file: the date has no committed partition.
 
 Here, not under service/market, because two layers read it -- 資料中心 (service/market/query) and the training job's
@@ -18,7 +18,7 @@ from typing import Any
 from service.platform.atomic_files import read_text_shared
 
 FILE_NAME = "totals.json"
-SCHEMA = "historical-date-totals-v3"
+SCHEMA = "historical-date-totals-v4"
 
 
 class TotalsUnreadable(ValueError):

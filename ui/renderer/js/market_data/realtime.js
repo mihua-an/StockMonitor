@@ -196,12 +196,15 @@ function flushClientMetrics() {
 // delta: one pending frame stamps every sample still waiting for its paint. A frame request per delta piled up
 // without bound while the window was hidden (no frames run) and all ran in the first frame after show() -- the
 // 1.5-3 s frame that held app:closing on a full close.
+// The computer's clock as it reads now, like the send times these are compared with. performance.timeOrigin is the clock
+// when the page opened: a time correction since then would count as delay in every sample until the page is reloaded.
+const epochMicros = () => Date.now() * 1000;
 let latencySamples = [];
 let latencyTimer = null;
 let latencyPaintFrame = 0;
 function stampLatencyPaint() {
   latencyPaintFrame = 0;
-  const painted = Math.round((performance.timeOrigin + performance.now()) * 1000);
+  const painted = epochMicros();
   for (const sample of latencySamples) sample.painted_us ??= painted;
 }
 function recordDeltaLatency(payload) {
@@ -210,7 +213,7 @@ function recordDeltaLatency(payload) {
   const version = Number(payload?.trace?.version);
   if (!payload?.symbol || !Number.isSafeInteger(version)) return;
   // Bound to the connection that delivered the delta: a sample never reaches another connection's report.
-  const sample = { connection: activeConnectionId, symbol: payload.symbol, version, applied_us: Math.round((performance.timeOrigin + performance.now()) * 1000) };
+  const sample = { connection: activeConnectionId, symbol: payload.symbol, version, applied_us: epochMicros() };
   if (latencySamples.length >= 512) return;
   latencySamples.push(sample);
   if (!latencyPaintFrame) latencyPaintFrame = requestAnimationFrame(stampLatencyPaint);
@@ -838,7 +841,8 @@ export function getRealtimeTransportHealth() {
     frame_shape_errors: realtimeFrameShapeErrors, last_frame_shape_error_at: lastRealtimeFrameShapeErrorAt || null,
     ...Object.fromEntries([...transportDiagnostics].map(([name, provider]) => [name, provider()])) };
 }
-// The workspace this window wants hot. The transport owns it like the focus: it is sent now if the socket is open
+// The instruments this window shows a book of beside the selected one: Workspace's columns, or the stocks 即時報價's order
+// panels are open on (stock_books.js). The transport owns it like the focus: it is sent now if the socket is open
 // and again on every (re)connect, so no caller retries on a timer.
 let desiredWorkspace = null;
 function sendDesiredWorkspace() {

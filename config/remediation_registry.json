@@ -475,8 +475,8 @@
       "owner": "Futu provider",
       "component": "futu_opend",
       "zero_expected": true,
-      "description": "OpenD stopped answering or the quote context was lost after it had been connected; a new context is opened with backoff and the recovery ends when it completes its first cycle (handlers, plan subscribed).",
-      "trigger_reasons": ["opend_unreachable", "connection_lost", "context_open_failed"],
+      "description": "OpenD was not up when the provider started, stopped answering, or its quote context was lost; a new context is opened with backoff and the recovery ends when it completes its first cycle (handlers, plan subscribed).",
+      "trigger_reasons": ["opend_not_up_at_start", "opend_unreachable", "connection_lost", "context_open_failed"],
       "emission": ["service/market/futu/opend_lifecycle.py"]
     },
     "provider.futu_subscribe_retry": {
@@ -782,9 +782,19 @@
       "owner": "training domain",
       "component": "training_job",
       "zero_expected": false,
-      "description": "Another automatic training attempt for a trading date that already had one: the previous one answered NOT_READY, failed, or never recorded its end. When it is due is the training domain's own ledger (schedule.json, S2d-18).",
-      "trigger_reasons": ["not_ready", "failed", "interrupted"],
+      "description": "Another automatic training attempt for a trading date that already had one: the previous one answered NOT_READY, failed, was ended because its progress stood still, or was stopped with the App. When it is due is the training domain's own ledger (schedule.json, S2d-18).",
+      "trigger_reasons": ["not_ready", "failed", "timed_out", "interrupted"],
       "emission": ["service/analysis/online_training/job.py"]
+    },
+    "trade_simulator.check_retry": {
+      "s1": null,
+      "label": "交易模擬整理日子重試",
+      "owner": "health",
+      "component": "trade_simulator_job_runner",
+      "zero_expected": true,
+      "description": "The trade simulator's day check starts again after one that failed as a whole, or left a day it could not make (detail.error, detail.failed_days). The days already made are kept.",
+      "trigger_reasons": ["previous_check_failed"],
+      "emission": ["health/trade_simulator_job_runner.js"]
     },
     "training.owner_recovered": {
       "s1": null,

@@ -1,7 +1,6 @@
 import assert from 'node:assert/strict';
 import { readRendererCss } from "./lib/renderer_css.mjs";
 import { signedValueClass } from "../ui/renderer/js/core/market_color_policy.js";
-import { createAccountReadViewPresentation } from "../ui/renderer/js/features/account/read_views.js";
 
 // User decision (11-10): a profit / loss, like every 漲跌 number, is base.css's shared .price-up / .price-down /
 // .price-flat (the settings page's up / down colour at regular weight); the account page has no colour classes of
@@ -23,9 +22,13 @@ for (const [pattern, variable] of [[/^\s*\.price-up\s*$/, '--price-up-color'], [
 
 assert.ok(!/account-profit-/.test(css), 'the account page has no profit colour classes of its own');
 
-// The one sign rule: above 0 up, below 0 down, 0 or missing flat; the account's profitClass is that rule.
+// The one sign rule: above 0 up, below 0 down, 0 or missing flat; the account's figures are coloured by it.
 for (const [value, expected] of [[5, 'price-up'], ['-0.5', 'price-down'], [0, 'price-flat'], [null, 'price-flat'], ['', 'price-flat'], [true, 'price-flat']]) {
   assert.equal(signedValueClass(value), expected, `signedValueClass(${JSON.stringify(value)})`);
 }
-assert.equal(createAccountReadViewPresentation().profitClass, signedValueClass);
+globalThis.localStorage ??= { getItem: () => null, setItem() {}, removeItem() {} };
+const { profit, returnRate } = await import("../ui/renderer/js/features/account/account_format.js");
+assert.equal(profit(-1200), '<span class="price-down">1,200</span>');
+assert.equal(returnRate(0.0129), '<span class="price-up">1.29%</span>');
+assert.equal(profit(null), "--");
 console.log('renderer pnl color contract passed');

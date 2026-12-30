@@ -71,6 +71,7 @@
     "daily_summary": "model/daily_summary",
       "kbars": "kbars",
       "query_cache": "query-cache",
+      "trade_simulator": "trade-simulator",
       "model_registry": "model/online_registry"
     }
   },

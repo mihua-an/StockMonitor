@@ -1,6 +1,6 @@
 import { readFileSync } from "node:fs";
 // 技術分析: today's candles come from Market Runtime as they are -- 1m from the minute trend, 3/5/15/30/60m from
-// Rust B's fixed_k, the day's own OHLCV for D/W/M -- and minutes without a trade are not candles. Earlier days are folded
+// Rust B's fixed_k, B's day.daily_bar for D/W/M -- and minutes without a trade are not candles. Earlier days are folded
 // here from history_api's rows, the same way. The header code box and its session rule.
 import assert from "node:assert/strict";
 import { simpleMovingAverage } from "../ui/renderer/js/core/trend/kline_chart.js";
@@ -37,10 +37,10 @@ assert.deepEqual(technicalBars({ trend: [{ minute: 805, open: 10, high: 10, low:
 assert.deepEqual(technicalBars({ day: { fixed_k: { k60: [{ start_minute: 600, open: 1, high: 2, low: 1, close: 2, volume: 9 }] } } }, "60", "2026-11-06")
   .map((bar) => [bar.key, bar.label, bar.crosshairLabel]), [["2026-11-06|600", "10:00", "11/06 10:00"]]);
 
-// D/W/M: today is the session's own OHLCV (with its auctions); nothing traded yet is no bar.
-assert.deepEqual(technicalBars({ day: { open: 10, high: 12, low: 9, close: 11, volume: 5 } }, "W", "2026-11-06"),
+// D/W/M: today is the bar Rust B will store for the day; nothing traded yet is no bar.
+assert.deepEqual(technicalBars({ day: { open: 1, daily_bar: { open: 10, high: 12, low: 9, close: 11, volume: 5 } } }, "W", "2026-11-06"),
   [{ trading_date: "2026-11-06", open: 10, high: 12, low: 9, close: 11, volume: 5 }]);
-assert.deepEqual(technicalBars({ day: { open: null, high: null, low: null, close: null, volume: 0 } }, "D", "2026-11-06"), []);
+assert.deepEqual(technicalBars({ day: { daily_bar: null } }, "D", "2026-11-06"), []);
 
 // One fold: an untraded row only adds its volume; a group of untraded rows is no candle.
 assert.deepEqual(foldBars([
@@ -140,6 +140,51 @@ assert.deepEqual(foldBars([
   assert.equal(await failing.loadOlder("D"), false);
   console.warn = quiet;
   assert.equal(calls, 1);
+}
+
+// A download read back: one bar per date however the lanes stand, and an unread lane takes no date it will page to itself.
+{
+  const dates = ["2026-10-26", "2026-10-27", "2026-10-28", "2026-10-29", "2026-10-30", "2026-11-02", "2026-11-03", "2026-11-04", "2026-11-05"];
+  let stored = dates.slice(4);
+  const frame = (date) => ({ trading_date: date, frames: { "1": [[540, 1, 1, 1, 1, 1]] } });
+  const load = async ({ resolution, before, limit }) => {
+    const older = stored.filter((date) => date < before);
+    const page = older.slice(-(resolution === "day" ? limit || 100 : limit ? 3 : 2));
+    const next_before = older.length > page.length ? page[0] : null;
+    return resolution === "day" ? { bars: page.map((date) => ({ trading_date: date, open: 1, high: 1, low: 1, close: 1, volume: 1 })), next_before }
+      : { days: page.map(frame), next_before };
+  };
+  const history = new TechnicalHistory(load);
+  const minuteDates = () => history.days.map((day) => day.trading_date);
+  const dayDates = () => history.daily.map((bar) => bar.trading_date);
+  // Read to the end: everything the download wrote joins.
+  history.reset("US.AAPL", "2026-11-06");
+  while (await history.loadOlder("1"));
+  await history.loadOlder("D");
+  assert.deepEqual(minuteDates(), dates.slice(4));
+  stored = dates;
+  assert.equal(await history.mergeDownload("2026-10-26"), true);
+  assert.deepEqual(minuteDates(), dates); assert.deepEqual(dayDates(), dates);
+  assert.equal(await history.mergeDownload("2026-10-26"), false, "the same days again add nothing");
+  assert.deepEqual(minuteDates(), dates);
+  // Half read: only the dates the lane has passed; its own next pages bring the rest, each date once.
+  history.reset("US.AAPL", "2026-11-06");
+  await history.loadOlder("1");
+  await history.mergeDownload("2026-10-26");
+  assert.deepEqual(minuteDates(), dates.slice(7));
+  while (await history.loadOlder("1"));
+  assert.deepEqual(minuteDates(), dates);
+  // Daily bars only: no minute page is asked for.
+  history.reset("US.AAPL", "2026-11-06");
+  await history.mergeDownload("");
+  assert.deepEqual(minuteDates(), []); assert.deepEqual(dayDates(), dates);
+  // The day that just ended is held until the store's own row replaces it.
+  history.reset("US.AAPL", "2026-11-06");
+  history.hold({ trading_date: "2026-11-05", frames: { "1": [[540, 9, 9, 9, 9, 9]] }, daily: { trading_date: "2026-11-05", open: 9, high: 9, low: 9, close: 9, volume: 9 } });
+  assert.equal(history.series("1", [])[0].open, 9);
+  await history.loadOlder("1"); await history.loadOlder("D");
+  assert.deepEqual(minuteDates(), dates.slice(7));
+  assert.equal(history.daily.at(-1).open, 1); assert.equal(dayDates().filter((date) => date === "2026-11-05").length, 1);
 }
 
 assert.deepEqual(simpleMovingAverage([1, 2, 3, 4].map((close) => ({ close })), 3), [null, null, 2, 3]);

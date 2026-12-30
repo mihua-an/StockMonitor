@@ -3,7 +3,7 @@
 // clicked, with 今日額度剩餘 and 庫存; 買進 / 賣出 place the order at once (the popover is itself the small detail). It
 // stays open with what was sent, or why the desk refused it; Esc, × or a click outside closes it.
 // One per window, in the document body above the panes; its data from the page: the paper-orders store (funds, place),
-// the paper holdings and the order book feed (dataSource "orderbook", the clicked stock only).
+// the paper holdings and the clicked stock's own book (stock_books.js), whatever the page selects meanwhile.
 
 import { orderBookReadView } from "../../../core/market_read_model.js";
 import { inFlight, runSingleFlight } from "../../../core/user_action.js";
@@ -12,8 +12,8 @@ import { OrderTicket, orderTicketHtml } from "./order_ticket.js";
 const GAP = 6;
 
 export class PaperOrderPopover {
-  constructor({ doc = globalThis.document, store = null, paperHoldings = null, dataSource = null } = {}) {
-    this.doc = doc; this.store = store; this.paperHoldings = paperHoldings; this.dataSource = dataSource;
+  constructor({ doc = globalThis.document, store = null, paperHoldings = null, stockBooks = null } = {}) {
+    this.doc = doc; this.store = store; this.paperHoldings = paperHoldings; this.stockBooks = stockBooks; this.stopBook = null;
     this.cleanup = [];
     this.root = doc.createElement("div");
     this.root.className = "paper-order-popover";
@@ -46,13 +46,6 @@ export class PaperOrderPopover {
     if (paperHoldings) {
       this.cleanup.push(paperHoldings.subscribe((pages) => this.ticket.setPositions(this.#positions(pages))));
     }
-    if (dataSource) {
-      this.cleanup.push(dataSource.subscribe?.("orderbook", (raw) => {
-        const vm = orderBookReadView(raw);
-        const code = String(vm?.displayCode || vm?.code || "").toUpperCase();
-        if (!this.root.hidden && vm && code === this.ticket.code) { this.ticket.setBook(vm); this.#title(); }
-      }) || (() => {}));
-    }
   }
 
   #positions(pages) { return (pages?.tw?.items || []).filter((p) => Number(p.position_qty)); }
@@ -68,12 +61,17 @@ export class PaperOrderPopover {
     this.root.hidden = false;
     this.#position(anchor);
     void this.#loadAccount();
-    this.dataSource?.invalidate?.("orderbook", { symbol: this.ticket.code });
+    this.stopBook?.();
+    this.stopBook = this.stockBooks?.follow(this.ticket.code, (raw) => {
+      const book = orderBookReadView(raw);
+      if (book) { this.ticket.setBook(book); this.#title(); }
+    }) || null;
   }
 
   close() {
     if (this.root.hidden) return;
     this.root.hidden = true;
+    this.stopBook?.(); this.stopBook = null;
     this.ticket.close();
   }
 
@@ -150,6 +148,7 @@ export class PaperOrderPopover {
     for (const fn of this.cleanup.splice(0)) {
       try { fn(); } catch (error) { console.warn("[paper order popover: cleanup] failed", error); }
     }
+    this.stopBook?.(); this.stopBook = null;
     this.ticket?.destroy();
     this.root?.remove();
     this.ticket = null; this.root = null;

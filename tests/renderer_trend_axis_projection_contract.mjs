@@ -47,5 +47,10 @@ assert.ok(performance.now() - started < 500, "the projection is one pass");
 // One name per adapter; an old alias or a typo is refused, not drawn as equity.
 assert.ok(resolveTrendAdapter("futures") instanceof FuturesTrendAdapter);
 assert.ok(resolveTrendAdapter("replay") instanceof ReplayTrendAdapter);
+// Every chart measures against the view model's one 昨收 (`prevClose`), and says when there is none.
+for (const adapter of [resolveTrendAdapter("equity"), resolveTrendAdapter("futures")]) {
+  const adapted = [100, null].map((prevClose) => new adapter.constructor().adapt({ points: [], prevClose }));
+  assert.deepEqual(adapted.map((model) => [model.prevClose, model.options.referenceAvailable]), [[100, true], [null, false]]);
+}
 for (const name of ["market", "txf", "history", "Futures", "toString"]) assert.throws(() => resolveTrendAdapter(name), /unknown trend adapter type/);
 console.log("renderer trend axis projection contract passed");

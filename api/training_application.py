@@ -14,7 +14,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from service.analysis.inference.contract import ContractError, load_horizon_authority, prediction_key
-from service.analysis.online_training import job as training_job
+from service.analysis.online_training import job as training_job, promotion
 from service.analysis.online_training.dataset import read_manifest
 from service.analysis.online_training.labels import label_columns
 import logging
@@ -31,21 +31,6 @@ class TrainingDependencies:
     worker_status: Callable[[], dict[str, Any] | None]
     enabled_minutes: Callable[[], tuple[int, ...]]
     training_enabled: bool = True
-
-
-def _job_process_alive(status: dict[str, Any]) -> bool:
-    """Whether the process a RUNNING status names (pid + creation time) still runs. A job ended by force writes
-    nothing, so its status stays RUNNING; the process is the truth."""
-    from service.platform.process_observer import ProcessTableUnavailable, process_created_epoch_ns, process_exists
-
-    try:
-        if not process_exists(status.get("pid")):
-            return False
-    except ProcessTableUnavailable as exc:
-        record_failure(_failure_log, "checking whether the training job process runs", exc)
-        return True   # unknown is not ended: shown as the job reported it
-    created = status.get("pid_created_ns")
-    return created is None or process_created_epoch_ns(status.get("pid")) in (None, created)
 
 
 def _requests_dir() -> Path:
@@ -66,7 +51,7 @@ def pending_request() -> str | None:
 def job_view() -> dict[str, Any]:
     status = training_job.read_status()
     running = status.get("state") == "RUNNING" and not status.get("finished_at")
-    if running and not _job_process_alive(status):
+    if running and not training_job.job_process_alive(status):
         running = False
         status = {**status, "state": "INTERRUPTED",
                   "reason": "the job process ended without a result (stopped by force or crashed)"}
@@ -105,18 +90,18 @@ class TrainingApplication:
             state_error = state_error or str(exc)
         if state_error:
             return {"trading_date": now.date().isoformat(), "phase": "LEDGER_DAMAGED", "error": state_error}
-        from config.training_data_settings import training_data
+        from config.training_data_settings import training_data, window_days
 
         try:
-            window_days = int(training_data()["window_trading_days"])
+            most_dates = window_days(training_data())
         except (OSError, ValueError) as exc:  # not an error: recorded, and answered as the reason
             record_failure(_failure_log, "reading the training data settings", exc)
             return {"trading_date": now.date().isoformat(), "phase": "SETTINGS_UNREADABLE", "error": str(exc)}
         available = available_dates(root, training_job.shard_root())
-        return training_today(now, schedule=schedule, window_days=window_days, state=state, job=view.get("job"),
+        return training_today(now, schedule=schedule, window_days=most_dates, state=state, job=view.get("job"),
                               running=bool(view.get("running")), available=available,
-                              window=training_job.training_window(available, window_days, training_job.daily_summary_root()),
-                              materialized=training_job.session_materialized(now.date().isoformat()),
+                              window=training_job.training_window(available, most_dates, training_job.daily_summary_root()),
+                              materialized_of=training_job.session_materialized,
                               is_trading=tw_is_trading_day, data_of=lambda day: date_data(root, day),
                               session_span=session_minute_span("shioaji", "STK", "DAY"))
 
@@ -203,21 +188,27 @@ class TrainingApplication:
                 live = registry["slots"].get(key) or {}
                 metrics = ((live.get("validation") or {}).get("metrics") or {}).get("validation") or {}
                 run, candidates, run_error = _slot_candidates((report.get("slots") or {}).get(key) or {}, self.deps.registry())
+                decision = run.get("decision") or {}
+                losses, mean = decision.get("losses") or {}, decision.get("mean") or {}
+                last = losses[max(losses)] if losses else {}
                 slots.append({
                     "key": key, "horizon_minutes": minutes, "direction": direction, "enabled": minutes in enabled,
                     "model": live.get("champion"), "kind": live.get("kind"), "deployable": live.get("deployable"),
                     # NONE (no model yet), OK, MODEL_UNUSABLE, CHAMPIONS_DAMAGED / CHAMPIONS_IO_ERROR -- never one for another.
                     "champion_state": live.get("champion_state"), "champion_reason": live.get("reason"),
-                    # The live model stayed because the latest run's winner did not go live (e.g. BELOW_BASELINE).
+                    # The live model stayed because the latest run's winner did not go live (promotion.py).
                     "kept": live.get("kept"), "kept_reason": live.get("kept_reason"),
                     "validation_auc": metrics.get("auc"), "validation_log_loss": metrics.get("log_loss"),
                     "feature_importance": top_importance(live.get("feature_importance")),
                     "candidates": [{"kind": c.get("kind"), "winner": bool(c.get("winner")), "rejected": bool(c.get("rejected")),
                                     "validation_auc": ((c.get("metrics") or {}).get("validation") or {}).get("auc"),
-                                    "validation_log_loss": ((c.get("metrics") or {}).get("validation") or {}).get("log_loss")}
+                                    "validation_log_loss": ((c.get("metrics") or {}).get("validation") or {}).get("log_loss"),
+                                    "mean_log_loss": mean.get(c.get("kind"))}
                                    for c in candidates],
-                    # What the winner had to beat to go live (trainer.py _baseline).
-                    "baseline_log_loss": ((run.get("baseline") or {}).get("log_loss") or {}).get("validation"),
+                    # What the winner's mean over the judged dates had to be below to go live (promotion.py).
+                    "baselines": [{"kind": kind, "validation_log_loss": last.get(kind), "mean_log_loss": mean.get(kind)}
+                                  for kind in (promotion.VOLATILITY, promotion.CONSTANT) if kind in last],
+                    "judged_days": {"judged": decision.get("days_judged"), "needed": decision.get("days_needed")} if decision else None,
                     "candidates_error": run_error,
                 })
         state, state_error = _training_state()
@@ -227,8 +218,9 @@ class TrainingApplication:
                 "today": self.today()}
 
     def days(self) -> dict[str, Any]:
-        """Each date's part in the models (資料中心): what the latest run used it for, its samples there, whether the next
-        run takes it, and how each live model did on it (none for a model trained before that was recorded)."""
+        """Each date's part in the models (資料中心): what the latest run used it for, the samples it used of it, whether
+        the next run takes it, how each live model did on it in its own run (``models``; none for a model trained before
+        that was recorded), and how the models live on the date did on it (``live``: a date they never saw)."""
         report = training_job.latest_run_report() or {}
         split = report.get("split") or {}
         used = {day: part for part in ("train", "validation", "test") for day in split.get(part) or []}
@@ -244,9 +236,14 @@ class TrainingApplication:
             by_date = (live.get("validation") or {}).get("by_date")
             if live.get("champion") and isinstance(by_date, dict):
                 models.append({"key": key, "by_date": by_date})
-        days = {day: {"use": used.get(day), "next": upcoming.get(day), "samples": samples.get(day),
-                      "models": [{"key": m["key"], **m["by_date"][day]} for m in models if day in m["by_date"]]}
-                for day in sorted({*used, *upcoming})}
+        live = self.deps.registry().live_record()
+        # A run reads one sample a minute and stock of a date, the shard holds every one: the number said is the one used.
+        read = {day: max(int(m["by_date"][day].get("samples") or 0) for m in models if day in m["by_date"])
+                for day in {day for m in models for day in m["by_date"]}}
+        days = {day: {"use": used.get(day), "next": upcoming.get(day), "samples": read.get(day) or samples.get(day),
+                      "models": [{"key": m["key"], **m["by_date"][day]} for m in models if day in m["by_date"]],
+                      "live": [{"key": key, **scored} for key, scored in (live.get(day) or {}).items()]}
+                for day in sorted({*used, *upcoming, *live})}
         # The date and whether it trades are one pair, both from this clock: 資料中心 takes its 今天 from here.
         return {"ok": True, "run_id": report.get("run_id"), "trading_date": today.get("trading_date"),
                 "is_trading_day": today.get("is_trading_day"), "days": days}

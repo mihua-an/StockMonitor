@@ -3,23 +3,18 @@
 const { clamp } = require("./numbers");
 const { fetchJson } = require("../../service/platform/js/fetch_timeout");
 const { installReloadInputGuard } = require("./reload_input_guard");
+const { createStartupOutcomes, errorReason } = require("./controller_client");
+
+// How long the business APIs may take before the start is given up on with an error dialog.
+const BACKEND_START_TIMEOUT_MS = 120000;
+// One read of the readiness contract from an API Health already found serving.
+const BACKEND_READINESS_TIMEOUT_MS = 500;
 
 // This class does not reach into any service supervisor, backend controller, daemon host, live engine or
 // startup diagnostics: all of that lifecycle authority lives in the standalone health/ process, and this class is
 // only ever an HTTP client of it (ui/main/controller_client.js). The StartupCoordinator/STARTUP_UNITS state machine
 // in ./startup_lifecycle.js drives the startup UI; the leaf callbacks passed into its run() below are controllerClient
 // HTTP calls.
-// Electron's startup units -> the service_ids Health records startup outcomes under (health/supervisor.js).
-// "backend" is the seven business APIs: the renderer needs all of them addressable before it bootstraps.
-const STARTUP_SERVICES = {
-  backend: ["app_api", "realtime_api"],
-  shioaji: ["provider_shioaji"],
-  futu: ["provider_futu"],
-  market_runtime: ["market_runtime"],
-  analysis_runtime: ["analysis_runtime"],
-};
-
-const { MARKET_RUNTIME_START_MAX_MS, START_ALL_TIMEOUT_MS } = require("../../config/js/startup_budget.js");
 
 const STORAGE_MOVE_STATES = { sizing: "準備", scanning: "比對", copying: "複製", verifying: "核對", placing: "放入新資料夾", activating: "啟用",
   deleting_source: "刪除舊資料夾", rolling_back: "還原" };
@@ -81,86 +76,33 @@ class AppLifecycleController {
     // backend or daemon host to read them from.
     this._lastBackendPid = null;
     this._lastDaemonPid = null;
-    this._lastBackendReadinessFailure = { reason: "", detail: "" };
-    this._lastBackendProbe = {};
-    this.healthBootstrap = healthBootstrap;
-    // Startup unit -> the pending or ready outcome of waiting for it (_startOutcome).
-    this._startOutcomes = new Map();
-  }
-
-  // Polls Health's own read-only startup-sequencing snapshot (GET
-  // /status/startup, health/main.js's trackedEnsure()) until the named
-  // service settles, instead of Electron deciding to call ensure() itself --
-  // Health already started ensuring every service on its own, unconditionally,
-  // before Electron ever attached (see this file's header comment).
-  // One wall-clock deadline, not an attempt count: 480 attempts of up to a 1.5 s request plus the 0.25 s pause would
-  // stretch the nominal 120 s to ~14 minutes against a slow Health.
-  // While Health moves the stored history to a new folder no service starts yet: the services' budget begins once the
-  // move ends, and `onStorageMove(progress)` gets each progress read meanwhile.
-  async _waitForHealthStartup(name, { timeoutMs = 120000, intervalMs = 250, onStorageMove = null } = {}) {
-    const serviceIds = STARTUP_SERVICES[name] || [name];
-    let deadline = Date.now() + timeoutMs;
-    let last = {};
-    while (Date.now() < deadline) {
-      const requestMs = Math.max(1, Math.min(1500, deadline - Date.now()));
-      const snapshot = await this.controllerClient.getStartupStatus(requestMs).catch((error) => { console.warn("[STARTUP status poll] failed", error); return null; });
-      if (snapshot?.storage_move) {
-        deadline = Date.now() + timeoutMs;
-        onStorageMove?.(snapshot.storage_move);
-        await new Promise((resolve) => setTimeout(resolve, intervalMs));
-        continue;
-      }
-      const steps = serviceIds.map((sid) => [sid, snapshot?.services?.[sid]]);
-      last = Object.fromEntries(steps);
-      // An outcome counts only when it belongs to the start-all attempt this UI waits for: attached to a
-      // Health that outlived an earlier UI, the record still holds that boot's outcomes until the new attempt redoes
-      // them. Without a named attempt, Health's current one.
-      const expected = this.healthBootstrap?.expectedStartupAttempt?.() || null;
-      const sameHealth = !expected?.instance || snapshot?.attempt?.health_instance === expected.instance;
-      const wanted = expected?.generation ?? snapshot?.attempt?.generation ?? null;
-      // Exactly that attempt: a later one is someone else's.
-      const current = (step) => sameHealth && wanted !== null && Number(step.attempt) === wanted;
-      if (steps.every(([, step]) => step && ["ready", "skipped", "failed"].includes(step.status) && current(step))) {
-        const failed = steps.filter(([, step]) => step.status === "failed");
-        if (failed.length) {
-          return { status: "failed", services: last, detail: failed.map(([sid, step]) => `${sid}: ${step.error || "failed"}`).join("; ") };
-        }
-        const allSkipped = steps.every(([, step]) => step.status === "skipped");
-        return { status: allSkipped ? "skipped" : "ready", services: last, pid: steps[0][1]?.pid ?? null };
-      }
-      await new Promise((resolve) => setTimeout(resolve, intervalMs));
-    }
-    const pending = serviceIds.filter((sid) => !last[sid]).join(", ");
-    return { status: "timeout", services: last, detail: `Health startup status did not settle within timeout (${pending || name})` };
+    // Health starts every service on its own; this process only waits for the outcomes of the start-all attempt its
+    // bootstrap asked for.
+    this.startupOutcomes = createStartupOutcomes({
+      getStartupStatus: (timeoutMs) => controllerClient.getStartupStatus(timeoutMs),
+      expectedAttempt: () => healthBootstrap?.expectedStartupAttempt?.() || null,
+    });
   }
 
   // Market Runtime's start outcome, for the renderer's /live connection: it connects once Health says A serves, not
   // before and then by retrying (the startup order; A may still be replaying its WAL when the APIs are up).
   marketRuntimeReady() {
-    return this._startOutcome("market_runtime", MARKET_RUNTIME_START_MAX_MS);
+    return this.startupOutcomes.rendererOutcome("market_runtime");
   }
 
   // The Futu provider's start outcome, for the renderer's Futu product store: every /api/futu/* call is proxied to it,
-  // so the store reads once Health says it serves. Health starts it after Market Runtime, so the wait is bounded by
-  // the whole start-all.
+  // so the store reads once Health says it serves.
   futuProviderReady() {
-    return this._startOutcome("futu", START_ALL_TIMEOUT_MS);
+    return this.startupOutcomes.rendererOutcome("futu");
   }
 
-  // A ready answer is kept for the process; a failed or timed-out start is asked again by the next caller, and
-  // callers that come together share one wait.
-  _startOutcome(name, timeoutMs) {
-    if (!this._startOutcomes.has(name)) {
-      this._startOutcomes.set(name, this._waitForHealthStartup(name, { timeoutMs })
-        .then((step) => {
-          if (step.status !== "ready") this._startOutcomes.delete(name);
-          return { status: step.status, detail: step.detail || "" };
-        }, (error) => {
-          this._startOutcomes.delete(name);
-          throw error;
-        }));
-    }
-    return this._startOutcomes.get(name);
+  // A provider's start for its startup row: serving with its pid, or an error (the row goes on degraded) -- a start
+  // that did not settle in time is no more proven than a failed one.
+  async _providerStarted(name) {
+    const step = await this.startupOutcomes.outcome(name);
+    if (step.status !== "ready" && step.status !== "skipped") throw new Error(step.detail);
+    const [record] = Object.values(step.services);
+    return { ok: true, health: { daemon_pid: record.pid ?? null } };
   }
 
   // Closing the window closes the window only (user decision): Health, the market services and the recording keep
@@ -259,35 +201,10 @@ class AppLifecycleController {
     });
   }
 
-  handleBackendStartupFailure() {
-    // Populated synchronously by the startPythonBackend() callback below at
-    // the moment ensure("backend") failed -- see its comment for why this is
-    // cached rather than re-fetched here (a second Controller round trip for
-    // the same snapshot would be redundant and racier).
-    const rawProbe = this._lastBackendProbe || {};
-    const readinessFailure = this._lastBackendReadinessFailure || {};
-    const detectedArchitecture = String(rawProbe.architecture || "");
-    let staleDetail = "";
-    if (rawProbe.reachable && !rawProbe.childAlive) {
-      staleDetail = `\n偵測到 ${this.runtime.network.endpoint("realtime_api").port} port 已被其他／殘留 backend 使用${detectedArchitecture ? `：${detectedArchitecture}` : ""}。\n預期：${this.runtime.backend.architecture}\n請先關閉殘留的舊 Python/FastAPI 程序後再重新開啟。`;
-    } else if (detectedArchitecture && detectedArchitecture !== this.runtime.backend.architecture) {
-      staleDetail = `\n偵測到不相容 backend：${detectedArchitecture}\n預期：${this.runtime.backend.architecture}\n請重新啟動程式。`;
-    } else if (readinessFailure.reason === "port_occupied") {
-      staleDetail = `\n${readinessFailure.detail || `${this.runtime.network.endpoint("realtime_api").port} port 已被其他 backend 使用`}`;
-    } else if (readinessFailure.reason === "stale_reclaim_failed") {
-      staleDetail = `\n殘留 FastAPI 清理失敗：${readinessFailure.detail || "unknown"}`;
-    } else if (readinessFailure.reason === "spawn_error") {
-      staleDetail = `\nFastAPI Python process 無法建立（${readinessFailure.detail || "unknown"}）。\n診斷紀錄：var\\logs\\${this.runtime.logSession}\\`;
-    } else if (readinessFailure.reason === "process_exited") {
-      staleDetail = `\nFastAPI Python process 在 readiness 前已退出（${readinessFailure.detail || "unknown"}）。\n診斷紀錄：var\\logs\\${this.runtime.logSession}\\`;
-    } else if (readinessFailure.reason === "timeout") {
-      staleDetail = `\nFastAPI process 仍存活，但在 readiness deadline 內未完成：${readinessFailure.detail || ""}`;
-    } else if (readinessFailure.reason === "controller_unreachable") {
-      staleDetail = `\n無法聯絡 Service Controller：${readinessFailure.detail || "unknown"}`;
-    }
+  handleBackendStartupFailure(reason) {
     this.electron.dialog.showErrorBox(
       "Python API 啟動失敗",
-      `無法啟動並驗證本次程式所需的 FastAPI backend。${staleDetail}\n請確認 Python、uvicorn、fastapi 都已安裝。`
+      `無法啟動並驗證本次程式所需的 FastAPI backend。\n原因：${reason}\n診斷紀錄：${this.node.path.join(this.runtime.varPaths.logs, this.runtime.logSession)}`
     );
   }
 
@@ -323,16 +240,13 @@ class AppLifecycleController {
 
   // Electron has no service-lifecycle authority of its own any more, so
   // before it can do anything it must confirm the Service Controller is up.
-  async ensureControllerAvailable() {
-    return Boolean(await this.controllerClient.health(800));
-  }
-
   async start() {
-    const controllerReady = await this.ensureControllerAvailable();
-    if (!controllerReady) {
+    const unavailable = await this.controllerClient.unavailableReason(800);
+    if (unavailable) {
+      this.logger.error(`[STARTUP] Service Controller not available: ${unavailable}`);
       this.electron.dialog.showErrorBox(
         "Service Controller 無法啟動",
-        "找不到執行中的 Service Controller。請透過 StockMonitor 捷徑或正式啟動器開啟程式。"
+        `找不到執行中的 Service Controller。\n原因：${unavailable}\n請透過 StockMonitor 捷徑或正式啟動器開啟程式。`
       );
       this.electron.app.quit();
       return { ok: false, backendReady: false };
@@ -364,44 +278,27 @@ class AppLifecycleController {
       createWindow: () => this.createWindow(),
       onRendererReady: () => this.desktopWindows.applyAdaptiveUiScale(true),
       startPythonBackend: async () => {
-        // Health already decided to ensure("backend") on its own, before
-        // Electron was even attached (health/main.js's own boot sequence) --
-        // this only waits for that outcome and reads it back for the UI/
-        // diagnostics fields. See this file's header comment.
-        const step = await this._waitForHealthStartup("backend", {
+        const step = await this.startupOutcomes.wait("backend", { timeoutMs: BACKEND_START_TIMEOUT_MS,
           onStorageMove: (move) => this.startupCoordinator.updateStep("fastapi_process", storageMoveText(move)) });
         if (step.status !== "ready" && step.status !== "skipped") {
-          this._lastBackendReadinessFailure = {
-            reason: step.status === "timeout" ? "timeout" : "ensure_failed",
-            detail: step.detail || "backend ensure failed",
-          };
-          this._lastBackendProbe = {};
-          throw new Error(this._lastBackendReadinessFailure.detail);
+          throw new Error(`${step.status === "timeout" ? "等待服務啟動逾時" : "服務啟動失敗"}：${step.detail}`);
         }
-        this._lastBackendReadinessFailure = { reason: "", detail: "" };
-        this._lastBackendPid = step.services?.realtime_api?.pid || this._lastBackendPid || null;
-        this._lastBackendProbe = {};
+        this._lastBackendPid = step.services.realtime_api?.pid || this._lastBackendPid || null;
         // The addresses the services were really started with (they can differ from the resolver's view at launch,
         // e.g. while a network operation is being completed after a Health bootstrap restart).
         await this.apiEndpoints.refreshFromHealth(this.controllerClient, "startup");
         return { ok: true, pid: this._lastBackendPid };
       },
       getBackendPid: () => this._lastBackendPid,
-      getBackendReadinessFailure: () => ({ ...this._lastBackendReadinessFailure }),
-      getBackendProbe: () => ({ ...this._lastBackendProbe }),
-      fetchBackendReadiness: () => this.fetchBackendJson("/api/diagnostics/readiness", 500),
+      fetchBackendReadiness: () => this.fetchBackendJson("/api/diagnostics/readiness", BACKEND_READINESS_TIMEOUT_MS)
+        .catch((error) => { throw new Error(errorReason(error, BACKEND_READINESS_TIMEOUT_MS)); }),
       ensureMarketDaemon: async () => {
-        const step = await this._waitForHealthStartup("shioaji");
-        if (step.status === "failed") throw new Error(step.detail || "shioaji ensure failed");
-        this._lastDaemonPid = step.services?.provider_shioaji?.pid || this._lastDaemonPid || null;
-        return { ok: step.status !== "failed", health: { daemon_pid: this._lastDaemonPid } };
+        const started = await this._providerStarted("shioaji");
+        this._lastDaemonPid = started.health.daemon_pid || this._lastDaemonPid || null;
+        return started;
       },
       fetchBackendHeartbeat: (timeoutMs = 800) => this.fetchBackendJson("/api/diagnostics/heartbeat", timeoutMs),
-      ensureMoomooDaemon: async () => {
-        const step = await this._waitForHealthStartup("futu");
-        if (step.status === "failed") throw new Error(step.detail || "futu ensure failed");
-        return { ok: step.status !== "failed" };
-      },
+      ensureMoomooDaemon: () => this._providerStarted("futu"),
       previousShutdownHandoff,
       markStartupTrace: this.startupMetrics.markTrace,
       markStartupMetric: this.startupMetrics.mark,
@@ -419,7 +316,7 @@ class AppLifecycleController {
         const mainWindow = this.desktopWindows.getMainWindow();
         if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send("backend-ready");
       },
-      onBackendFailed: () => this.handleBackendStartupFailure(),
+      onBackendFailed: (reason) => this.handleBackendStartupFailure(reason),
     });
     return startupResult;
   }

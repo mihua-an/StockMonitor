@@ -33,8 +33,11 @@ const KEEP_CATEGORIES = KEEP_ROWS.flatMap((row) => row.pills.map(([id]) => id));
 const NEVER_KEPT = { stock_futures: false };
 const DAY_OPTIONS = [1, 2, 3, 5, 10, 20, 60, 120, 250];
 const TRAINING_RETENTION_OPTIONS = [20, 60, 120, 250, 500, 1000];
-const TRAINING_WINDOW_OPTIONS = [3, 5, 10, 20, 40, 60, 120, 250];
+const TRAINING_WINDOW_OPTIONS = [3, 5, 10, 20, 40, 60, 120];
+// config/training_data_settings.py MAX_WINDOW_TRADING_DAYS: 全部 is at most this many.
+const TRAINING_WINDOW_MAX = 250;
 const QUERY_CACHE_OPTIONS = [1, 3, 5, 7, 14, 30, 60, 90];
+// The option that saves null: 永久 for how long something is kept, 全部 for the dates a training run uses.
 const FOREVER = "forever";
 const LOCATION_POLL_MS = 2000;
 // The stored K timeframes (config/system_contract.json kbar_retention_months). 3 minutes is read from the 1-minute rows,
@@ -124,6 +127,12 @@ function locationChanged() {
   return (savedDraft().historical_root || "") !== (draft.historical_root || "").trim();
 }
 
+// How the history lies on disk (native/market_runtime/src/partition_events.rs): nothing to choose, so it is said once.
+const PACKED_ROW = `<div class="settings-item" data-morph-key="packed"><span class="settings-item-main"><b>存放方式</b>`
+  + `<small>成交明細與五檔原樣壓縮，約為未壓縮的 1/20，內容完全相同；回放、訓練與資料中心直接讀壓縮檔。`
+  + `改成壓縮以前存的日期可能還留著未壓縮的檔案，內容一樣，只多佔空間</small></span>`
+  + `<span class="settings-item-value">壓縮</span></div>`;
+
 // Each source is a switch (keep its history or not); a kept one has its 保存 row under it.
 function renderRetention() {
   const group = $("storageRetentionGroup");
@@ -142,23 +151,24 @@ function renderRetention() {
       + (entry.persist ? `<label class="settings-item" data-morph-key="${source}-days" data-storage-source="${source}">`
         + `<span class="settings-item-main is-nested"><b>保存</b></span>`
         + `<span class="settings-select"><select data-storage-field="days">${options}</select></span></label>` : "");
-  }).join(""));
+  }).join("") + PACKED_ROW);
 }
 
-function selectOptions(values, current, label, forever) {
+// `unlimited`: the text of the option that saves null (none when empty).
+function selectOptions(values, current, label, unlimited) {
   const value = current == null ? FOREVER : String(current);
   // A saved value outside the usual choices is shown as it is, never replaced by one of them.
   const all = current == null || values.includes(current) ? values : [...values, current].sort((a, b) => a - b);
   return [...all.map((d) => `<option value="${d}"${value === String(d) ? " selected" : ""}>${escapeHtml(label(d))}</option>`),
-    ...(forever ? [`<option value="${FOREVER}"${value === FOREVER ? " selected" : ""}>永久</option>`] : [])].join("");
+    ...(unlimited ? [`<option value="${FOREVER}"${value === FOREVER ? " selected" : ""}>${escapeHtml(unlimited)}</option>`] : [])].join("");
 }
 
 function renderTraining() {
   const keep = $("trainingRetentionSelect");
   const span = $("trainingWindowSelect");
   if (!keep || !span || !draft) return;
-  morphInto(keep, selectOptions(TRAINING_RETENTION_OPTIONS, draft.training.retention_days, (d) => `${d} 個交易日`, true));
-  morphInto(span, selectOptions(TRAINING_WINDOW_OPTIONS, draft.training.window_trading_days, (d) => `${d} 個交易日`, false));
+  morphInto(keep, selectOptions(TRAINING_RETENTION_OPTIONS, draft.training.retention_days, (d) => `${d} 個交易日`, "永久"));
+  morphInto(span, selectOptions(TRAINING_WINDOW_OPTIONS, draft.training.window_trading_days, (d) => `${d} 個交易日`, `全部（最多 ${TRAINING_WINDOW_MAX} 個交易日）`));
 }
 
 // One row per stored timeframe, then the daily bars, which are always kept.
@@ -347,7 +357,6 @@ function onChange(event) {
   const field = event.target.dataset.storageField;
   if (field === "persist") {
     entry.persist = Boolean(event.target.checked);
-    if (entry.persist && entry.retention_days == null && savedDraft().sources[row.dataset.storageSource].retention_days == null) entry.retention_days = 3;
   }
   if (field === "days") entry.retention_days = event.target.value === FOREVER ? null : Number(event.target.value);
   render();

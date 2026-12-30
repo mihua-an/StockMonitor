@@ -3,8 +3,6 @@
 /* Why the models could not be read. */
 .model-center-warning {
   margin-bottom: 12px;
-  display: grid;
-  gap: 5px;
 }
 
 .model-center-warning-row {
@@ -39,15 +37,9 @@
 .mc-auc-bar {
   height: 4px;
   margin-top: 8px;
-  border-radius: 2px;
-  background: var(--slate-800);
-  overflow: hidden;
 }
 
-.mc-auc-bar > i {
-  display: block;
-  height: 100%;
-  border-radius: 2px;
+.mc-auc-fill {
   background: var(--status-ok);
 }
 
@@ -107,7 +99,7 @@
 
 .mc-pair-row {
   display: grid;
-  grid-template-columns: minmax(0, 1fr) 70px 80px;
+  grid-template-columns: minmax(0, 1fr) 60px 70px 100px;
   align-items: center;
   gap: 10px;
   min-height: 40px;

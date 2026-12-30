@@ -381,6 +381,30 @@ fn a_futu_minute_bar_without_open_high_low_is_accepted() {
 }
 
 #[test]
+fn futus_old_prints_pushed_again_are_never_written_to_the_wal() {
+    // 12-23: about 1,000 old prints of each US code came again as new rows, hours later, and were stored again.
+    let d = Daemon::start("futu_resent", &[]);
+    let mut c = d.client(CONTROLLER);
+    c.send(json!({"type": "background.replace", "payload": {"revision": 1, "items": [{"source": "futu", "market": "US", "code": "US.NOK"}]}}));
+    assert_eq!(c.await_type("background.replace.ack")["payload"]["applied_revision"], 1);
+    let mut p = d.client(FUTU);
+    let print = |row: u64, number: u64| {
+        let mut e = trade("futu", "US", "US.NOK", "FULL", number, 71_200);
+        e["sequence"] = json!(row);
+        e["data"]["trade_id"] = json!((7_722_360_041_545_662_464 + number).to_string());
+        e
+    };
+    let sent: Vec<Value> = [(1, 1), (2, 2), (3, 3), (4, 1), (5, 2), (6, 4)].iter().map(|&(row, number)| ingest(&mut p, print(row, number))).collect();
+    assert!(sent.iter().all(|ack| ack["accepted"] == true), "{sent:?}");
+    let stored: Vec<bool> = sent.iter().map(|ack| ack["storage"] == "wal").collect();
+    assert_eq!(stored, vec![true, true, true, false, false, true], "{sent:?}");
+    assert_eq!(sent[3]["reason"], "RESENT_PRINT", "{sent:?}");
+    c.send(json!({"type": "metrics"}));
+    assert_eq!(c.await_type("metrics")["payload"]["ingest"]["dropped_resent_print"], 2);
+    d.shutdown();
+}
+
+#[test]
 fn a_print_the_broker_resends_is_never_written_to_the_wal() {
     // 14:30: Shioaji re-sends the 13:30 closing print (same volume, cumulative volume unchanged) before the
     // after-hours print. It is not a trade: accepted (nothing for the producer to retry) but never durable (user 10-20).
@@ -520,6 +544,35 @@ fn a_reference_read_from_the_broker_is_written_to_every_partition_of_the_day_it_
         ("FUT".to_owned(), "2026-09-29".to_owned(), "DAY".to_owned()),
         ("STK".to_owned(), "2026-09-29".to_owned(), "DAY".to_owned()),
     ]);
+    d.shutdown();
+}
+
+#[test]
+fn a_futures_day_told_its_reference_the_night_before_has_a_change_during_its_call_auction() {
+    // The provider states the trading day's reference with its limits once the night has traded: the day session holds
+    // both when its 試撮 begins (08:30), whose quotes state no reference.
+    let d = Daemon::start("preopen-futures-reference", &[]);
+    let mut p = d.client(SHIOAJI);
+    let event = |kind: &str, seq: u64, at: i64| json!({"schema": "market-event-v2", "source": "shioaji", "market": "FUT", "code": "TXFR1",
+        "generation": 1, "sequence": seq, "event_type": kind, "exchange_ts_ns": at, "arrival_ns": at as u64});
+    let mut reference = event("reference", 1, TAIPEI_0930_NS - 12 * 3_600_000_000_000);
+    reference["time_quality"] = json!("backend_clock");
+    reference["describes_trading_date"] = json!("2026-09-29");
+    reference["data"] = json!({"reference_price": 387_290_000, "reference_source": "shioaji.quote.close_minus_price_chg",
+        "limit_up": 426_010_000, "limit_down": 348_570_000});
+    assert_eq!(ingest(&mut p, reference)["accepted"], true);
+    let mut trial = event("quote", 1, TAIPEI_0930_NS - 50 * 60_000_000_000);
+    trial["time_quality"] = json!("exchange");
+    trial["data"] = json!({"current": 395_100_000, "status": "simulated"});
+    let ack = ingest(&mut p, trial);
+    assert_eq!(ack["accepted"], true, "{ack}");
+    let mut v = d.client(VIEWER);
+    v.send(json!({"type": "view.snapshot", "request_id": "s", "payload": {"source": "shioaji", "market": "FUT", "code": "TXFR1",
+        "trading_date": "2026-09-29", "session": "DAY", "channels": ["summary"]}}));
+    let snapshot = v.await_type("view.snapshot");
+    let summary = &snapshot["payload"]["summary"];
+    assert_eq!((summary["indicative_price"].as_f64(), summary["reference_price"].as_f64(), summary["change"].as_f64()),
+        (Some(39510.0), Some(38729.0), Some(781.0)), "{snapshot}");
     d.shutdown();
 }
 

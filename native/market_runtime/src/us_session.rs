@@ -18,7 +18,7 @@ use crate::event::market_local_minute;
 use crate::rollover::{date_of, day_number, TradingCalendar};
 use serde_json::{json, Value};
 
-const US: CalKey<'static> = CalKey { source: "futu", market: "US", session: None, date: None };
+const US: CalKey<'static> = CalKey { source: "futu", market: "US", session: None, date: None, last_trading_day: false };
 const MINUTES_PER_DAY: i32 = 24 * 60;
 
 /// A segment that opens on the evening before the trading day it serves: the one a later date's

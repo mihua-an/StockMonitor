@@ -8,6 +8,7 @@ from decimal import InvalidOperation
 import logging
 import sqlite3
 from service.account.account_types import Fill, Order, Leg, TradeInfoError, ledger_decimal
+from service.account.trade_metrics import held_minutes
 from service.market.reference.security_master_service import SecurityMasterService
 
 _log = logging.getLogger(__name__)
@@ -99,25 +100,6 @@ class AccountingCore:
     def trade_cash(action: str, gross: Decimal, fee: Decimal, tax: Decimal) -> Decimal:
         """A trade's 應收付: a buy pays its amount, fee and tax; a sell brings in its amount less its fee and tax."""
         return -(gross + fee + tax) if action == "買進" else gross - fee - tax
-
-    def trade_costs(self, rows: list[Any]) -> dict[str, dict[str, Any]]:
-        """Each trade's 價金, fee, tax, 應收付 and whether part of it is 當沖, charged exactly as a ledger rebuild
-        charges them (one fee per trade, the 當沖 split over the trades of a day and code, the tax per leg). `rows` are
-        raw-trade rows (trade_id, trade_date, market, action, code, trade_info, trade_time, source_order); a row whose
-        trade_info is not valid raises, since a caller pricing its own fills has nothing to show for it."""
-        orders, errors = self._build_orders(rows)
-        if errors:
-            raise TradeInfoError("; ".join(f"{trade_id}: {reason}" for trade_id, reason in errors))
-        out = {order.trade_id: {"gross": order.gross_amount, "fee": ZERO, "tax": ZERO, "daytrade": False, "action": order.action}
-               for order in orders}
-        for leg in self._split_orders_to_legs(orders):
-            costs = out[leg.trade_id]
-            costs["fee"] += leg.fee
-            costs["tax"] += leg.tax
-            costs["daytrade"] = costs["daytrade"] or leg.trade_type == "當沖"
-        for costs in out.values():
-            costs["cash"] = self.trade_cash(costs.pop("action"), costs["gross"], costs["fee"], costs["tax"])
-        return out
 
     @staticmethod
     def allocate_order_part(total: Decimal, part_qty: Decimal, total_qty: Decimal,
@@ -280,6 +262,8 @@ class AccountingCore:
         sell_ref: str,
         hold_period: str,
         sort_order: int,
+        buy_lot: dict[str, Any],
+        sell_lot: dict[str, Any],
     ) -> dict[str, Any]:
         fee = buy_fee + sell_fee
         profit = sell_amount - buy_amount - sell_tax - fee
@@ -303,6 +287,11 @@ class AccountingCore:
             "sell_ref": sell_ref,
             "hold_period": hold_period,
             "sort_order": sort_order,
+            # The two trades matched and their clock times ("" when the trade has none).
+            "buy_trade_id": buy_lot["trade_id"],
+            "sell_trade_id": sell_lot["trade_id"],
+            "buy_time": str(buy_lot["time"] or ""),
+            "sell_time": str(sell_lot["time"] or ""),
         }
 
 
@@ -343,9 +332,10 @@ class AccountingCore:
                         matches.append(self._make_match(
                             realized_date=trade_date, market=market, code=code, trade_type="當沖", direction="空",
                             qty=qty, buy_amount=buy_amount, sell_amount=sell_amount, buy_fee=buy_fee,
-                            sell_fee=sell_fee, sell_tax=sell_tax, buy_ref=str(leg.trade_time or "")[:5],
-                            sell_ref=str(sell_lot["time"] or "")[:5],
-                            hold_period=str(self._minute_diff(sell_lot["time"], leg.trade_time)), sort_order=leg.source_order,
+                            sell_fee=sell_fee, sell_tax=sell_tax, buy_ref=str(leg.trade_time or ""),
+                            sell_ref=str(sell_lot["time"] or ""),
+                            hold_period=held_minutes(sell_lot["time"], leg.trade_time), sort_order=leg.source_order,
+                            buy_lot=current, sell_lot=sell_lot,
                         ))
                         current["remaining_qty"] -= qty
                         sell_lot["remaining_qty"] -= qty
@@ -366,9 +356,10 @@ class AccountingCore:
                         matches.append(self._make_match(
                             realized_date=trade_date, market=market, code=code, trade_type="當沖", direction="多",
                             qty=qty, buy_amount=buy_amount, sell_amount=sell_amount, buy_fee=buy_fee,
-                            sell_fee=sell_fee, sell_tax=sell_tax, buy_ref=str(buy_lot["time"] or "")[:5],
-                            sell_ref=str(leg.trade_time or "")[:5],
-                            hold_period=str(self._minute_diff(buy_lot["time"], leg.trade_time)), sort_order=leg.source_order,
+                            sell_fee=sell_fee, sell_tax=sell_tax, buy_ref=str(buy_lot["time"] or ""),
+                            sell_ref=str(leg.trade_time or ""),
+                            hold_period=held_minutes(buy_lot["time"], leg.trade_time), sort_order=leg.source_order,
+                            buy_lot=buy_lot, sell_lot=current,
                         ))
                         current["remaining_qty"] -= qty
                         buy_lot["remaining_qty"] -= qty
@@ -422,6 +413,7 @@ class AccountingCore:
                     qty=qty, buy_amount=buy_amount, sell_amount=sell_amount, buy_fee=buy_fee, sell_fee=sell_fee,
                     sell_tax=sell_tax, buy_ref=buy_lot["date"], sell_ref=sell_lot["date"],
                     hold_period=str(self._day_diff(lot["date"], leg.trade_date)), sort_order=leg.source_order,
+                    buy_lot=buy_lot, sell_lot=sell_lot,
                 ))
                 current["remaining_qty"] -= qty
                 lot["remaining_qty"] -= qty
@@ -442,16 +434,6 @@ class AccountingCore:
                 proceeds = sum((lot["gross"] - lot["fee"] - lot["tax"] for lot in queue), ZERO)
                 positions[key] = {"qty": -qty, "cost": proceeds, "avg": proceeds / qty}
         return matches, positions, errors
-
-
-    @staticmethod
-    def _minute_diff(start: str, end: str) -> int:
-        def parse(value: str) -> int:
-            parts = str(value or "").split(":")
-            if len(parts) < 2:
-                return 0
-            return int(parts[0]) * 60 + int(parts[1])
-        return max(0, parse(end) - parse(start))
 
 
     @staticmethod

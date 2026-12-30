@@ -10,15 +10,15 @@ from decimal import Decimal as D
 from service.account import mobile_api as m
 
 
-def leg(day, code, action, qty, price, *, market="台股", trade_type="現股", fee="0", tax="0", time="09:30", order=1):
+def leg(day, code, action, qty, price, *, market="台股", trade_type="現股", fee="0", tax="0", time="09:30", order=1, trade_id="L"):
     gross = D(qty) * D(price)
-    return m.Leg(day, market, code, trade_type, action, D(qty), D(price), gross, D(tax), D(fee), time, order)
+    return m.Leg(day, market, code, trade_type, action, D(qty), D(price), gross, D(tax), D(fee), time, order, trade_id)
 
 
 def match(day, code, profit, *, market="台股", trade_type="現股", direction="多", qty="1000", buy="10", sell="11",
-          buy_amount="10000", sell_amount="11000", buy_ref="2026/09/01", sell_ref=None, tax="0", fee="0"):
+          buy_amount="10000", sell_amount="11000", buy_ref="2026/09/01", sell_ref=None, tax="0", sell_fee="0"):
     return m.Match(day, market, code, trade_type, direction, D(qty), D(buy), D(sell), D(buy_amount), D(sell_amount),
-                   D(tax), D(fee), D(profit), buy_ref, sell_ref or day)
+                   D(tax), D(0), D(sell_fee), D(profit), buy_ref, sell_ref or day, "B", "S")
 
 
 SECURITIES = {"2330": m.Security("台積電", "tse"), "6217": m.Security("中探針", "otc"), "0050": m.Security("元大台灣50", "tse")}
@@ -67,9 +67,8 @@ def test_summary_targets_are_taiwan_only_and_its_figures_are_the_ledgers_perform
     assert answer["dayTarget"] == 30          # newest day +20, then -50: the running total first goes negative at -30
 
 
-def test_the_phones_summary_and_the_desktops_cards_are_one_performance(tmp_path):
-    """手機卡片's 現股已實現／當沖已實現／庫存總成本 and the 帳務 cards and home analytics read the same projection
-    (AccountAnalyticsService.market_performance); a short's proceeds count in 庫存成本 on both."""
+def test_the_phones_summary_and_the_desktops_pages_are_one_performance(tmp_path):
+    """手機卡片's 現股已實現／當沖已實現／庫存總成本 are what 首頁 and 個股數據 show; a short's proceeds count in 庫存成本 on both."""
     from service.account.paper_wallet_service import PaperWalletService
 
     ledger = PaperWalletService(db_path=tmp_path / "p.db", config_path=tmp_path / "c.json", security_master_path=tmp_path / "m.csv")
@@ -80,12 +79,12 @@ def test_the_phones_summary_and_the_desktops_cards_are_one_performance(tmp_path)
         trade("S1", "2026-10-15", "2330", "賣出", "1000@105", "09:00:00")     # 一般
         trade("B2", "2026-10-15", "2317", "買進", "1000@50", "09:30:00")      # 當沖 多
         trade("S2", "2026-10-15", "2317", "賣出", "1000@49", "10:00:00")
-        phone = m.summary(m.MobileData.from_ledger(ledger, ledger.security_master_path))
-        cards = ledger.get_summary()
-        home = ledger.get_analytics()["台股"]["home"]["overall"]
-        assert phone["daytradingProfit"] == cards["daytrade_total"]["tw"] == home["daytrade_profit"] < 0
-        assert phone["stockProfit"] == cards["realized_total"]["tw"] - cards["daytrade_total"]["tw"] == home["normal_profit"] > 0
-        assert phone["holdingCost"] == cards["holding_cost"]["tw"] > 100000
+        phone = m.summary(m.MobileData.from_ledger(ledger))
+        home = ledger.get_overview("台股")
+        profit = {kind: sum(i["total_profit"] for i in ledger.get_stocks("台股", kind)["items"]) for kind in ("normal", "daytrade")}
+        assert phone["daytradingProfit"] == profit["daytrade"] < 0
+        assert phone["stockProfit"] == home["figures"]["total_profit"] - profit["daytrade"] == profit["normal"] > 0
+        assert phone["holdingCost"] == home["holding_cost"] > 100000
     finally:
         ledger.shutdown()
 
@@ -113,7 +112,7 @@ def test_the_phone_gets_shorts_and_the_ledgers_closing_terms_for_every_position(
         trade("B2", "0050", "買進", "1000@100", "09:01:00")
         trade("B3", "020000", "買進", "1000@10", "09:02:00")
         trade("S1", "2317", "賣出", "1000@50", "09:03:00")
-        d = m.MobileData.from_ledger(ledger, ledger.security_master_path)
+        d = m.MobileData.from_ledger(ledger)
         queue = {item["code"]: item for item in m.holdings(d)["priceQueue"]}
         core = ledger.accounting_core
         for code in ("2330", "0050", "020000", "2317"):
@@ -129,7 +128,7 @@ def test_the_phone_gets_shorts_and_the_ledgers_closing_terms_for_every_position(
 def test_history_trade_lists_buys_split_sells_and_day_trades_of_that_day():
     day = "2026/09/02"
     d = data(legs=[leg(day, "2330", "買進", "1000", "10", fee="20", order=5)],
-             matches=[match(day, "2330", "300", sell_amount="11000", tax="33", fee="15", sell_ref=day),
+             matches=[match(day, "2330", "300", sell_amount="11000", tax="33", sell_fee="15", sell_ref=day),
                       match(day, "2330", "200", sell_amount="5500", sell_ref=day),
                       match(day, "6217", "-40", trade_type="當沖", direction="空", qty="2000", buy_ref="09:20", sell_ref="09:05")])
     answer = m.history_trade(d, date(2026, 9, 2))
@@ -141,6 +140,53 @@ def test_history_trade_lists_buys_split_sells_and_day_trades_of_that_day():
     assert answer["dayTrade"]["items"][0]["volume"] == 2          # 台股當沖 shown in 張
     assert answer["settlement"]["tw"] == -10020 + (11000 - 33 - 15) + 5500 - 40
     assert answer["settlement"]["dayTrade"] == -40
+
+
+def test_a_days_settlement_on_the_phone_is_the_desktops(tmp_path):
+    """A sell brings in its amount less its own fee and tax: what the buy it closes was charged was paid when it was bought."""
+    from service.account.paper_wallet_service import PaperWalletService
+
+    ledger = PaperWalletService(db_path=tmp_path / "p.db", config_path=tmp_path / "c.json", security_master_path=tmp_path / "m.csv")
+    try:
+        for trade_id, day, code, action, info, time in (
+                ("B1", "2026-10-14", "2330", "買進", "1000@100", "09:00:00"), ("B2", "2026-10-14", "2330", "買進", "1000@101", "09:10:00"),
+                ("S1", "2026-10-15", "2330", "賣出", "2000@105", "09:00:00"), ("B3", "2026-10-15", "2603", "買進", "1000@200", "09:20:00"),
+                ("B4", "2026-10-15", "2317", "買進", "1000@50", "09:30:00"), ("S4", "2026-10-15", "2317", "賣出", "1000@52", "10:00:00")):
+            ledger.local_save_trade({"trade_id": trade_id, "trade_date": day, "market": "台股", "code": code, "action": action, "trade_info": info, "trade_time": time})
+        data_ = m.MobileData.from_ledger(ledger)
+        desktop = {day["date"]: day["settlement"] for day in ledger.get_days("台股")["days"]}
+        phone = {day: m.history_trade(data_, date.fromisoformat(day))["totalSettlement"] for day in desktop}
+        assert phone == desktop
+        [sell] = [trade for trade in ledger.get_trades("台股")["items"] if trade["trade_id"] == "S1"]
+        items = m.history_trade(data_, date(2026, 10, 15))["normalTrade"]["items"]
+        assert sum(item["settlement"] for item in items if item["type"] == "賣出") == sell["cash"]
+    finally:
+        ledger.shutdown()
+
+
+def test_a_stock_sold_short_is_listed_by_its_sell_and_closed_by_its_buy(tmp_path):
+    from service.account.actual_account_service import ActualAccountService
+
+    ledger = ActualAccountService(db_path=tmp_path / "a.db", config_path=tmp_path / "c.json", security_master_path=tmp_path / "m.csv", enable_remote_integrations=False)
+    try:
+        # Holds 1,000, sells 3,000 (2,000 of them short), buys 5,000 back (3,000 of them to hold); 美股 the same way.
+        for trade_id, day, market, code, action, info in (
+                ("B1", "2026-10-13", "台股", "2330", "買進", "1000@100"), ("S1", "2026-10-14", "台股", "2330", "賣出", "3000@110"), ("B2", "2026-10-15", "台股", "2330", "買進", "5000@105"),
+                ("U1", "2026-10-14", "美股", "MU", "賣出", "10@110.25"), ("U2", "2026-10-15", "美股", "MU", "買進", "10@100.5")):
+            ledger.local_save_trade({"trade_id": trade_id, "trade_date": day, "market": market, "code": code, "action": action, "trade_info": info, "trade_time": "10:00"})
+        data_ = m.MobileData.from_ledger(ledger)
+        for market, field in (("台股", "tw"), ("美股", "us")):
+            desktop = {day["date"]: day["settlement"] for day in ledger.get_days(market)["days"]}
+            assert {day: m.history_trade(data_, date.fromisoformat(day))["settlement"][field] for day in desktop} == desktop
+        told = lambda day, group: [(i["source"], i["type"], i["buyDate"], i["sellDate"], i["volume"], i["buyPrice"], i["sellPrice"]) for i in m.history_trade(data_, day)[group]["items"]]
+        opened, over = date(2026, 10, 14), date(2026, 10, 15)
+        assert told(opened, "normalTrade") == [("pair", "賣出", "2026/10/13", "2026/10/14", 1000, 100, 110), ("trade", "賣出", "", "2026/10/14", 2000, "", 110)]
+        assert told(over, "normalTrade") == [("pair", "買進", "2026/10/15", "2026/10/14", 2000, 105, 110), ("trade", "買進", "2026/10/15", "", 3000, 105, "")]
+        assert told(opened, "usTrade") == [("trade", "賣出", "", "2026/10/14", 10, "", 110.25)] and told(over, "usTrade") == [("pair", "買進", "2026/10/15", "2026/10/14", 10, 100.5, 110.25)]
+        [short] = [pair for pair in ledger.get_pairs("台股")["items"] if pair["direction"] == "空"]
+        assert m.history_trade(data_, over)["normalTrade"]["items"][0]["profit"] == short["profit"]
+    finally:
+        ledger.shutdown()
 
 
 def test_day_trade_entry_time_bands_by_entry_side_and_weekday():
@@ -188,7 +234,7 @@ def test_the_paper_wallet_has_the_same_cards_on_the_desktop_only(tmp_path):
                              "trade_info": "1000@100", "trade_time": "09:05:00"})
     preview = m.preview(ledger, date(2026, 10, 16))
     assert preview["ok"] and preview["today"] == "2026-10-16" and "last_publish_at" not in preview
-    assert preview["entries"] == m.build_bundle(m.MobileData.from_ledger(ledger, ledger.security_master_path), date(2026, 10, 16))
+    assert preview["entries"] == m.build_bundle(m.MobileData.from_ledger(ledger), date(2026, 10, 16))
     assert "2330" in str(preview["entries"]), "the paper holding is on its cards"
     routes = Path(__file__).resolve().parents[1] / "api" / "routes" / "account_routes.py"
     text = routes.read_text(encoding="utf-8")

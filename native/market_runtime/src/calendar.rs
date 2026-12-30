@@ -51,6 +51,10 @@ pub struct SessionSpec {
     /// The session's trading intervals on a half day (`is_half_day`), when they differ from `intervals`.
     #[serde(default)]
     pub half_day_intervals: Option<Vec<(i32, i32)>>,
+    /// The session's trading intervals on the last trading day of the contract a partition carries (`CalKey::
+    /// last_trading_day`, stated by the provider from its contract table), when they differ from `intervals`.
+    #[serde(default)]
+    pub last_trading_day_intervals: Option<Vec<(i32, i32)>>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -79,17 +83,37 @@ struct MarketSegments {
     /// The same on a half day, for a market whose sessions name `half_day_intervals` (futu US): each segment spans its
     /// half-day intervals, so a minute after the early close belongs to the session it trades in.
     half: Option<(Vec<Segment>, BTreeMap<String, Vec<Segment>>)>,
+    /// The same on a contract's last trading day, for a market whose sessions name `last_trading_day_intervals`
+    /// (shioaji FUT: the expiring month's DAY session closes at 13:30).
+    last_day: Option<(Vec<Segment>, BTreeMap<String, Vec<Segment>>)>,
 }
 
-/// Which calendar a partition reads, borrowed from its identity: source (lowercase), market (uppercase), for a
-/// session-partitioned market its session (uppercase), and the partition's trading date (a half day has shorter
-/// sessions; None reads a whole day).
+/// Which calendar a partition reads, borrowed from its identity (`CalKey::of_partition`): source, market, for a
+/// session-partitioned market its session, the partition's trading date (a half day has shorter sessions; None reads a
+/// whole day), and whether that date is the last trading day of the contract the partition carries. The names are
+/// matched whatever their case.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CalKey<'a> {
     pub source: &'a str,
     pub market: &'a str,
     pub session: Option<&'a str>,
     pub date: Option<&'a str>,
+    pub last_trading_day: bool,
+}
+
+impl<'a> CalKey<'a> {
+    /// The key of the partition source + market + trading date + session: the one place that knows which markets read
+    /// only their own session. `last_trading_day` is the caller's to state: whether `date` is the last trading day of
+    /// the contract the partition carries (state::Reference::is_last_trading_day), false where no contract is named.
+    pub fn of_partition(source: &'a str, market: &'a str, session: &'a str, date: &'a str, last_trading_day: bool) -> Self {
+        Self { source, market, session: crate::event::is_session_partitioned(source, market).then_some(session), date: Some(date),
+               last_trading_day }
+    }
+}
+
+/// The entry of `map` named `name`, whatever its case (a handful of entries).
+fn named<'m, T>(map: &'m BTreeMap<String, T>, name: &str) -> Option<&'m T> {
+    map.iter().find(|(key, _)| key.eq_ignore_ascii_case(name)).map(|(_, value)| value)
 }
 
 /// One business session inside a partition.
@@ -110,6 +134,20 @@ impl Segment {
     /// The last minute of continuous trading: the one before the closing call auction, else the last trading minute.
     pub fn last_continuous(&self) -> i32 {
         self.closing_call_from.map_or(self.end, |from| from - 1)
+    }
+    /// The minute of the session's closing publication: its first print instant after its last trading minute (13:33: TW
+    /// stocks' delayed closing match, TW indices' closing index). A later print instant (14:30 盤後定價) is a match of
+    /// its own, never the session's close.
+    pub fn closing_publication(&self) -> Option<i32> {
+        self.print_instants.iter().copied().filter(|instant| *instant > self.end).min()
+    }
+    /// Whether a print stamped `minute` belongs to the last trading minute: in it, or the closing publication.
+    pub fn closes(&self, minute: i32) -> bool {
+        minute == self.end || self.closing_publication() == Some(minute)
+    }
+    /// The last minute at which the session's closing print can be stamped.
+    pub fn last_close(&self) -> i32 {
+        self.closing_publication().unwrap_or(self.end)
     }
     pub fn is_trading(&self, minute: i32) -> bool {
         self.intervals.iter().any(|(a, b)| minute >= *a && minute <= *b)
@@ -144,7 +182,7 @@ impl Calendar {
 
     /// `source|market`'s session named `session` on a whole day.
     pub fn session(&self, source: &str, market: &str, session: &str) -> Option<&Segment> {
-        self.segments(CalKey { source, market, session: None, date: None }).iter().find(|s| s.name == session)
+        self.segments(CalKey { source, market, session: None, date: None, last_trading_day: false }).iter().find(|s| s.name == session)
     }
 
     /// The first trading minute of `source|market`'s session named `session` on a whole day.
@@ -163,16 +201,19 @@ impl Calendar {
         for (key, specs) in &file.markets {
             let (source, market) = key.split_once('|').ok_or_else(|| format!("trading sessions: market key {key:?} is not source|MARKET"))?;
             let (all, by_session) = Self::build_market(specs);
-            let half = specs.iter().any(|s| s.half_day_intervals.is_some()).then(|| {
-                let shortened: Vec<SessionSpec> = specs.iter().cloned().map(|mut s| {
-                    if let Some(half) = s.half_day_intervals.take() {
-                        s.intervals = half;
+            let shortened = |pick: fn(&SessionSpec) -> &Option<Vec<(i32, i32)>>| specs.iter().any(|s| pick(s).is_some()).then(|| {
+                let specs: Vec<SessionSpec> = specs.iter().cloned().map(|mut s| {
+                    if let Some(intervals) = pick(&s).clone() {
+                        s.intervals = intervals;
                     }
                     s
                 }).collect();
-                Self::build_market(&shortened)
+                Self::build_market(&specs)
             });
-            markets.entry(source.to_lowercase()).or_default().insert(market.to_uppercase(), MarketSegments { all, by_session, half });
+            let half = shortened(|s| &s.half_day_intervals);
+            let last_day = shortened(|s| &s.last_trading_day_intervals);
+            markets.entry(source.to_lowercase()).or_default()
+                .insert(market.to_uppercase(), MarketSegments { all, by_session, half, last_day });
         }
         let unknown_segments = Self::build(vec![file.unknown_market.clone()], false);
         Ok(Self { version: file.version, late_allowance_ns: file.late_allowance_seconds * 1_000_000_000,
@@ -214,8 +255,8 @@ impl Calendar {
 
     /// The segments a partition reads: its market's, or for a session-partitioned market its own session's, on its
     /// date -- a half day's (`is_half_day`) where the market has shorter sessions then. A market (or session) the
-    /// calendar does not name reads the unknown-market session. The key's names are in their canonical case
-    /// (InstrumentId); nothing is allocated, and a market without half days never looks the date up.
+    /// calendar does not name reads the unknown-market session. Nothing is allocated, and a market without half days
+    /// never looks the date up.
     pub fn segments(&self, key: CalKey<'_>) -> &[Segment] {
         let half = key.date.is_some_and(|date| self.has_half_days(key) && is_half_day(date));
         self.segments_on(key, half)
@@ -224,19 +265,24 @@ impl Calendar {
     /// The segments a partition reads on a whole day or, when `half_day`, on a half day (a caller that knows which
     /// day it serves without a partition date: the US session phase, us_session.rs).
     pub fn segments_on(&self, key: CalKey<'_>, half_day: bool) -> &[Segment] {
-        let Some(market) = self.markets.get(key.source).and_then(|m| m.get(key.market)) else { return &self.unknown_segments };
-        let (all, by_session) = match (&market.half, half_day) {
-            (Some((all, by_session)), true) => (all, by_session),
+        let Some(market) = self.market(key) else { return &self.unknown_segments };
+        let (all, by_session) = match (&market.last_day, &market.half) {
+            (Some((all, by_session)), _) if key.last_trading_day => (all, by_session),
+            (_, Some((all, by_session))) if half_day => (all, by_session),
             _ => (&market.all, &market.by_session),
         };
         match key.session {
             None => all,
-            Some(session) => by_session.get(session).map_or(&self.unknown_segments, Vec::as_slice),
+            Some(session) => named(by_session, session).map_or(&self.unknown_segments, Vec::as_slice),
         }
     }
 
+    fn market(&self, key: CalKey<'_>) -> Option<&MarketSegments> {
+        named(&self.markets, key.source).and_then(|markets| named(markets, key.market))
+    }
+
     fn has_half_days(&self, key: CalKey<'_>) -> bool {
-        self.markets.get(key.source).and_then(|m| m.get(key.market)).is_some_and(|m| m.half.is_some())
+        self.market(key).is_some_and(|m| m.half.is_some())
     }
 
     /// The business session a minute belongs to (a break minute belongs to its session but is not trading).
@@ -249,14 +295,13 @@ impl Calendar {
     }
 
     /// The minute bar a print or quote stamped `minute` belongs to: a trading minute is its own; a session's closing
-    /// publication -- its first `print_instant` after its last trading minute (TW stocks' delayed closing match, TW
-    /// indices' published closing index, both 13:33) -- closes the session's last trading minute; anything else has no
-    /// bar (None). Later print instants (14:30 盤後定價) are matches of their own, never the session's close.
+    /// publication (Segment::closing_publication) closes the session's last trading minute; anything else has no bar
+    /// (None).
     pub fn bar_minute(&self, key: CalKey<'_>, minute: i32) -> Option<i32> {
         if self.is_trading(key, minute) {
             return Some(minute);
         }
-        self.segments(key).iter().find(|s| s.print_instants.iter().filter(|p| **p > s.end).min() == Some(&minute)).map(|s| s.end)
+        self.segments(key).iter().find(|s| s.closing_publication() == Some(minute)).map(|s| s.end)
     }
 
     /// The segment of the previous calendar partition that a `continues_previous_day` segment joins.
@@ -285,7 +330,7 @@ mod tests {
         // Without OVERNIGHT, 20:00-03:59 New York are not trading minutes, so B keeps no minute and
         // 個股走勢 stays empty all night.
         let c = Calendar::default();
-        let us = CalKey { source: "futu", market: "US", session: None, date: None };
+        let us = CalKey { source: "futu", market: "US", session: None, date: None, last_trading_day: false };
         assert!(c.is_trading(us, 40), "00:40 overnight");
         assert!(c.is_trading(us, 1320), "22:00 overnight");
         assert!(c.is_trading(us, 300) && c.is_trading(us, 600) && c.is_trading(us, 1000));
@@ -300,8 +345,8 @@ mod tests {
     #[test]
     fn taiwan_stocks_trade_0900_to_1330_and_futures_night_crosses_midnight() {
         let c = Calendar::default();
-        let stk = CalKey { source: "shioaji", market: "STK", session: None, date: None };
-        let night_key = CalKey { source: "shioaji", market: "FUT", session: Some("NIGHT"), date: None };
+        let stk = CalKey { source: "shioaji", market: "STK", session: None, date: None, last_trading_day: false };
+        let night_key = CalKey { source: "shioaji", market: "FUT", session: Some("NIGHT"), date: None, last_trading_day: false };
         let day_key = CalKey { session: Some("DAY"), ..night_key };
         assert!(c.is_trading(stk, 540));
         assert!(c.is_trading(stk, 810), "13:30 closing print is a trading minute");
@@ -320,7 +365,7 @@ mod tests {
     #[test]
     fn a_us_half_day_partition_reads_the_shortened_sessions() {
         let c = Calendar::default();
-        let on = |date| CalKey { source: "futu", market: "US", session: None, date: Some(date) };
+        let on = |date| CalKey { source: "futu", market: "US", session: None, date: Some(date), last_trading_day: false };
         let (half, whole) = (on("2026-11-27"), on("2026-11-26"));
         assert_eq!(c.segment_of(half, 800).unwrap().name, "POST", "13:20 of the half day is after-hours");
         assert_eq!(c.segment_of(whole, 800).unwrap().name, "REGULAR");
@@ -330,17 +375,48 @@ mod tests {
         assert!(c.is_trading(half, 1250), "the overnight session is not shortened");
         assert_eq!(c.segments_on(on("2026-11-26"), true), c.segments(half), "segments_on names the day without a date");
         // A market without half-day sessions reads the same segments on that date.
-        let stk = |date| CalKey { source: "shioaji", market: "STK", session: None, date };
+        let stk = |date| CalKey { source: "shioaji", market: "STK", session: None, date, last_trading_day: false };
         assert_eq!(c.segments(stk(Some("2026-11-27"))), c.segments(stk(None)));
+    }
+
+    /// 2026-12-16, TXFL6's last trading day: the expiring month's DAY session ends with 13:30 (810), so 13:31-13:45 are
+    /// no trading minutes of its partition (B finalized them as no-trade and the trend ran flat to 13:45); the same
+    /// date read for another month's contract, and the NIGHT session, keep their whole hours.
+    #[test]
+    fn a_contracts_last_trading_day_closes_its_day_session_at_1330() {
+        let c = Calendar::default();
+        let day = |last_trading_day| CalKey { source: "shioaji", market: "FUT", session: Some("DAY"), date: Some("2026-12-16"), last_trading_day };
+        let (last, whole) = (day(true), day(false));
+        assert!(c.is_trading(last, 810) && !c.is_trading(last, 811) && !c.is_trading(last, 825));
+        assert_eq!(c.segment_of(last, 525).unwrap().end, 810);
+        assert!(c.segment_of(last, 811).is_none(), "13:31 is no session of the expiring month");
+        assert!(c.is_trading(whole, 825));
+        let night = CalKey { session: Some("NIGHT"), ..last };
+        assert!(c.is_trading(night, 1740), "the night before the last trading day trades whole");
+        let stk = CalKey { source: "shioaji", market: "STK", session: None, date: Some("2026-12-16"), last_trading_day: true };
+        assert_eq!(c.segments(stk), c.segments(CalKey { last_trading_day: false, ..stk }), "a market without such hours ignores it");
+    }
+
+    #[test]
+    fn a_partitions_key_names_its_session_only_where_partitions_are_per_session_and_any_case_reads_the_same() {
+        let c = Calendar::default();
+        let day = CalKey::of_partition("shioaji", "FUT", "DAY", "2026-12-16", false);
+        assert_eq!((day.session, day.date, day.last_trading_day), (Some("DAY"), Some("2026-12-16"), false));
+        assert_eq!(CalKey::of_partition("shioaji", "STK", "DAY", "2026-12-16", false).session, None);
+        assert_eq!(c.segments(CalKey::of_partition("Shioaji", "fut", "day", "2026-12-16", true)),
+                   c.segments(CalKey { last_trading_day: true, ..day }), "a contract's last day, however the names are written");
+        assert_eq!(c.segments(CalKey::of_partition("FUTU", "us", "full", "2026-11-27", false)),
+                   c.segments(CalKey { source: "futu", market: "US", session: None, date: Some("2026-11-27"), last_trading_day: false }));
+        assert!(!c.segments(CalKey { session: Some("FULL"), ..day })[0].known_market, "a session the market does not have");
     }
 
     #[test]
     fn a_lunch_break_is_inside_the_session_but_not_trading() {
         let c = Calendar::default();
-        let s = c.segment_of(CalKey { source: "futu", market: "HK", session: None, date: None }, 750).unwrap();
+        let s = c.segment_of(CalKey { source: "futu", market: "HK", session: None, date: None, last_trading_day: false }, 750).unwrap();
         assert_eq!(s.name, "DAY");
         assert!(!s.is_trading(750));
         assert_eq!(s.minutes_between(715, 782), vec![715, 716, 717, 718, 719, 780, 781, 782]);
-        assert!(!c.segments(CalKey { source: "nope", market: "XX", session: None, date: None })[0].known_market);
+        assert!(!c.segments(CalKey { source: "nope", market: "XX", session: None, date: None, last_trading_day: false })[0].known_market);
     }
 }

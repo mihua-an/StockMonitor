@@ -61,7 +61,7 @@ assert.match(healthMainSource, /supervisor\.startAll\("startup"/, "Health starts
 assert.match(controlApiSource, /\/status\/startup/);
 assert.match(controllerClientSource, /"\/status\/startup"/);
 assert.doesNotMatch(controllerClientSource, /\/control\/ensure|\/control\/service/, "Electron never asks for an individual service");
-assert.match(lifecycleSource, /STARTUP_SERVICES/, "startup units map to the service_ids Health reports");
+assert.match(controllerClientSource, /const STARTUP_SERVICES = /, "startup units map to the service_ids Health reports");
 
 // Both provider hosts are the one shared host.
 assert.match(shioajiHostSource, /extends ProviderDaemonHost/);

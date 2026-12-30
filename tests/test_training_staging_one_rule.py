@@ -34,8 +34,7 @@ def test_a_block_that_completes_is_published_and_one_that_fails_leaves_nothing(t
 
 def test_every_staging_name_carries_its_writer():
     assert staging_owner(Path("abc.tmp-123")) == 123
-    assert staging_owner(Path(".samples-456-1234abcd.parquet.tmp")) == 456
-    assert staging_owner(cleanup.samples_staging_file(Path("."))) == os.getpid()
+    assert staging_owner(cleanup.staging_dir(Path("ods-1"))) == os.getpid()
     assert staging_owner(Path("abc")) is None and staging_owner(Path("abc.tmp-x")) is None
 
 

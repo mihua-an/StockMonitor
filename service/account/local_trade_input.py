@@ -114,7 +114,6 @@ class LocalTradeInput:
             "created": not bool(raw_trade_id),
             "local_only": True,
             "rebuild": rebuild,
-            "summary": self.ledger.get_summary(),
         }
 
 
@@ -157,7 +156,6 @@ class LocalTradeInput:
             "deleted": True,
             "local_only": True,
             "rebuild": rebuild,
-            "summary": self.ledger.get_summary(),
         }
 
     def import_matched_orders(self, orders: list[dict[str, Any]]) -> dict[str, Any]:

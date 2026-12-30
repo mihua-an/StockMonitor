@@ -49,7 +49,7 @@ function cardInner(row) {
     // 漲跌 and its colour as every product header writes them: the sign of the change as shown (2 decimals).
     changeText: formatQuoteChange(change, changePct),
     moveClass: quoteMoveClass(change),
-    titleExtra: row?.side_picker ? expandPickerHtml({ ...row.side_picker, corner: true }) : "",
+    titleExtra: row?.side_picker ? expandPickerHtml({ ...row.side_picker, place: "corner" }) : "",
   });
 }
 

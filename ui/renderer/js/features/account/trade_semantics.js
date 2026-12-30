@@ -5,8 +5,8 @@
  *     buy/sell display styling.
  *   - `direction` ("多" / "空") on matched trade-pair / daytrade rows, used
  *     for long/short position logic. Every filter and aggregate over
- *     direction goes through `isLongDirection` / `isShortDirection`, so a row
- *     is never counted as short in one view and dropped from another.
+ *     direction goes through `isShortDirection`, so a row is never counted as
+ *     short in one view and dropped from another.
  *
  * The ledger emits exactly "多" or "空". Any other value is a contract
  * violation: it is classified as neither side and logged once per distinct
@@ -32,10 +32,6 @@ function directionSide(direction) {
     console.error(`[account direction] unknown trade direction ${key}; expected "${LONG}" or "${SHORT}"`);
   }
   return null;
-}
-
-export function isLongDirection(direction) {
-  return directionSide(direction) === LONG;
 }
 
 export function isShortDirection(direction) {

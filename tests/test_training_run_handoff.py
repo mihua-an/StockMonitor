@@ -40,7 +40,7 @@ def test_the_job_publishes_its_status_before_running_and_then_takes_the_request(
 
 def test_an_auto_job_is_on_disk_before_it_runs(monkeypatch, tmp_path: Path):
     monkeypatch.setattr(training_job, "training_root", lambda: tmp_path)
-    monkeypatch.setattr(training_job, "begin_auto_attempt", lambda day: {})
+    monkeypatch.setattr(training_job, "begin_auto_attempt", lambda day, job_id: {})
     monkeypatch.setattr(training_job, "end_auto_attempt", lambda day, result: {})
     seen = {}
 

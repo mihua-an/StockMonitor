@@ -17,6 +17,7 @@ pub mod historical_totals;
 pub mod late_join;
 pub mod latency;
 pub mod outage_gap;
+pub mod partition_events;
 pub mod projection;
 pub mod replay;
 pub mod remediation;

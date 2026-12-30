@@ -29,6 +29,7 @@ from service.market.shared.rust_live import RustDaemonEventSink
 from service.market.shioaji.callback import ShioajiThinCallbackAdapter
 from service.market.shioaji.session_evidence_gate import ShioajiSessionEvidenceGate
 from tests import synthetic_runtime as rt
+from tests.historical_fixtures import stored_events
 
 rt.require_binaries()
 
@@ -37,7 +38,7 @@ TAIPEI = ZoneInfo("Asia/Taipei")
 
 def _stored(store, market, code, date, kind, session=""):
     """The payloads of one kind the materializer stored in the partition(s), in durable order."""
-    return [e["payload"] for e in store.iter_events(market, code, date, session) if (e.get("payload") or {}).get("kind") == kind]
+    return [e["payload"] for e in stored_events(store, market, code, date, session) if (e.get("payload") or {}).get("kind") == kind]
 
 
 def _tape_side(trade):
@@ -258,7 +259,7 @@ def test_fut_callbacks_cross_midnight_to_sealed_materialized_readback(tmp_path, 
     assert manifest["event_count"] == 3 and manifest["source"] == "shioaji" and manifest["session"] == "NIGHT"
     assert env.store.artifact_status("FUT", "2026-09-08", "NIGHT")["valid"] is True
     assert env.store.artifact_status("FUT", "2026-09-08", "DAY")["valid"] is False
-    events = list(env.store.iter_events("FUT", "TXFR1", "2026-09-08", "NIGHT"))
+    events = stored_events(env.store, "FUT", "TXFR1", "2026-09-08", "NIGHT")
     assert [e["payload"]["current"] for e in events] == [220_100_000, 220_200_000, 220_300_000]
     assert [e["payload"]["minute"] for e in events] == [1200, 1201, 1440 + 90], "the night's minutes continue past 1440"
     env.close()

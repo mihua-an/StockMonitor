@@ -220,7 +220,7 @@
       return resolved(openWindow("detached_view.html", detachedWindowName(descriptor), descriptor,
         { width: Math.max(size.defaultWidth, size.minWidth), height: Math.max(size.defaultHeight, size.minHeight) }));
     },
-    submitGoogleFormTrade: (payload) => invoke("google-form:submit-trade", payload),
+    submitGoogleFormTrade: (trade) => invoke("google-form:submit-trade", { trade }),
     openTradeWindow: (payload) => resolved(openWindow("trade_window.html", "stockmonitor-trade", payload || {}, { width: 560, height: 760 })),
     openWatchPageEditor: () => resolved(openWindow("watch_pages_window.html", "stockmonitor-watch-pages", undefined, { width: 1100, height: 760 })),
     openLayoutEditor: () => resolved(openWindow("index.html#layout-editor", "stockmonitor-layout-editor", undefined, { width: 1280, height: 860 })),

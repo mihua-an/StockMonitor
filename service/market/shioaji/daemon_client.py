@@ -207,24 +207,9 @@ class ShioajiDaemonClientView:
                 "error": str(exc),
             }
 
-    # The K-bar endpoints (資料中心 K 線下載). Written over `self.client`'s get_json / post_json, which both clients
+    # The K-bar endpoints (技術分析's earlier bars). Written over `self.client`'s get_json / post_json, which both clients
     # have: handing them through to the client worked only where it was a MarketDaemonClient -- app_api's
     # ProviderHttpClient has neither, so every call there answered 503 (10-14).
-
-    def preview_kbar_download(self, payload: dict[str, Any]) -> dict[str, Any]:
-        return self.client.post_json("/v1/history/kbars/preview", payload, timeout=15.0)
-
-    def create_kbar_download_job(self, payload: dict[str, Any]) -> dict[str, Any]:
-        return self.client.post_json("/v1/history/kbars/jobs", payload, timeout=15.0)
-
-    def list_kbar_download_jobs(self, limit: int = 50) -> dict[str, Any]:
-        return self.client.get_json("/v1/history/kbars/jobs", params={"limit": int(limit)}, timeout=8.0)
-
-    def get_kbar_download_job(self, job_id: str) -> dict[str, Any]:
-        return self.client.get_json(f"/v1/history/kbars/jobs/{job_id}", timeout=8.0)
-
-    def action_kbar_download_job(self, job_id: str, action: str) -> dict[str, Any]:
-        return self.client.post_json(f"/v1/history/kbars/jobs/{job_id}/action", {"action": str(action)}, timeout=15.0)
 
     def request_older_kbars(self, code: str, before: str) -> dict[str, Any]:
         return self.client.post_json("/v1/history/kbars/older", {"code": str(code), "before": str(before)}, timeout=15.0)

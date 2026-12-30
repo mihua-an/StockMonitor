@@ -26,6 +26,7 @@ for (const spec of [
     // The pages read through the strict reader (api.js apiGetOk); the same deferred answers stand in for it.
     apiGetOk: () => { const d = deferred(); pending.push(d); return d.promise; },
     [spec.render]: value => rendered.push(value), $: () => null, fmt: String, nextJobRead: () => 0, refreshDayNotes: async () => {},
+    window: { clearTimeout() {} }, datesRetry: 0,
   });
   vm.runInContext(declaration(source(spec.page), spec.name), context);
   const run = () => spec.page === "settings"
@@ -61,19 +62,19 @@ pending[0].reject(new Error("old failure")); assert.equal(await old, null);
 assert.deepEqual(touched, [], "the superseded failure shows no warning");
 assert.doesNotMatch(source("training"), /setApiOnline/, "the model center never writes the FASTAPI light");
 const accountPending = [], accountRendered = [];
-const account = vm.createContext({account: {generation: 0, initialized: true, currentView: "home"},
-  configureAccountMode() {}, loadConfig: async () => ({}),
+const account = vm.createContext({account: {generation: 0, initialized: true, dashboard: null},
+  loadConfig: async () => ({}), setLoadError() {},
   accountApiPath: value => value, apiGet: () => { const d = deferred(); accountPending.push(d); return d.promise; },
-  resolveDashboardLoadOutcome: () => ({accepted: true}), renderDashboard: data => accountRendered.push(data),
-  showAccountView() {}, isPaperWalletMode: () => false,
+  resolveDashboardLoadOutcome: () => ({accepted: true}), isPaperWalletMode: () => true,
 });
-vm.runInContext(declaration(source("account"), "refreshAccountPage"), account);
-const accountOld = account.refreshAccountPage("actual", false);
-const accountNew = account.refreshAccountPage("actual", false);
+account.draw = () => accountRendered.push(account.account.dashboard);
+vm.runInContext(declaration(source("account"), "refreshPage"), account);
+const accountOld = account.refreshPage(false);
+const accountNew = account.refreshPage(false);
 accountPending[1].resolve("new"); await accountNew;
 accountPending[0].resolve("old"); await accountOld;
 assert.deepEqual(accountRendered, ["new"]);
-const accountDisposed = account.refreshAccountPage("actual", false);
+const accountDisposed = account.refreshPage(false);
 account.account.generation++;
 accountPending[2].resolve("disposed"); await accountDisposed;
 assert.deepEqual(accountRendered, ["new"]);
@@ -89,6 +90,7 @@ console.log("page generation: reversed responses, dispose/remount and stale fail
     // The pages read through the strict reader (api.js apiGetOk); the same deferred answers stand in for it.
     apiGetOk: () => { const d = deferred(); pending.push(d); return d.promise; },
     renderDailyOverview: (value) => rendered.push(value), $: () => null, fmt: String, refreshDayNotes: async () => {},
+    window: { clearTimeout() {} }, datesRetry: 0,
   });
   vm.runInContext(`${declaration(source("data_center"), "refreshDataCenter")}; this.refreshDataCenter = refreshDataCenter;`, context);
   const entering = context.refreshDataCenter();

@@ -119,6 +119,22 @@ function prune(tree) {
   return result;
 }
 
+/** A component taken over by another: its tab becomes the other's, or goes where the page already has that one. */
+export function replaceTreeComponent(input, from, to) {
+  const tree = clone(input);
+  const pane = paneOfTreeComponent(tree, from);
+  if (!pane) return input;
+  const wasActive = pane.activeComponentId === from;
+  if (!paneOfTreeComponent(tree, to)) {
+    pane.componentIds[pane.componentIds.indexOf(from)] = to;
+    if (wasActive) pane.activeComponentId = to;
+    return tree;
+  }
+  detach(tree, from);
+  if (wasActive && pane.componentIds.includes(to)) pane.activeComponentId = to;
+  return prune(tree);
+}
+
 /** Whether every pinned element still stands in a row with panes beside it. */
 export function pinnedInPlace(node, parent = null) {
   if (node.kind === "split") return node.children.every((child) => pinnedInPlace(child, node));

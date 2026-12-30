@@ -246,6 +246,41 @@ def test_working_orders_are_reserved_against_the_limit_and_the_cash(tmp_path):
         "the principal is not a limit: 台股 settles T+2, a buy within the 額度 is accepted (user 11-06)"
 
 
+def _filled(desk, side, price, qty, second):
+    """An order placed and matched in full at its price."""
+    oid = desk.place({"code": "1802", "side": side, "price": price, "qty": qty})["order"]["order_id"]
+    ts = int(datetime(2026, 10, 16, 10, 0, second, tzinfo=TPE).timestamp() * 1e9)
+    append_results(desk, {"type": "read", "id": f"{oid}-R", "cmd_id": oid, "order_id": oid},
+                   {"type": "entered", "id": f"{oid}-E", "cmd_id": oid, "order_id": oid, "exchange_ts_ns": ts},
+                   {"type": "fill", "id": f"{oid}-F1", "order_id": oid, "code": "1802", "side": "buy" if side == "買進" else "sell",
+                    "qty": float(qty), "price": round(float(price) * 10000), "exchange_ts_ns": ts, "trading_date": "2026-10-16", "reason": "吃單"},
+                   {"type": "done", "id": f"{oid}-D", "order_id": oid, "state": "filled", "reason": "", "exchange_ts_ns": ts})
+    desk.poll()
+    return oid
+
+
+def test_what_was_bought_after_a_covered_short_can_be_sold_without_limit(tmp_path):
+    # User 12-28: sold 10,000 first, bought them back, bought 4,000 more; selling the 4,000 was counted as a new short
+    # (883,300 of 700,000), so the position could not be closed.
+    desk, ledger, _clock = make_desk(tmp_path)
+    ledger.save_capital_settings({"markets": {"台股": {"daily_limit": 700_000}}})
+    _filled(desk, "賣出", "48.65", 10000, 1)
+    _filled(desk, "買進", "49.25", 10000, 2)
+    _filled(desk, "買進", "49.3", 4000, 3)
+    assert desk.funds()["capital"]["remaining_with_orders"] == 16_300
+    closing = desk.place({"code": "1802", "side": "賣出", "price": "49.9", "qty": 4000})["order"]["order_id"]
+    assert desk.funds()["capital"]["remaining_with_orders"] == 16_300, "closing takes no 額度"
+    with pytest.raises(ActualAccountError, match="每日交易額度"):
+        desk.place({"code": "1802", "side": "賣出", "price": "49.9", "qty": 1000})   # past what is held: a new short
+    # A limit set below what the day already used still lets the position be closed, and its price changed.
+    desk.cancel(closing)
+    append_results(desk, {"type": "done", "id": f"{closing}-D", "order_id": closing, "state": "cancelled", "reason": "", "exchange_ts_ns": 1})
+    desk.poll()
+    ledger.save_capital_settings({"markets": {"台股": {"daily_limit": 100_000}}})
+    again = desk.place({"code": "1802", "side": "賣出", "price": "49.9", "qty": 4000})["order"]["order_id"]
+    desk.replace(again, "49.8")
+
+
 def test_paper_lot_rules_apply_to_orders(tmp_path):
     desk, _ledger, _clock = make_desk(tmp_path)
     with pytest.raises(ActualAccountError, match="零股不能當日沖銷"):
@@ -303,7 +338,7 @@ def test_an_order_filled_in_several_prints_is_one_trade_and_one_pair(tmp_path):
     assert [t["trade_id"] for t in ledger.get_raw_trades(limit=10)].count(buy) == 1
 
 
-def test_the_fills_tab_lists_matched_and_manual_trades_with_their_cash(tmp_path):
+def test_the_fills_tab_lists_matched_and_manual_trades(tmp_path):
     desk, ledger, _clock = make_desk(tmp_path)
     ledger.local_save_trade({"trade_id": "M1", "trade_date": "2026-10-16", "market": "台股", "code": "2317", "action": "買進",
                              "trade_info": "1000@100", "trade_time": "09:05:00"})
@@ -314,7 +349,7 @@ def test_the_fills_tab_lists_matched_and_manual_trades_with_their_cash(tmp_path)
     desk.poll()
     fills = {f["trade_id"]: f for f in desk.fills("2026-10-16")["fills"]}
     assert (fills["M1"]["origin"], fills[oid]["origin"], fills[oid]["fill_reason"]) == ("手動", "撮合", "吃單")
-    assert fills["M1"]["cash"] == -(100_000 + 40), "買進 -(價金 + 手續費 40)"
+    assert (fills["M1"]["fee"], fills["M1"]["tax"]) == (40, 0)
     capital = desk.funds()["capital"]
     assert capital["today_cash"] == -2 * 100_040 and capital["due_today"] == 0
     # 交割款 opens on its trades: both settle on Tuesday 10-20 (T+2 from Friday).
@@ -323,9 +358,9 @@ def test_the_fills_tab_lists_matched_and_manual_trades_with_their_cash(tmp_path)
     assert due["amount"] == sum(t["cash"] for t in due["trades"]) == -2 * 100_040, "the date's amount is its trades' 應收付"
 
 
-def test_the_history_sorts_trades_into_cash_day_trade_and_odd_lot(tmp_path):
-    """委託紀錄's 類型 (使用者 10-17): 999 股以內 零股; a buy and a sell the ledger pairs on the same day 當沖; else 現股.
-    An order takes its trade's 類型 (零股 by its lot)."""
+def test_the_history_sorts_orders_into_kinds_and_counts_and_adds_up_the_ones_kept(tmp_path):
+    """委託紀錄's 類型 (使用者 10-17): 零股 by its lot, 當沖 when the ledger pairs its trade on the same day, else 現股;
+    the filters keep orders, the counts say how many are in each state, the totals add up the ones kept."""
     desk, ledger, _clock = make_desk(tmp_path)
     for trade_id, code, action, info, at in (("M1", "2330", "買進", "1000@100", "09:05:00"), ("M2", "2330", "賣出", "1000@101", "10:00:00"),
                                              ("M3", "2317", "買進", "1000@100", "09:10:00"), ("M4", "0050", "買進", "300@198", "09:20:00")):
@@ -336,14 +371,19 @@ def test_the_history_sorts_trades_into_cash_day_trade_and_odd_lot(tmp_path):
                    "exchange_ts_ns": int(datetime(2026, 10, 16, 10, 0, 5, tzinfo=TPE).timestamp() * 1e9), "trading_date": "2026-10-16",
                    "reason": "吃單"})
     desk.poll()
+    append_results(desk, {"type": "done", "id": f"{oid}-D", "order_id": oid, "state": "filled", "reason": "", "filled": 1000.0, "sequence": 9})
+    desk.poll()
     odd = desk.place({"code": "0050", "side": "買進", "price": "198", "qty": 100})["order"]["order_id"]
     history = desk.history("2026-10-16", "2026-10-16")
-    kinds = {f["trade_id"]: f["kind"] for f in history["fills"]}
-    assert kinds == {"M1": "當沖", "M2": "當沖", "M3": "現股", "M4": "零股", oid: "現股"}, kinds
-    assert [f["trade_id"] for f in history["fills"]][:2] == [oid, "M2"], "newest first"
     assert {o["order_id"]: o["kind"] for o in history["orders"]} == {oid: "現股", odd: "零股"}
-    origin = {f["trade_id"]: (f["origin"], f["order_id"]) for f in history["fills"]}
-    assert origin["M1"] == ("手動", "") and origin[oid] == ("撮合", oid)
+    assert history["counts"] == {"all": 2, "working": 1, "partial": 0, "filled": 1, "cancelled": 0, "expired": 0, "rejected": 0}
+    assert history["totals"] == {"count": 2, "filled_count": 1, "qty": 1100, "filled_qty": 1000, "filled_amount": 100000}
+    kept = lambda **filters: [o["order_id"] for o in desk.history("2026-10-16", "2026-10-16", **filters)["orders"]]
+    assert kept(kind="零股") == [odd] and kept(state="filled") == [oid] and kept(query="2454") == [oid] and kept(query="9999") == []
+    only_odd = desk.history("2026-10-16", "2026-10-16", kind="零股", state="filled")
+    assert only_odd["orders"] == [] and only_odd["counts"]["working"] == 1, "the counts are of the kind, whatever the state"
+    with pytest.raises(ActualAccountError, match="不正確"):
+        desk.history("2026-10-16", "2026-10-16", state="nope")
 
 
 def test_a_coverage_notice_stays_with_the_order(tmp_path):

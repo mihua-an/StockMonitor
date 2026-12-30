@@ -21,6 +21,7 @@ from datetime import date as date_cls, datetime, time as time_of_day, timedelta,
 from typing import Any, Callable, Iterable
 
 from config.market_holidays import futu_trading_day
+from service.market.futu.instrument_code import market_of
 from service.market.shared.native_values import derived_price_to_units
 from service.market.shared.session_identity_contract import futu_partition_date, market_zone
 
@@ -43,10 +44,6 @@ CRYPTO_BARS_FROM = "15:50:00"
 # the previous regular close is `last_price` -- the base Futu's own pre_change_val / overnight_change_val use. Read as
 # 昨收, prev_close_price showed MU's 10-14 close 914.13 on 10-16's pre-market (+0.46%; Futu: 931.24, -1.53%).
 US_REGULAR_OPEN_MINUTE = 9 * 60 + 30
-
-
-def _market_of(code: str) -> str:
-    return code.split(".", 1)[0].upper() if "." in code else "US"
 
 
 class FutuReferencePublisher:
@@ -79,13 +76,13 @@ class FutuReferencePublisher:
 
     def _trading_date(self, code: str) -> str:
         """The partition in progress (session_identity_contract.futu_partition_date, shared with the session spec)."""
-        return futu_partition_date(_market_of(code), self._now()).isoformat()
+        return futu_partition_date(market_of(code), self._now()).isoformat()
 
     def _before_regular_open(self, code: str, date: str) -> bool:
         """Whether the regular open of the day ``date``'s partition trades for is still ahead (Sunday's partition
         trades for Monday, a holiday evening's for the day after): until then OpenD's snapshot still describes the
         session before it."""
-        if _market_of(code) != "US":
+        if market_of(code) != "US":
             return False
         trading_day = date_cls.fromisoformat(date)
         while not futu_trading_day("US", trading_day):
@@ -118,7 +115,7 @@ class FutuReferencePublisher:
         with self._lock:
             settled = set(self._sent)
         for code in sorted({str(c).strip().upper() for c in codes if str(c).strip()}):
-            if _market_of(code) in CRYPTO_MARKETS and (code, self._trading_date(code)) in settled:
+            if market_of(code) in CRYPTO_MARKETS and (code, self._trading_date(code)) in settled:
                 continue   # a past close: sent once, it never changes
             last = self._checked_at.get((code, self._trading_date(code)))
             if last is None or now - last >= REFRESH_SECONDS:
@@ -168,8 +165,8 @@ class FutuReferencePublisher:
         sent = 0
         if due:
             self._forget_outside(codes)   # at most once per call interval, before this call adds today's entries
-            stocks = [code for code in due if _market_of(code) not in CRYPTO_MARKETS]
-            crypto = [code for code in due if _market_of(code) in CRYPTO_MARKETS]
+            stocks = [code for code in due if market_of(code) not in CRYPTO_MARKETS]
+            crypto = [code for code in due if market_of(code) in CRYPTO_MARKETS]
             self._last_call_at = self._monotonic()
             try:
                 answers: list[tuple[str, str, str, Any, dict[str, Any]] | None] = []

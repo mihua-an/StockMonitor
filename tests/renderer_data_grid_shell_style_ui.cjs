@@ -1,7 +1,7 @@
 // The split data grid's look comes from its stylesheet alone, in a real Chromium (run with Electron): data_grid.js
 // builds the shell and only measures (the scrollbar lane, the column widths) -- it writes no overflow, scrollbar-gutter,
 // cap colour or body-table layout inline. On the real stylesheets:
-// - the shell never scrolls, whatever its wrapper's own class says (帳務's .finance-table-wrap, a replay 事件列表);
+// - the shell never scrolls, whatever its wrapper's own class says (模擬帳務's .ledger-table-wrap, a replay 事件列表);
 // - the scrollbar cap beside the column titles has the first title cell's background and bottom line;
 // - the body table lays out like the header table (the class it copied).
 const { app, BrowserWindow } = require("electron");
@@ -18,12 +18,12 @@ async function scenario(base) {
   const rows = (n, cells) => Array.from({ length: n }, (_, i) => `<tr>${cells.map((c) => `<td>${c}${i}</td>`).join("")}</tr>`).join("");
   const main = document.querySelector("main");
   main.innerHTML = `
-    <div class="account-page" style="width:500px">
-      <div id="page" class="table-wrap finance-table-wrap" data-grid-variant="page" style="height:160px">
-        <table class="data-table finance-table"><thead><tr data-canonical-title-row><th>日期</th><th>損益</th></tr></thead><tbody>${rows(30, ["d", "p"])}</tbody></table>
+    <div style="width:500px">
+      <div id="card" class="ledger-table-wrap" data-grid-variant="card" style="height:160px">
+        <table class="data-table"><thead><tr data-canonical-title-row><th>日期</th><th>損益</th></tr></thead><tbody>${rows(30, ["d", "p"])}</tbody></table>
       </div>
-      <div id="plain" class="table-wrap finance-table-wrap" style="height:160px">
-        <table class="data-table finance-table"><thead><tr data-canonical-title-row><th>日期</th><th>損益</th></tr></thead><tbody>${rows(30, ["d", "p"])}</tbody></table>
+      <div id="plain" class="table-wrap-plain" style="height:160px">
+        <table class="data-table"><thead><tr data-canonical-title-row><th>日期</th><th>損益</th></tr></thead><tbody>${rows(30, ["d", "p"])}</tbody></table>
       </div>
     </div>
     <div class="record-panel event-feed mode-replay" style="width:400px;height:200px">
@@ -33,9 +33,10 @@ async function scenario(base) {
     </div>`;
   const { upgradeStandardDataGrid } = await import(`${base}js/core/data_grid.js`);
   const out = {};
-  for (const id of ["page", "plain", "replay"]) {
+  for (const id of ["card", "plain", "replay"]) {
     const wrapper = document.getElementById(id);
-    upgradeStandardDataGrid(wrapper);
+    // A ledger grid is split by its owner, with its own options (paper_ledger_component.js).
+    upgradeStandardDataGrid(wrapper, id === "replay" ? null : { x: "hidden", width: "fill" });
     await frame();
     await frame();
     const cap = wrapper.querySelector(".standard-data-grid-scrollbar-cap");
@@ -79,8 +80,8 @@ app.whenReady().then(async () => {
       }
       if (grid.layout[0] !== "fixed") return fail(`${id}: the body table's layout is ${grid.layout[0]}, not fixed`);
     }
-    // The two 帳務 grids keep the native scrollbar beside their rows: the cap shows, painted like the title cells.
-    for (const id of ["page", "plain"]) {
+    // The first two grids keep the native scrollbar beside their rows: the cap shows, painted like the title cells.
+    for (const id of ["card", "plain"]) {
       const grid = at[id];
       if (!(grid.capWidth > 0)) return fail(`${id}: no scrollbar cap beside the titles (width ${grid.capWidth})`);
       if (grid.cap[0] !== grid.th[0]) return fail(`${id}: the cap's background ${grid.cap[0]} is not the title's ${grid.th[0]}`);

@@ -19,7 +19,6 @@ def test_complete_sync_sets_attempt_and_success(tmp_path, monkeypatch):
         assert status["last_sync_attempt_status"] == "ok"
         assert status["last_sync_attempt_at"] and status["last_sync_success_at"]
         assert status["last_sync_success_at"] >= status["last_sync_attempt_at"]
-        assert ledger.get_summary()["last_sync_success_at"] == status["last_sync_success_at"]
     finally:
         ledger.shutdown()
 

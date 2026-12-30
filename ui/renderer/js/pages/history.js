@@ -2,6 +2,7 @@ import { HISTORY_STOCKS_PANE, HISTORY_STOCKS_WIDTH, HISTORY_WORKSPACE_SELECTOR, 
 import { apiGet, apiGetOk } from "../core/api.js";
 import { matchesStock } from "../core/stock_match.js";
 import { runUiTask } from "../core/ui_task.js";
+import { withReason } from "../core/user_action.js";
 import { onApiOnline } from "../core/status.js";
 import { replayHistoryContext } from "../core/dashboard_context.js";
 import { eventFeedKey, normalizeHistoryEvents } from "../core/event_feed_format.js";
@@ -141,7 +142,7 @@ async function selectHistoryStock(code, options = {}) {
   } catch (error) {
     if (requestGeneration === historyPage.productRequestGeneration) {
       setHistoryStockLoading("");
-      setHistoryProductLoading("error", `${nextCode} 商品資料讀取失敗`);
+      setHistoryProductLoading("error", withReason(`${nextCode} 商品資料讀取失敗`, error));
     }
     throw error;
   }
@@ -461,7 +462,7 @@ async function loadHistoryDates(visit) {
   } catch (error) {
     console.error("[HISTORY] init failed:", error);
     if (!current()) return;
-    setHistoryEmpty("歷史資料載入失敗");
+    setHistoryEmpty(withReason("歷史資料載入失敗", error));
     historyPage.reloadOnApiOnline?.();
     historyPage.reloadOnApiOnline = onApiOnline(() => {
       historyPage.reloadOnApiOnline = null;
@@ -604,7 +605,7 @@ function hydrateHistoryStockSummaries(date, requestGeneration) {
   }).catch((error) => {
     console.warn("[HISTORY] product summary load failed", error);
     if (requestGeneration === historyPage.productRequestGeneration) {
-      setHistoryProductLoading("error", "價格摘要讀取失敗");
+      setHistoryProductLoading("error", withReason("價格摘要讀取失敗", error));
     }
   });
 }
@@ -622,7 +623,7 @@ async function readHistoryStockIndex(date, requestGeneration) {
     result = await getHistoryStockIndexCached(date);
   } catch (error) {
     if (requestGeneration === historyPage.productRequestGeneration) {
-      setHistoryProductLoading("error", "商品清單讀取失敗");
+      setHistoryProductLoading("error", withReason("商品清單讀取失敗", error));
     }
     throw error;
   }
@@ -760,7 +761,7 @@ async function handleReplayTradeDetailSelect(item) {
   const rowDate = String(item?.realized_date || "").slice(0, 10);
   const code = String(item?.code || "").trim();
   const name = String(item?.name || "");
-  const entry = String(item?.entry_ref || "");
+  const entry = item.entry.time;
   if (!rowDate || !code) return;
   setActiveHistoryTradeReview(item);
   historyState.selectedDaytradeId = String(item?.id ?? "");

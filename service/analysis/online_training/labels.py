@@ -13,8 +13,9 @@ Each horizon is labelled from its own window: changing the horizon never reuses 
 """
 from __future__ import annotations
 
-import math
-from typing import Any, Mapping
+from typing import Any
+
+import numpy as np
 
 from config.settings import LABEL_BARRIER_DOWN, LABEL_BARRIER_UP
 
@@ -33,16 +34,13 @@ def label_columns(minutes: int) -> tuple[str, str]:
     return f"label_up_{int(minutes)}m", f"label_down_{int(minutes)}m"
 
 
-def label(future: Mapping[str, Any] | None) -> tuple[float, float, str]:
-    """(up, down, state) for one sample's future path at one horizon."""
-    if not isinstance(future, Mapping):
-        return math.nan, math.nan, "NO_PATH"
-    state = str(future.get("state") or "NO_PATH")
-    if state != "OK":
-        return math.nan, math.nan, state
-    high, low = future.get("max"), future.get("min")
-    if not (isinstance(high, (int, float)) and isinstance(low, (int, float))):
-        return math.nan, math.nan, "NO_PATH"
-    up = 1.0 if float(high) >= LABEL_POLICY["barrier_up"] else 0.0
-    down = 1.0 if float(low) <= LABEL_POLICY["barrier_down"] else 0.0
-    return up, down, "OK"
+def labels(state: np.ndarray, high: np.ndarray, low: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """(up, down, state) of every sample's future path at one horizon: `state` None where B sent no path, `high` / `low`
+    the path's extremes (NaN when it has none)."""
+    high, low = np.asarray(high, dtype=float), np.asarray(low, dtype=float)
+    states = np.where(np.equal(state, None), "NO_PATH", state).astype(str)
+    states[(states == "OK") & (np.isnan(high) | np.isnan(low))] = "NO_PATH"
+    known = states == "OK"
+    up = np.where(known, (high >= LABEL_POLICY["barrier_up"]).astype(float), np.nan)
+    down = np.where(known, (low <= LABEL_POLICY["barrier_down"]).astype(float), np.nan)
+    return up, down, states

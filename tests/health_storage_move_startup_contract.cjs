@@ -8,7 +8,7 @@ const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const path = require("node:path");
 const { Supervisor } = require("../health/supervisor.js");
-const { AppLifecycleController } = require("../ui/main/app_lifecycle_controller.js");
+const { createStartupOutcomes } = require("../ui/main/controller_client.js");
 
 const quiet = { log() {}, warn() {}, error() {} };
 
@@ -59,21 +59,20 @@ const quiet = { log() {}, warn() {}, error() {} };
   // the move here outlasts the wait's own budget several times over.
   let polls = 0;
   const moving = { to: "D:\\LM_STK", state: "copying", bytes_done: 1, bytes_total: 2, files_done: 1, files_total: 2 };
-  const health = { getStartupStatus: async () => (++polls <= 12
+  const health = { getStartupStatus: async () => (++polls <= 40
     ? { attempt: { generation: 0, health_instance: "h" }, services: {}, storage_move: moving }
     : { attempt: { generation: 1, health_instance: "h" }, services: { app_api: { status: "ready", pid: 5, attempt: 1 },
       realtime_api: { status: "ready", pid: 6, attempt: 1 } }, storage_move: null }) };
   const seen = [];
-  const result = await AppLifecycleController.prototype._waitForHealthStartup.call(
-    { controllerClient: health, healthBootstrap: { expectedStartupAttempt: () => ({ instance: "h", generation: 1 }) } },
-    "backend", { timeoutMs: 60, intervalMs: 20, onStorageMove: (move) => seen.push(move) });
+  const result = await createStartupOutcomes({ ...health, expectedAttempt: () => ({ instance: "h", generation: 1 }), intervalMs: 20 })
+    .wait("backend", { timeoutMs: 200, onStorageMove: (move) => seen.push(move) });
   assert.equal(result.status, "ready", "a move longer than the budget is waited out");
-  assert.equal(seen.length, 12);
+  assert.equal(seen.length, 40);
   assert.equal(seen[0].to, "D:\\LM_STK");
 
   // A Health that stops answering mid-move is not waited for forever.
   const gone = { getStartupStatus: async () => null };
-  const lost = await AppLifecycleController.prototype._waitForHealthStartup.call({ controllerClient: gone }, "backend", { timeoutMs: 60, intervalMs: 20 });
+  const lost = await createStartupOutcomes({ ...gone, intervalMs: 20 }).wait("backend", { timeoutMs: 60 });
   assert.equal(lost.status, "timeout");
   console.log("health storage move startup contract ok");
 })().catch((error) => { console.error(error); process.exit(1); });

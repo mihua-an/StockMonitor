@@ -75,8 +75,8 @@ def create_paper_order_router(desk: Any) -> APIRouter:
 
     # 帳務 → 模擬帳務 → 委託紀錄: the orders of a range of trading days with their fills and 經過.
     @router.get("/api/paper-wallet/orders/history")
-    def order_history(start: str, end: str):
-        return desk.history(start, end)
+    def order_history(start: str, end: str, query: str = "", kind: str = "all", state: str = "all"):
+        return desk.history(start, end, query=query, kind=kind, state=state)
 
     base = "/api/paper-wallet/orders"
 

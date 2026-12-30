@@ -55,4 +55,16 @@ function processCreatedMsAsync(pid, execFileImpl = require("child_process").exec
   });
 }
 
-module.exports = { processAliveFast, processCreatedMsAsync, readUtf8FileTail };
+/** Runs a background job below the live services: it takes the cores they leave, never one a market event waits for.
+ * Its own children inherit it. A job that has already ended is its exit's business. */
+function yieldToLive(child, name, logger = console, os = require("node:os")) {
+  if (!child?.pid) return;
+  try {
+    os.setPriority(child.pid, os.constants.priority.PRIORITY_BELOW_NORMAL);
+  } catch (error) {
+    if (error?.code === "ESRCH" || error?.info?.code === "ESRCH") return; // not an error: the job has already ended
+    logger.warn?.(`${name}: its priority could not be lowered (${error?.code || error?.message || error}); it competes with the live services`);
+  }
+}
+
+module.exports = { processAliveFast, processCreatedMsAsync, readUtf8FileTail, yieldToLive };

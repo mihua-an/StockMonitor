@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 
 class PostSessionMaintenanceRequest(BaseModel):
@@ -14,21 +14,13 @@ class PostSessionMaintenanceRequest(BaseModel):
     timeout_seconds: float = 120.0
 
 
-class KbarDownloadRequest(BaseModel):
-    code: str
-    start_date: str
-    end_date: str
-    user_budget_bytes: int | None = None
-    safety_reserve_bytes: int = 0
-    auto_resume: bool = False
-
-
 class KbarOlderRequest(BaseModel):
     code: str
     before: str
 
 
-class KbarActionRequest(BaseModel):
-    action: str
+class KbarDaysRequest(BaseModel):
+    code: str
+    dates: list[str] = Field(min_length=1, max_length=30)
 
 

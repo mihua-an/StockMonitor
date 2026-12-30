@@ -40,7 +40,7 @@ assert.equal(rows[1].mark_price_available, false);
   const ledgerRow = { market: "台股", code: "2603", qty: 3000, avg_cost: 198.58, cost_amount: 595740, closing_terms: stock };
   const holdingItem = { code: "2603", position_qty: 3000, avg_cost: 198.58, cost_amount: 595740, closing_terms: stock };
   const accountPnl = withUnrealizedPnl([ledgerRow], () => 205.5)[0].unrealized_pnl;
-  const realtimePnl = unrealizedRows([holdingItem], () => 205.5).rows[0].pnl;
+  const realtimePnl = unrealizedRows([holdingItem], () => 205.5).rows[0].unrealized_pnl;
   assert.equal(accountPnl, realtimePnl);
   assert.equal(accountPnl, 616500 - 246 - 1849 - 595740);
 }

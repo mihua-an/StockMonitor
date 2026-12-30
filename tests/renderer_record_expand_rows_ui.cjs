@@ -1,10 +1,8 @@
 const { makeTempDir } = require("./support/temp_dirs.cjs");
 const { fixViewport } = require("./support/fixed_viewport.cjs");
-// The expandable record rows in a real Chromium (run with Electron): a day's categories in 資料中心 (the page's own code on
-// the real data_center.html and a fake app_api) and 帳務 個股數據 (on the real account.html) are one component
-// (data_grid.js expandCellHtml / expandDetailRowHtml, data-grid.css). Checked: a click on the row opens and closes it;
-// the caret, the open row's marking and its font size, and the tables' stripes compute the same on both pages; a day's
-// categories in order, 期貨指數 opening to 日盤／夜盤, 收盤整理 (a failure reads only its retry time).
+// The expandable record rows in a real Chromium (run with Electron) on 資料中心's own page (the real data_center.html and a
+// fake app_api): a click on the row opens it and turns its caret; the table is not striped; a day's categories in order,
+// 期貨指數 opening to 日盤／夜盤, 收盤整理 (a failure reads only its retry time).
 const { app, BrowserWindow } = require("electron");
 const path = require("node:path");
 const fs = require("node:fs");
@@ -14,7 +12,7 @@ app.disableHardwareAcceleration();
 app.setPath("userData", makeTempDir("stockmonitor-record-expand-rows-ui-"));
 app.on("window-all-closed", () => {});
 
-async function scenario(base, dataCenterHtml, accountHtml) {
+async function scenario(base, dataCenterHtml) {
   const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
   const fail = (message) => { throw new Error(message); };
   window.desktopAPI = { networkManifest: { routes: [["/api/", "app_api"]], services: { app_api: { url: "http://app.invalid" } } } };
@@ -46,10 +44,8 @@ async function scenario(base, dataCenterHtml, accountHtml) {
       return json({ ok: true, trading_date: url.searchParams.get("date"), categories });
     }
     if (url.pathname === "/api/data-center/closing") return json({ ok: true, trading_date: null, stage: "waiting_close", sessions: [] });
-    if (url.pathname === "/api/actual-account/pairs") return json({ ok: true, available: true, items: [] });
     return json({ ok: false, error: `unexpected ${url.pathname}` }, 404);
   };
-  const props = ["backgroundColor", "paddingTop", "paddingRight", "paddingBottom", "paddingLeft", "borderBottomColor", "fontSize"];
   const style = (element, names) => Object.fromEntries(names.map((name) => [name, getComputedStyle(element)[name]]));
   // A hidden window runs transitions slowly: the end state is read with every running transition finished.
   const caretStyle = (row) => {
@@ -96,6 +92,7 @@ async function scenario(base, dataCenterHtml, accountHtml) {
   futuresRow.click();
   await wait(50);
   if (!futuresRow.classList.contains("expanded")) fail("a click on 期貨指數 opens it");
+  same("the opened row's colour, --row-expanded-bg on every table", style(futuresRow.cells[0], ["backgroundColor"]), { backgroundColor: "rgb(18, 53, 87)" });
   same("期貨指數 open", categoryRows().slice(1, 4).map((row) => row[0]), ["›期貨指數", "日盤", "夜盤"]);
   const centre = (element) => { const box = element.getBoundingClientRect(); return Math.round(box.left + box.width / 2); };
   // 日盤 / 夜盤 cells line up with 期貨指數's in every column.
@@ -110,37 +107,10 @@ async function scenario(base, dataCenterHtml, accountHtml) {
   }
   // The second record row of each table (detail rows are not counted): no stripe on any table.
   const stripe = (table) => style([...table.tBodies[0].rows].filter((row) => !row.hasAttribute("data-row-detail"))[1], ["backgroundColor"]);
-  const dcStripe = stripe(futuresRow.closest("table"));
-  const dc = { categoryRow: style(futuresRow.cells[0], ["backgroundColor", "fontSize"]), categoryCaret: caretStyle(futuresRow) };
-  same("an open caret turns down", closedCaret.transform === dc.categoryCaret.transform ? "same" : "turned", "turned");
+  same("an open caret turns down", closedCaret.transform === caretStyle(futuresRow).transform ? "same" : "turned", "turned");
 
-  // 帳務 個股數據 with its stock open.
-  main.innerHTML = accountHtml;
-  (await import(`${base}js/core/page_frame.js`)).hydratePageFrames(document);
-  document.querySelector('[data-account-view-panel="stockStats"]').hidden = false;
-  const { account } = await import(`${base}js/features/account/account_state.js`);
-  const { renderStockStats, stockRecords } = await import(`${base}js/features/account/stock_stats_view.js`);
-  account.mode = "actual";
-  account.market = "台股";
-  const analytics = { available: true, stock_stats: [{ code: "2330", name: "台積電", total_profit: 1 }, { code: "2317", name: "鴻海", total_profit: 2 }], daily_stats: [], pair_days: [] };
-  account.dashboard = { analytics: { 台股: analytics } };
-  stockRecords.openNow(["2330"]);
-  renderStockStats(analytics);
-  await wait(50);
-  const stockRow = document.querySelector('tr[data-stock-stat-code="2330"]');
-  const stockDetail = document.querySelector('tr[data-stock-stat-detail="2330"]');
-  if (!stockRow?.classList.contains("record-expand-row") || !stockDetail?.classList.contains("record-expand-detail")) {
-    fail("個股數據 uses the record-expand rows");
-  }
-  const stock = { row: style(stockRow.cells[0], ["backgroundColor", "fontSize"]), caret: caretStyle(stockRow), detail: style(stockDetail.cells[0], props) };
-
-  // Both pages' tables are table cards (data-grid-variant="page"): their rows are parted by lines, not striped.
-  const stockStripe = stripe(stockRow.closest("table"));
-  same("個股數據's second row is not striped", stockStripe, { backgroundColor: "rgba(0, 0, 0, 0)" });
-  same("the rows (資料中心 categories / 個股數據)", dcStripe, stockStripe);
-  same("the open row's marking (資料中心 期貨指數 / 個股數據)", dc.categoryRow, stock.row);
-  same("the open caret (資料中心 期貨指數 / 個股數據)", dc.categoryCaret, stock.caret);
-  for (const side of ["Top", "Right", "Bottom", "Left"]) if (stock.detail[`padding${side}`] !== "0px") fail(`the detail cell has no padding: ${JSON.stringify(stock.detail)}`);
+  // The tables are table cards (data-grid-variant="page"): their rows are parted by lines, not striped.
+  same("the second row is not striped", stripe(futuresRow.closest("table")), { backgroundColor: "rgba(0, 0, 0, 0)" });
   page.disposeDataCenterPage();
   return { ok: true };
 }
@@ -152,9 +122,8 @@ app.whenReady().then(async () => {
   const renderer = path.join(__dirname, "..", "ui", "renderer");
   const base = pathToFileURL(renderer + path.sep).href;
   const dataCenterHtml = fs.readFileSync(path.join(renderer, "pages", "data_center.html"), "utf8");
-  const accountHtml = fs.readFileSync(path.join(renderer, "pages", "account.html"), "utf8");
   try {
-    await win.webContents.executeJavaScript(`(${scenario.toString()})(${JSON.stringify(base)}, ${JSON.stringify(dataCenterHtml)}, ${JSON.stringify(accountHtml)})`);
+    await win.webContents.executeJavaScript(`(${scenario.toString()})(${JSON.stringify(base)}, ${JSON.stringify(dataCenterHtml)})`);
     console.log("record expand rows ui contract passed");
     app.exit(0);
   } catch (error) {

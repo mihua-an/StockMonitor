@@ -597,7 +597,6 @@ class ActualAccountSync:
             **result,
             "mobile_publish": self.publisher.get_mobile_publish_status(),
             "bridge": bridge_result,
-            "summary": self.ledger.get_summary(),
         }
 
 

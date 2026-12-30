@@ -8,6 +8,7 @@ from datetime import date
 import pytest
 
 from service.account.account_types import ActualAccountError
+from service.account.ledger_days import checked_date
 from service.market.history.query_cache import QueryCache
 from service.market.history.rust_historical_store_reader import partition_dir
 from service.market.projection.analysis_event_archive import AnalysisEventArchive
@@ -23,6 +24,18 @@ def test_the_paper_order_history_refuses_it_as_input(tmp_path, value):
     with pytest.raises(ActualAccountError, match="日期格式") as caught:
         desk.history(value, "2026-10-16")
     assert caught.value.status_code == 422
+
+
+@pytest.mark.parametrize("value", [*NOT_DATES, "", None])
+def test_the_account_pages_refuse_it(value):
+    with pytest.raises(ValueError, match="YYYY-MM-DD"):
+        checked_date(value)
+
+
+def test_the_account_pages_read_a_date_as_every_route_does(tmp_path):
+    _desk, ledger, _clock = make_desk(tmp_path)
+    assert ledger.get_day("台股", "2026-1-5")["date"] == "2026-01-05"
+    assert ledger.get_trades("台股", start="2026-1-5")["start"] == "2026-01-05"
 
 
 @pytest.mark.parametrize("value", NOT_DATES)

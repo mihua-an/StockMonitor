@@ -93,6 +93,15 @@ def test_a_flow_number_too_large_for_a_float_is_a_problem_not_a_crash():
     assert {"THRESHOLD", "MEMBER_MIN_FRACTION"} <= codes(problems)
 
 
+@pytest.mark.parametrize("missing, code", [("episode_max_ms", "EPISODE_MAX"), ("member_min_fraction", "MEMBER_MIN_FRACTION"),
+                                           ("episode_gap_ms", "EPISODE_GAP")])
+def test_an_attack_with_one_of_its_settings_left_out_is_refused(missing, code):
+    rule = {key: value for key, value in CURVE.items() if key != missing}
+    assert codes(validate_flow_rules({"rules": [rule]})) == {code}
+    alone = {key: value for key, value in CURVE.items() if key not in ("episode_gap_ms", "episode_max_ms", "member_min_fraction")}
+    assert validate_flow_rules({"rules": [alone]}) == [], "none of them: each print is judged alone"
+
+
 POINTS = [{"price": 10.0, "amount": 500_000.0}, {"price": 50.0, "amount": 750_000.0},
           {"price": 100.0, "amount": 1_000_000.0}, {"price": 2250.0, "amount": 11_250_000.0}]
 CURVE = {"rule_id": "tw", "threshold_type": "amount_by_price", "price_points": POINTS, "unit": "lot", "unit_size": 1000,
@@ -121,6 +130,10 @@ def test_the_seeded_price_curve_is_valid():
     ({"price_points": [POINTS[0], 50.0]}, "PRICE_POINTS"),
     ({"threshold": 500_000.0}, "PRICE_CURVE"),
     ({"currency": ""}, "CURRENCY"),
+    # The attack's three settings come together: Rust B fills none of them in (rules.rs attack_settings).
+    ({"episode_max_ms": None}, "EPISODE_MAX"),
+    ({"member_min_fraction": None}, "MEMBER_MIN_FRACTION"),
+    ({"episode_gap_ms": None}, "EPISODE_GAP"),
 ])
 def test_a_price_curve_rust_b_cannot_draw_is_refused(change, code):
     # Rust B draws a power of the price between each two neighbouring points (rules.rs curve_amount): it needs two

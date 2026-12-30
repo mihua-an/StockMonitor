@@ -40,7 +40,7 @@ const path = require("path");
 const contract = require("../../config/js/remediation_contract.js");
 const { createEmitter } = require("../../service/platform/js/remediation_client.js");
 const { processAliveFast } = require("../../service/platform/js/process_utils.js");
-const { HEADER_SCHEMA, MARKER_SCHEMA, SUMMARY_SCHEMA, CHECKPOINT_SCHEMA, localDay, isOccurrence, boundedAdd } = require("./ledger_records.js");
+const { HEADER_SCHEMA, MARKER_SCHEMA, localDay, isOccurrence, boundedAdd } = require("./ledger_records.js");
 const { RemediationIngress } = require("./ledger_ingress.js");
 const { LedgerWriter, ROTATE_BYTES, MAX_QUEUE_LINES } = require("./ledger_writer.js");
 const { LedgerRecovery } = require("./ledger_recovery.js");
@@ -243,8 +243,6 @@ class RemediationLedger {
   }
 
   // ---------------------------------------------------------------- writing
-  append(line, options) { return this.writerPart.append(line, options); }
-
   kick() { return this.writerPart.kick(); }
 
   // Writing works again: say how many events were lost while it did not (or that none were, after a failure).
@@ -374,4 +372,4 @@ class RemediationLedger {
   }
 }
 
-module.exports = { RemediationLedger, HEADER_SCHEMA, MARKER_SCHEMA, SUMMARY_SCHEMA, CHECKPOINT_SCHEMA, isOccurrence, localDay };
+module.exports = { RemediationLedger, HEADER_SCHEMA, MARKER_SCHEMA, localDay };

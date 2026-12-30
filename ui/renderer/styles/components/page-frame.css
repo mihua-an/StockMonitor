@@ -6,11 +6,32 @@
   height: 100%;
   min-height: 0;
   box-sizing: border-box;
-  padding: 0 16px;
+  padding: 0 var(--page-frame-pad-end, 16px) 0 var(--page-frame-pad-start, 16px);
   border: 1px solid var(--gray-800);
   border-radius: 16px;
   background: var(--surface-panel);
   overflow: hidden;
+}
+
+/* The content's scrollbar on the window's right edge (帳務中心): the frame gives up its side padding, the nav takes the
+ * left part of it, and the content keeps the scrollbar's lane whether or not it scrolls. */
+.page-frame.is-edge-scroll {
+  --page-frame-pad-start: 0px;
+  --page-frame-pad-end: 2px;
+  --settings-nav-width: 184px;
+  --settings-nav-pad: 14px;
+}
+
+.is-edge-scroll .page-frame-scroll {
+  scrollbar-gutter: stable;
+  container-type: size;
+}
+
+/* The title row and the banner, as wide as the content beside its scrollbar. */
+.page-frame-lane {
+  grid-row: 1;
+  overflow: hidden;
+  scrollbar-gutter: stable;
 }
 
 /* The nav's items; a page whose list is longer than the nav scrolls it itself. */
@@ -100,17 +121,6 @@
   display: none;
 }
 
-/* A view that is one table gives the whole remaining height to its card, whose body scrolls; the page does not. */
-.page-frame-scroll.is-fill {
-  overflow: hidden;
-}
-
-.page-frame-view.active.is-fill {
-  display: flex;
-  flex-direction: column;
-  height: 100%;
-  overflow: hidden;
-}
 
 /* A view over the whole content area, without the title row. */
 .page-frame-stage {

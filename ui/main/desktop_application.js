@@ -205,7 +205,7 @@ function denyAllPermissions(session) {
   session.setDevicePermissionHandler(() => false);
 }
 
-// Every web contents: no new windows, webviews, cross-page navigation or redirects, no permissions; API requests
+// Every web contents: no new windows, webviews, cross-page navigation or redirects, no frame but 交易模擬's, no permissions; API requests
 // carry the client credential only from a trusted page's main frame.
 function secureWebContents({ app, BrowserWindow, desktopWindows, clientAuthentication }) {
   const deniedSessions = new WeakSet();
@@ -222,8 +222,9 @@ function secureWebContents({ app, BrowserWindow, desktopWindows, clientAuthentic
     });
     contents.on("will-redirect", (event) => event.preventDefault());
     contents.on("will-frame-navigate", (event) => {
+      if (!event.isMainFrame) { if (!desktopWindows.trustedFrame(event.url, contents.getURL())) event.preventDefault(); return; }
       const page = desktopWindows.trustedRendererPage(event.url);
-      if (!event.isMainFrame || !page || page !== desktopWindows.trustedRendererPage(contents.getURL())) event.preventDefault();
+      if (!page || page !== desktopWindows.trustedRendererPage(contents.getURL())) event.preventDefault();
     });
     clientAuthentication.secureSession(contents.session, (details) => {
       const window = BrowserWindow.getAllWindows().find((item) => item.webContents.id === details.webContentsId);

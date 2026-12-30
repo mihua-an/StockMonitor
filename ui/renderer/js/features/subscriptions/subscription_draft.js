@@ -53,9 +53,13 @@ export function setLane(draft, row, field, value) {
   editOf(draft, row)[field] = Boolean(value);
 }
 
-/** The one switch both screens draw for a product (現貨, or 訂閱 on an index future): on only with both 明細 and 五檔,
+/** The one switch both screens draw for a product (named by spotLabel): on only with both 明細 and 五檔,
  *  since a product subscribed with only one of them is not one the screens offer (user 11-13). */
 export const spotOn = (lane) => Boolean(lane.trade && lane.orderbook);
+
+/** The switch's name: 現貨 on a Shioaji stock, beside its 期貨; 訂閱 on a product with nothing beside it (every Futu
+ *  product, an index future). */
+export const spotLabel = (row) => (row.source === "futu" || row.index_futures ? "訂閱" : "現貨");
 
 /** Turns 明細 and 五檔 of one instrument on or off together. */
 export function setSpot(draft, row, on) {

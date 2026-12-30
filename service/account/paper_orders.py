@@ -29,7 +29,7 @@ from typing import Any, Callable
 from zoneinfo import ZoneInfo
 
 from service.account import capital
-from service.account.accounting_core import AccountingCore
+from service.account.account_read_service import Security, stock_name
 from service.account.account_types import ActualAccountError, invalid_account_input
 from service.market.shared.native_values import DEFAULT_PRICE_SCALE, derived_price_to_units
 from service.market.shared.session_identity_contract import iso_trading_date
@@ -70,6 +70,14 @@ STATE_LABELS = {"submitted": "等待撮合", "pending": "送出中", "working": 
                 "expired": "已失效", "rejected": "拒絕"}
 # 委託紀錄 reads at most this many days at once (one request; the screen pages by date range).
 HISTORY_MAX_DAYS = 366
+# 委託紀錄's 類型 and states as its filter names them. 部分成交 is any order with some but not all of it filled.
+ORDER_KINDS = ("all", "現股", "當沖", "零股")
+ORDER_STATES: dict[str, Callable[[dict[str, Any]], bool]] = {
+    "all": lambda view: True,
+    "working": lambda view: not view["final"],
+    "partial": lambda view: 0 < view["filled"] < view["qty"],
+    **{name: (lambda view, name=name: view["state"] == name) for name in ("filled", "cancelled", "expired", "rejected")},
+}
 
 
 def _amount(qty: int, lot: str) -> str:
@@ -78,14 +86,6 @@ def _amount(qty: int, lot: str) -> str:
 
 def _price_text(scaled: Any) -> str:
     return "市價" if scaled is None else f"{_price(scaled):g}"
-
-
-def trade_kind(trade: dict[str, Any]) -> str:
-    """委託紀錄's 類型 of one ledger trade (使用者 10-17): 999 股以內 is 零股; a trade the ledger paired with a same-day
-    opposite trade (`is_daytrade`, from its 當沖 legs) is 當沖; anything else is 現股."""
-    if float(trade.get("qty") or 0) < LOT:
-        return "零股"
-    return "當沖" if trade.get("is_daytrade") else "現股"
 
 
 def tick_size(price: Decimal, instrument_kind: str) -> Decimal:
@@ -712,7 +712,8 @@ class PaperOrderDesk:
 
     def _check_funds(self, command: dict[str, Any], replacing: dict[str, Any] | None = None) -> None:
         """The lot rules and the daily limit with every working order reserved. The cash is not checked: 台股 settles
-        T+2, so a buy needs only 額度 when it is placed (a day trade settles net, with no principal) (user 11-06)."""
+        T+2, so a buy needs only 額度 when it is placed (a day trade settles net, with no principal) (user 11-06). An
+        order that only closes what is open takes no 額度, so the limit never refuses it, however much is used."""
         trading_date = command["trading_date"]
         settings = capital.read_settings(self.ledger._get_meta, self.ledger.capital_scope)
         trades = list(self.ledger.capital_trades())
@@ -725,7 +726,7 @@ class PaperOrderDesk:
         if outcomes[new.trade_id].violation:
             raise invalid_account_input(outcomes[new.trade_id].violation)
         limit = Decimal(settings["台股"].get("daily_limit") or "0")
-        if limit > 0:
+        if limit > 0 and capital.limit_use(new, outcomes[new.trade_id]) > 0:
             used = capital.used_limit(trades, "台股", trading_date, outcomes)
             if used > limit:
                 raise invalid_account_input(f"每日交易額度 {capital.plain_number(limit):,} 不足：含委託中的單已用 {capital.plain_number(used):,}")
@@ -891,18 +892,16 @@ class PaperOrderDesk:
             self.ledger.local_input.delete_matched_orders(left)
 
     # ------------------------------------------------------------------ views
-    def view(self, order_id: str, names: dict[str, str] | None = None) -> dict[str, Any]:
-        """One order as the screens show it; `names` (code -> 股名, the security master) is read once by a caller
-        listing many orders, else here."""
-        if names is None:
-            names = self.ledger._stock_names()
+    def view(self, order_id: str) -> dict[str, Any]:
+        """One order as the screens show it."""
+        securities = self.ledger._securities()
         with self._lock:
             order = self._find_order(order_id)
             if order is None:
                 raise KeyError(order_id)
-            return self._view(order, names)
+            return self._view(order, securities)
 
-    def _view(self, order: dict[str, Any], names: dict[str, str]) -> dict[str, Any]:
+    def _view(self, order: dict[str, Any], securities: dict[str, Security]) -> dict[str, Any]:
         order_id = order["order_id"]
         with self._lock:
             command = order["command"]
@@ -918,7 +917,7 @@ class PaperOrderDesk:
             return {
                 "order_id": order_id, "trading_date": command["trading_date"],
                 "created_at": datetime.fromtimestamp(int(command["accepted_ns"]) / 1e9, TAIPEI).strftime("%H:%M:%S"),
-                "code": command["code"], "name": names.get(str(command["code"]).upper(), ""),
+                "code": command["code"], "name": stock_name(securities, "台股", str(command["code"])),
                 "side": SIDES[command["side"]], "lot": command["lot"], "price_type": command["price_type"],
                 "price": _price(command["price"]) if command.get("price") is not None else None,
                 "tif": command["tif"], "qty": capital.plain_number(order["qty"]), "filled": capital.plain_number(filled), "unfilled": capital.plain_number(self._remaining(order)),
@@ -938,9 +937,9 @@ class PaperOrderDesk:
     def orders(self, trading_date: str | None = None) -> dict[str, Any]:
         """The day's orders."""
         trading_date = trading_date or self._today()[0]
-        names = self.ledger._stock_names()
+        securities = self.ledger._securities()
         with self._lock:
-            views = [self._view(o, names) for o in self._orders_between(trading_date, trading_date)]
+            views = [self._view(o, securities) for o in self._orders_between(trading_date, trading_date)]
             silent = any(v["matcher_silent"] for v in views)
         views.sort(key=lambda v: v["order_id"], reverse=True)
         return {"ok": True, "trading_date": trading_date, "orders": views, "revision": self.revision,
@@ -953,11 +952,13 @@ class PaperOrderDesk:
         moment = datetime.fromtimestamp(at_ns / 1e9, TAIPEI)
         return moment.strftime("%H:%M:%S.") + f"{moment.microsecond // 1000:03d}"
 
-    def history(self, start: str, end: str) -> dict[str, Any]:
-        """委託紀錄 (帳務 → 模擬帳務): the trading days start..end (inclusive), newest first --
-        `orders`: every 模擬下單 order with its fills, its 經過 and its 類型 (零股 by its lot, else 當沖 when its trade
-        is, else 現股); orders deleted with their trades are not listed.
-        `fills`: every trade of the paper ledger on those days (matched or typed in), with its 類型 (trade_kind)."""
+    def history(self, start: str, end: str, *, query: str = "", kind: str = "all", state: str = "all") -> dict[str, Any]:
+        """委託紀錄 (帳務 → 模擬帳務): the 模擬下單 orders of the trading days start..end (inclusive), newest first, each
+        with its fills, its 經過 and its 類型 (零股 by its lot, else 當沖 when its trade is, else 現股); orders deleted with
+        their trades are not listed. `query` (a stock), `kind` and `state` keep some of them: `counts` says how many the
+        stock and the kind leave in each state, `totals` adds up the ones kept."""
+        if kind not in ORDER_KINDS or state not in ORDER_STATES:
+            raise invalid_account_input("類型或狀態不正確")
         try:
             start, end = iso_trading_date(start), iso_trading_date(end)
         except ValueError:
@@ -966,38 +967,30 @@ class PaperOrderDesk:
             start, end = end, start
         if (datetime.fromisoformat(end) - datetime.fromisoformat(start)).days >= HISTORY_MAX_DAYS:
             raise invalid_account_input(f"一次最多查 {HISTORY_MAX_DAYS} 天")
-        names = self.ledger._stock_names()
-        trades = self.ledger.get_raw_trades(None, start=start, end=end)
-        kinds = {t["trade_id"]: trade_kind(t) for t in trades}
+        securities = self.ledger._securities()
+        daytraded = {t["trade_id"] for t in self.ledger.get_raw_trades(None, start=start, end=end) if "當沖" in t["trade_types"]}
         with self._lock:
-            views = [self._view(o, names) for o in self._orders_between(start, end)]
+            views = [self._view(o, securities) for o in self._orders_between(start, end)]
         for v in views:
-            v["kind"] = "零股" if v["lot"] == "odd" else ("當沖" if kinds.get(v["order_id"]) == "當沖" else "現股")
+            v["kind"] = "零股" if v["lot"] == "odd" else ("當沖" if v["order_id"] in daytraded else "現股")
         views.sort(key=lambda v: (v["trading_date"], v["order_id"]), reverse=True)
-        fills = []
-        for t in trades:
-            cash = AccountingCore.trade_cash(t["action"], Decimal(str(t["gross_amount"] or 0)), Decimal(str(t["fee"] or 0)), Decimal(str(t["tax"] or 0)))
-            fills.append({"trade_id": t["trade_id"], "date": t["date"], "time": t["time"], "code": t["code"], "name": t["name"],
-                          "action": t["action"], "qty": t["qty"], "avg_price": t["avg_price"], "gross_amount": t["gross_amount"],
-                          "fee": t["fee"], "tax": t["tax"], "cash": capital.plain_number(cash), "kind": kinds[t["trade_id"]],
-                          "origin": "撮合" if t.get("source") == "paper_match" else "手動", "order_id": t.get("order_id") or "",
-                          "fill_reason": t.get("fill_reason") or ""})
-        fills.sort(key=lambda f: (str(f["date"]), str(f["time"] or "")), reverse=True)
-        return {"ok": True, "start": start, "end": end, "orders": views, "fills": fills, "revision": self.revision}
+        codes = self.ledger._matching_codes(query, views)
+        views = [v for v in views if (codes is None or v["code"] in codes) and kind in ("all", v["kind"])]
+        counts = {name: sum(1 for v in views if keep(v)) for name, keep in ORDER_STATES.items()}
+        views = [v for v in views if ORDER_STATES[state](v)]
+        number = lambda values: capital.plain_number(sum((Decimal(str(value)) for value in values), Decimal(0)))
+        totals = {"count": len(views), "filled_count": sum(1 for v in views if v["filled"]),
+                  "qty": number(v["qty"] for v in views), "filled_qty": number(v["filled"] for v in views),
+                  "filled_amount": number(Decimal(str(f["qty"])) * Decimal(str(f["price"])) for v in views for f in v["fills"])}
+        return {"ok": True, "start": start, "end": end, "orders": views, "counts": counts, "totals": totals, "revision": self.revision}
 
     def fills(self, trading_date: str | None = None) -> dict[str, Any]:
         """成交 of a day in the paper ledger: the matched fills (with their order and why they filled) and the trades
-        typed in by hand, with fee, tax and 應收付 (the ledger's own amounts)."""
+        typed in by hand, with fee and tax (the ledger's own amounts)."""
         trading_date = trading_date or self._today()[0]
         rows = self.ledger.get_raw_trades(None, start=trading_date, end=trading_date)
-        out = []
-        for t in rows:
-            gross = Decimal(str(t["gross_amount"] or 0))
-            fee = Decimal(str(t["fee"] or 0))
-            tax = Decimal(str(t["tax"] or 0))
-            out.append({**t, "cash": capital.plain_number(AccountingCore.trade_cash(t["action"], gross, fee, tax)),
-                        "origin": "撮合" if t.get("source") == "paper_match" else "手動"})
-        return {"ok": True, "trading_date": trading_date, "fills": out}
+        return {"ok": True, "trading_date": trading_date,
+                "fills": [{**t, "origin": "撮合" if t["source"] == "paper_match" else "手動"} for t in rows]}
 
     def working_instruments(self) -> list[tuple[str, bool]]:
         """(code, odd lots) of every order not finished: the stock's quotes, and for an odd-lot order queued at the odd-lot

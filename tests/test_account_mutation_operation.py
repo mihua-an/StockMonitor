@@ -12,7 +12,7 @@ def _sync(rebuild_errors: int):
     published = []
     svc = ActualAccountSync.__new__(ActualAccountSync)
     svc.ledger = SimpleNamespace(replace_raw_trades=lambda items: {"errors": rebuild_errors, "rows": len(items)},
-                                 _set_meta_many=lambda *a, **k: None, get_summary=lambda: {}, _lock=threading.RLock())
+                                 _set_meta_many=lambda *a, **k: None, _lock=threading.RLock())
     svc.publisher = SimpleNamespace(schedule_mobile_publish=lambda reason, delay_minutes, ledger_signature=None: published.append(reason),
                                     get_mobile_publish_status=lambda: {"due": bool(published)})
     svc._gas_request = lambda action, *a, **k: {"items": [{"trade_id": "t1"}], "next_offset": None, "raw_revision": 1} if action == "actualRawTrades" else {"ok": True}

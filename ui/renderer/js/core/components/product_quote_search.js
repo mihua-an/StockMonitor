@@ -1,5 +1,5 @@
 import { escapeHtml } from "../utility.js";
-import { userFacingMessage } from "../user_action.js";
+import { userFacingMessage, withReason } from "../user_action.js";
 
 /**
  * The code box in every product header (個股走勢 / 買賣報價 / 技術分析 / Futu / 歷史回放).
@@ -121,8 +121,9 @@ function scheduleSuggest(input) {
       const items = await provider.suggest(text, { signal: controller.signal });
       if (sequences.get(input) !== sequence || input.ownerDocument?.activeElement !== input) return;
       renderResults(input, Array.isArray(items) ? items : []);
-    } catch (error) { console.warn("[searching products] failed", error);
-      if (sequences.get(input) === sequence && !controller.signal.aborted) showMessage(input, "查詢失敗，請稍後再試");
+    } catch (error) {
+      const message = userFacingMessage(error, "查詢失敗，請稍後再試", { context: "searching products", logger: { error: console.warn } });
+      if (sequences.get(input) === sequence && !controller.signal.aborted) showMessage(input, message);
     } finally {
       if (inflight.get(input) === controller) inflight.delete(input);
     }
@@ -137,7 +138,7 @@ async function submit(input, item) {
   supersede(input);
   try {
     const result = await provider.submit({ ...item, code });
-    if (result && result.ok === false) { showMessage(input, result.message || "無法查詢此商品"); return; }
+    if (result && result.ok === false) { showMessage(input, result.message || withReason("無法查詢此商品", result.error)); return; }
     hideResults(input);
     input.blur();
   } catch (error) {

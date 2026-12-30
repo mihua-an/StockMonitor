@@ -111,8 +111,8 @@ const point = (date, hhmm, price) => ({ timestamp: `${date}T${hhmm}:00+08:00`, m
   const vm = realtimeContext.dataSource.resolve("futuresTrend", {});
   const read = trendReadView(vm) || vm;
   assert.deepEqual([read.stockInfo.open, read.stockInfo.high, read.stockInfo.low], [20000, 20090, 19950], JSON.stringify(read.stockInfo));
-  assert.ok(Math.abs(vm.metrics.amplitude - (20090 - 19950) / vm.referencePrice * 100) < 1e-9,
-    `振幅 from the tab's range: ${vm.metrics.amplitude} (reference ${vm.referencePrice} ${vm.referenceSource})`);
+  assert.ok(Math.abs(vm.metrics.amplitude - (20090 - 19950) / vm.prevClose * 100) < 1e-9,
+    `振幅 from the tab's range: ${vm.metrics.amplitude} (reference ${vm.prevClose} ${vm.referenceSource})`);
 }
 
 console.log("renderer txf night across midnight contract ok (composed from the partitions' views)");

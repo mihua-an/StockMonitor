@@ -73,7 +73,7 @@ impl Foreground {
 pub(crate) struct TimelineBuild {
     /// The partition, its content and the analysis it is built under (rules, calendar, models).
     pub(crate) key: String,
-    /// The recording as Market Runtime named it (`events_path`, `content_hash`).
+    /// The recording as Market Runtime named it (`partition_dir`, `content_hash`).
     pub(crate) recording: Value,
     pub(crate) version: String,
     /// The step the replay stands on: the span holding it is built first, then the nearest.
@@ -130,8 +130,8 @@ impl TimelineBuild {
         // The fold too takes only CPU nothing else wants (the live market and every other program go first).
         lowest_priority();
         let started = Instant::now();
-        let path = PathBuf::from(self.recording["events_path"].as_str().unwrap_or_default());
-        let loaded = market_runtime::replay::load(&path).and_then(|loaded| {
+        let dir = PathBuf::from(self.recording["partition_dir"].as_str().unwrap_or_default());
+        let loaded = market_runtime::replay::load(&dir).and_then(|loaded| {
             let wanted = self.recording["content_hash"].as_str().unwrap_or_default();
             if loaded.committed.content_hash != wanted {
                 return Err(format!("the partition's content is {}, Market Runtime replays {wanted}", loaded.committed.content_hash));
@@ -144,7 +144,7 @@ impl TimelineBuild {
             Ok(read) => read,
             Err(reason) => {
                 // Recorded: the replay then shows no analysis (its views say so), never a guess.
-                eprintln!("[analysis_runtime] replay timeline of {}: not built: {reason}", path.display());
+                eprintln!("[analysis_runtime] replay timeline of {}: not built: {reason}", dir.display());
                 self.end();
                 return;
             }
@@ -176,7 +176,7 @@ impl TimelineBuild {
                     }
                 });
                 if let Err(e) = spawned {
-                    eprintln!("[analysis_runtime] replay timeline of {}: worker {n} not started: {e}", path.display());
+                    eprintln!("[analysis_runtime] replay timeline of {}: worker {n} not started: {e}", dir.display());
                 }
             }
             // The fold: the engine at every span's first step, each usable by a worker the moment it is kept.
@@ -206,7 +206,7 @@ impl TimelineBuild {
             self.ready.notify_all();
         });
         self.end();
-        eprintln!("[analysis_runtime] replay timeline of {}: {} steps, {} of {spans} spans in {} ms ({})", path.display(), steps.len(),
+        eprintln!("[analysis_runtime] replay timeline of {}: {} steps, {} of {spans} spans in {} ms ({})", dir.display(), steps.len(),
                   self.done.load(Ordering::Relaxed), started.elapsed().as_millis(),
                   if self.abandoned.load(Ordering::Relaxed) { "let go" } else { "done" });
     }
@@ -466,7 +466,7 @@ pub(crate) fn analysis_version(shared: &Shared, local: &Local) -> String {
 }
 
 fn recording_matches(build: &TimelineBuild, recording: &Value) -> bool {
-    build.recording["events_path"] == recording["events_path"] && build.recording["content_hash"] == recording["content_hash"]
+    build.recording["partition_dir"] == recording["partition_dir"] && build.recording["content_hash"] == recording["content_hash"]
 }
 
 /// Market Runtime needs this recording's timeline (`replay.prepare`: a replay opening on it, or a B that (re)subscribed
@@ -495,14 +495,14 @@ pub(crate) fn prepare_timeline(shared: &Shared, local: &mut Local, p: &Value) {
 
 /// A new build of this recording's timeline (the spans of `held` left out), replacing any earlier one.
 pub(crate) fn build_timeline(shared: &Shared, local: &mut Local, recording: &Value, held: Vec<(usize, usize)>) -> Option<Arc<TimelineBuild>> {
-    let path = recording["events_path"].as_str()?;
+    let dir = recording["partition_dir"].as_str()?;
     let hash = recording["content_hash"].as_str()?;
     let version = analysis_version(shared, local);
     for kept in local.timelines.iter().filter(|c| recording_matches(&c.build, recording)) {
         kept.build.abandon();
     }
     local.timelines.retain(|c| !recording_matches(&c.build, recording));
-    let build = Arc::new(TimelineBuild { key: format!("{path}|{hash}|{version}"), recording: recording.clone(), version,
+    let build = Arc::new(TimelineBuild { key: format!("{dir}|{hash}|{version}"), recording: recording.clone(), version,
         focus: AtomicUsize::new(0), spans: AtomicUsize::new(0), done: AtomicUsize::new(0), ended: AtomicBool::new(false),
         abandoned: AtomicBool::new(false), work: Mutex::new(Work::default()), ready: Condvar::new(), held,
         foreground: local.foreground.clone() });
@@ -514,7 +514,7 @@ pub(crate) fn build_timeline(shared: &Shared, local: &mut Local, recording: &Val
     let spawned = std::thread::Builder::new().name("replay-timeline".into())
         .spawn(move || worker.run(models, template, context, workers, &outbox));
     if let Err(e) = spawned {
-        eprintln!("[analysis_runtime] replay timeline of {path}: builder thread not started: {e}");
+        eprintln!("[analysis_runtime] replay timeline of {dir}: builder thread not started: {e}");
         build.end();
     }
     local.timelines.push(CachedTimeline { build: build.clone(), released: Instant::now() });
@@ -555,7 +555,7 @@ pub(crate) fn rebuild_stale_timelines(shared: &Shared, local: &mut Local) {
     let stale: Vec<Value> = local.open_replays.values().cloned()
         .filter(|r| timeline_of(local, r).is_some_and(|b| b.version != version)).collect();
     for recording in stale {
-        eprintln!("[analysis_runtime] replay timeline of {}: the analysis changed; building it again", recording["events_path"]);
+        eprintln!("[analysis_runtime] replay timeline of {}: the analysis changed; building it again", recording["partition_dir"]);
         build_timeline(shared, local, &recording, Vec::new());
     }
 }

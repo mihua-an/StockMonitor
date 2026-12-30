@@ -58,12 +58,13 @@ class HistoricalEvidenceCatalog:
             code = str(partition.get("code") or "").upper()
             identity = {"source": str(self.store.source), "market": market_name, "logical_code": code, "actual_contract": code,
                         "trading_date": date_text, "session": str(partition.get("session") or "").upper(),
-                        "completeness": str(partition.get("completeness") or "gap_detected")}
+                        "completeness": str(partition.get("completeness") or "gap_detected"),
+                        "generated_at": int(partition.get("generated_at") or 0)}
             for lane, events in (partition.get("lanes") or {}).items():
                 lane_kind = _LANE_KIND.get(lane)
                 if not lane_kind or (kind and lane_kind != kind):
                     continue
                 rows.append({**identity, "kind": lane_kind, "row_count": int(events or 0), "part_count": 1,
-                             # The partition's events file (all its lanes together): counted once per partition.
-                             "partition_bytes": int(partition.get("events_bytes") or 0)})
+                             # The partition's files on disk (all its lanes together): counted once per partition.
+                             "partition_bytes": int(partition.get("bytes") or 0)})
         return rows

@@ -1,0 +1,235 @@
+/* 交易模擬 (docs/system-architecture/12_trade_simulator.md): the frame's place in the App, the control bar under 即時報價 and
+ * the finished round. Everything else in it is the App's own components. */
+
+/* The main window: the round stands beside the page container and is kept while another page is shown. */
+.simulator-host {
+  display: none;
+  flex: 1 1 auto;
+  min-height: 0;
+}
+
+body[data-active-page="simulator"] .simulator-host {
+  display: block;
+}
+
+.simulator-window {
+  display: block;
+  width: 100%;
+  height: 100%;
+  border: 0;
+  background: var(--surface-app);
+}
+
+.simulator-notice {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 14px;
+  height: 100%;
+}
+
+/* The frame: 即時報價 over its control bar. A window narrower than the workspace scrolls the workspace alone. */
+.simulator-stage {
+  overflow-x: auto;
+  overflow-y: hidden;
+}
+
+.simulator-dock:not([hidden]) {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 6px 8px;
+  padding: 6px 10px;
+  border: 1px solid var(--pane-border);
+  border-radius: 10px;
+  background: var(--surface-panel);
+}
+
+.simulator-controls {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.simulator-time {
+  flex-wrap: wrap;
+  row-gap: 6px;
+}
+
+.simulator-track {
+  min-width: 180px;
+}
+
+.simulator-play {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  white-space: nowrap;
+}
+
+.simulator-rail {
+  flex: 1;
+  height: 6px;
+  border-radius: 3px;
+  overflow: hidden;
+  background: var(--slate-800);
+}
+
+.simulator-rail i {
+  display: block;
+  height: 100%;
+  background: var(--slate-300);
+}
+
+.simulator-missing {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  color: var(--slate-300);
+  font-size: 13px;
+}
+
+.simulator-frame[data-active-page="ended"] .simulator-dock {
+  display: none;
+}
+
+/* The finished round: 設定's cards. */
+.simulator-ended {
+  height: 100%;
+  overflow-y: auto;
+  background: var(--surface-page);
+}
+
+.simulator-row {
+  flex-wrap: wrap;
+  row-gap: 6px;
+  padding-block: 8px;
+}
+
+.simulator-money {
+  min-width: 72px;
+  text-align: right;
+  font-size: 14px;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.simulator-record {
+  margin-top: 8px;
+}
+
+.simulator-day {
+  padding: 8px 24px 0;
+}
+
+.simulator-tiles {
+  margin-bottom: 14px;
+}
+
+.simulator-three {
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+}
+
+.simulator-result {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(400px, 1fr));
+  align-items: start;
+  gap: 14px;
+  padding: 8px 24px 32px;
+}
+
+.simulator-card {
+  padding-bottom: 6px;
+  margin: 0;
+}
+
+.simulator-card-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 14px 16px 0;
+  color: var(--slate-100);
+  font-size: 14px;
+  font-weight: 600;
+}
+
+.simulator-total {
+  padding: 2px 16px 12px;
+  color: var(--slate-50);
+  font-size: 34px;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+}
+
+.simulator-total.price-up {
+  color: var(--price-up-color);
+}
+
+.simulator-total.price-down {
+  color: var(--price-down-color);
+}
+
+.simulator-rule {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 10px;
+  padding: 2px 16px 10px;
+  color: var(--slate-300);
+  font-size: 13px;
+}
+
+.simulator-chart {
+  display: block;
+  box-sizing: border-box;
+  width: 100%;
+  height: auto;
+  padding: 8px 16px;
+}
+
+.simulator-line {
+  fill: none;
+  stroke: var(--slate-300);
+  stroke-width: 1.4;
+  vector-effect: non-scaling-stroke;
+}
+
+.simulator-reference {
+  stroke: var(--slate-600);
+  stroke-dasharray: 4 4;
+}
+
+.simulator-trip {
+  stroke: var(--slate-300);
+  stroke-width: 2;
+}
+
+.simulator-trip.price-up {
+  stroke: var(--price-up-color);
+}
+
+.simulator-trip.price-down {
+  stroke: var(--price-down-color);
+}
+
+.simulator-mark {
+  stroke: var(--white);
+  stroke-width: 1;
+}
+
+.simulator-mark.buy {
+  fill: var(--price-up-color);
+}
+
+.simulator-mark.sell {
+  fill: var(--price-down-color);
+}
+
+/* What does not fit goes to the next line, never over the prices. */
+.simulator-trip-main {
+  min-width: max-content;
+}

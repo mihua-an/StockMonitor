@@ -34,7 +34,7 @@ assert.equal(loadingRead.channels.trades.state,"waiting");
 
 // A Futu trend is one 均價 line: nothing in it marks a break at New York's session times (crypto trades 24 hours).
 assert.deepEqual(Object.keys(futuTrendPoints([{time:"2026-11-09 09:31:00",close:1,volume:1}])[0]).sort(),
-  ["average_price","minute_turnover","minute_volume","price","time","timestamp","total_volume"]);
+  ["average_price","minute","minute_turnover","minute_volume","price","time","timestamp","total_volume"]);
 const crypto=futuReadModel({code:"CC.BTCUSD",generation:5,bootstrapped:false,cursor:{session_date:"2026-09-04",trade_after_id:99},
   status:{context_generation:"opend-2"},trades:[{price:123.45678901,volume:0.00000001,quantity_scale:100000000,exchange_ts_ns:"1788458400000000000"}]});
 assert.equal(crypto.identity.source,"futu");
@@ -124,14 +124,14 @@ for (const projected of [
 const header = {dataset:{}};
 const center = {hidden:true,className:"product-quote-center",title:"",textContent:"",closest:()=>header,replaceChildren(){this.textContent="";}};
 assert.equal(syncProductQuoteFailure(center,{viewError:"timeout"}),true);
-assert.equal(center.textContent,"載入失敗");
+assert.equal(center.textContent,"載入失敗：timeout");
 assert.equal(center.hidden,false);
 assert.equal(header.dataset.centerActive,"true");
 assert.equal(syncProductQuoteFailure(center,{loading:true}),false);
 assert.equal(center.textContent,"");
 assert.equal(center.hidden,true);
 assert.equal(syncProductQuoteFailure(center,{presentationState:"ready",viewError:"late failure"}),true);
-assert.equal(center.textContent,"載入失敗");
+assert.equal(center.textContent,"載入失敗：late failure");
 
 for (const vm of [StockOrderBookAdapter.build({code:"2330",book:{bid_prices:[100],bid_volumes:[1]}}),
   FutuOrderBookAdapter.build({code:"US.AAPL",book:{Bid:[{price:100,volume:1}],Ask:[]}})]) {

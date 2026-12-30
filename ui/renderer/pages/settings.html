@@ -33,7 +33,7 @@
         </div>
         <div class="settings-actions is-note-only"><span id="priceColorMessage" class="settings-actions-note"></span></div>
 
-        <div class="settings-group-title"><span>走勢預測</span></div>
+        <div class="settings-group-title"><span>波動機率</span><span class="settings-group-title-side">個股走勢下方顯示的兩組時間</span></div>
         <div class="settings-group">
           <label class="settings-item"><span class="settings-item-main"><b>第一組</b></span><span class="settings-select"><select id="trendFooterHorizonA"></select></span></label>
           <label class="settings-item"><span class="settings-item-main"><b>第二組</b></span><span class="settings-select"><select id="trendFooterHorizonB"></select></span></label>
@@ -116,7 +116,7 @@
             <div class="settings-quota">
               <div class="settings-quota-name">富途 Futu</div>
               <div class="settings-quota-head">
-                <div class="settings-quota-num"><span id="subFutuUsed">0</span><small>／<span id="subFutuLimit">—</span></small></div>
+                <div class="settings-quota-num"><span id="subFutuUsed">0</span><small>／<span id="subFutuLimit">--</span></small></div>
                 <span id="subFutuNote" class="settings-item-value"></span>
               </div>
               <div id="subFutuBar" class="dg-kpi-bar settings-quota-bar"></div>
@@ -140,11 +140,11 @@
           </label>
         </div>
 
-        <!-- One list at a time: 台股 (永豐) or 美股與加密貨幣 (富途). -->
+        <!-- One list at a time: 永豐 or 富途. -->
         <div class="settings-group-title">
           <span id="subSourceSeg" class="settings-seg" role="group" aria-label="切換商品清單">
-            <button type="button" class="settings-seg-btn is-active" data-sub-source="shioaji" aria-pressed="true">台股</button>
-            <button type="button" class="settings-seg-btn" data-sub-source="futu" aria-pressed="false">美股與加密貨幣</button>
+            <button type="button" class="settings-seg-btn is-active" data-sub-source="shioaji" aria-pressed="true">永豐</button>
+            <button type="button" class="settings-seg-btn" data-sub-source="futu" aria-pressed="false">富途</button>
           </span>
           <button id="subStockAllOn" class="settings-link" type="button">全部開啟</button>
         </div>
@@ -319,9 +319,9 @@
           <div id="systemTotalsRow" class="settings-item is-service">
             <span class="settings-item-main"><b>總計</b></span>
             <span class="settings-num"></span>
-            <span id="systemTotalsCpu" class="settings-num">—</span>
+            <span id="systemTotalsCpu" class="settings-num">--</span>
             <span class="settings-num"></span>
-            <span id="systemTotalsMemory" class="settings-num">—</span>
+            <span id="systemTotalsMemory" class="settings-num">--</span>
           </div>
         </div>
         <div class="settings-actions is-note-only"><span id="systemWorkloadMessage" class="settings-actions-note"></span></div>

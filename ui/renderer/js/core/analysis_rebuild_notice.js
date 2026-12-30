@@ -1,5 +1,5 @@
 // analysis-rebuild (styles/components/analysis-rebuild.css): 分析資料重建中 over a pane whose data is Rust B's
-// (價量, the trends, 技術分析, 大單流向) while B rebuilds from the durable stream or catches up to it. One shared
+// (價量, the trends, 大單流向) while B rebuilds from the durable stream or catches up to it. One shared
 // component: ComponentHost lays it over every component registered `analysisSourced`, in a context that has the
 // `analysisState` service (a live window: Market Runtime's `analysis.state`, market_data/realtime.js). It shows only
 // what Market Runtime says -- the state and its progress -- and goes away by itself when B is LIVE.

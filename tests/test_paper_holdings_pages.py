@@ -31,8 +31,8 @@ def served(tmp_path, monkeypatch):
     actual = _ledger(tmp_path, monkeypatch, "actual", ActualAccountService)
     paper = _ledger(tmp_path, monkeypatch, "paper", PaperWalletService)
     app = FastAPI()
-    app.include_router(create_actual_account_router(actual, object(), actual.sync_service, actual.report_publisher))
-    app.include_router(create_paper_wallet_router(paper))
+    app.include_router(create_actual_account_router(actual, object(), actual.sync_service, actual.report_publisher, object()))
+    app.include_router(create_paper_wallet_router(paper, object()))
     with socket.socket() as probe:
         probe.bind(("127.0.0.1", 0))
         port = probe.getsockname()[1]

@@ -53,11 +53,10 @@
 @import url("components/technical-window.css");
 @import url("pages/realtime.css");
 @import url("pages/layouts.css");
+@import url("pages/simulator.css");
 @import url("pages/history.css");
 @import url("pages/account.css");
 @import url("pages/account-replay.css");
 @import url("pages/account-trade-editor.css");
-@import url("pages/account-mobile-cards.css");
-@import url("pages/account-order-history.css");
 @import url("pages/training.css");
 @import url("pages/data-center.css");

@@ -3,22 +3,24 @@ import { morphInto } from "../core/dom_morph.js";
 import { $, bindClick, escapeHtml } from "../core/utility.js";
 import { formatSpan } from "../core/job_status_view.js";
 import { loadStateHtml } from "../core/load_state_view.js";
-import { syncSegmented } from "../core/settings_ui.js";
+import { chooseSegment, syncSegmented } from "../core/settings_ui.js";
 import { createExpandMotion } from "../core/expand_motion.js";
 import { createJobLogToggle } from "../core/job_log_toggle.js";
 import { renderPipeline, renderSteps, renderBar, renderProgress, renderLog, renderSummary, renderToday, renderLiveCards, renderPairCards, renderImportanceHorizons, renderImportanceCards } from "./training/model_center_view.js";
 import { userFacingMessage } from "../core/user_action.js";
 
 // 資料中心's models: today's 流程 and 模型訓練 on 總覽, the 10 live models and both models of every prediction on 模型, from one request
-// (/api/training/models, which carries today's status). Training is a job Health runs; this page reads its status,
-// polls its progress while it runs, and asks for a manual run.
+// (/api/training/models, which carries today's status). Training is a job Health runs; this page reads its status --
+// every 2 s while it runs, every 30 s while it does not, so one that starts by itself shows -- and asks for a manual run.
 let latestPayload = null;     // the last /api/training/models answer: the models, the slots, today, the last success
 let pollTimer = null;
+let pollEvery = 0;            // the interval pollTimer runs at
+let statusFailed = false;     // the last read of the models failed: the next poll reads them again
 let countdownTimer = null;
 let countdownBase = null;     // { seconds, at }: the server's seconds_until_next_run and when it was received
 let trainingGeneration = 0;
 let importanceHorizon = null;  // the horizon 特徵權重 shows; null = the shortest
-let liveDirection = "up";      // the side 上線模型 shows (上漲 / 下跌)
+let liveDirection = "up";      // the side 上線模型 shows (向上波動 / 向下波動)
 const openPairs = new Set();   // the 每個預測的兩種模型 rows open (slotKey)
 let logToggle = null;
 const pairMotion = createExpandMotion({
@@ -119,15 +121,22 @@ function renderAll(payload, read) {
   const slots = payload?.slots || [];
   const subtitle = $("modelCenterSubtitle");
   if (subtitle) subtitle.textContent = slots.length ? `${slots.length} 個預測・${slots.filter((slot) => slot.model).length} 個上線` : "";
+  statusFailed = false;
+  showWarning("");
+}
+
+// The page's one warning line; "" takes it away.
+function showWarning(message) {
   const warning = $("trainingWarningBar");
-  if (warning) warning.hidden = true;
+  if (!warning) return;
+  warning.hidden = !message;
+  morphInto(warning, message ? `<div class="model-center-warning-row error">${escapeHtml(message)}</div>` : "");
 }
 
 function renderLive(payload) {
   setHtml("liveModelCards", renderLiveCards(payload?.slots || [], liveDirection));
   const seg = $("liveDirection");
-  seg?.querySelectorAll("[data-direction]").forEach((button) => button.classList.toggle("is-active", button.dataset.direction === liveDirection));
-  syncSegmented(seg);
+  if (seg) chooseSegment(seg, (button) => button.dataset.direction === liveDirection);
 }
 
 function renderPairs(payload) {
@@ -186,11 +195,8 @@ export async function refreshTrainingStatus() {
     console.error("[MODEL CENTER] refresh failed", error);
     if (generation !== trainingGeneration) return null;
     const message = userFacingMessage(error, "模型中心載入失敗，請稍後再試", { context: "TRAINING_LOAD" });
-    const warning = $("trainingWarningBar");
-    if (warning) {
-      warning.hidden = false;
-      warning.innerHTML = `<div class="model-center-warning-row error">${escapeHtml(message)}</div>`;
-    }
+    statusFailed = true;
+    showWarning(message);
     // Cards still waiting for their first answer say it failed; a page already showing an answer keeps it.
     if (!latestPayload) renderLoadState("failed", message);
     throw error;
@@ -203,18 +209,22 @@ export async function runManualTraining() {
   if (trainingJob.submitting || jobRunning()) return;
   trainingJob.submitting = true;
   renderRunButton();
+  let refused = "";
   try {
     // Leaves a request; Health starts the training job (a process of its own, not inside FastAPI).
     const result = await apiPost("/api/training/run");
     if (!result?.ok) throw new Error(result?.error || "訓練失敗");
   } catch (error) {
     console.error("[MODEL CENTER] training failed", error);
+    refused = userFacingMessage(error, "重新訓練沒有開始，請稍後再試", { context: "TRAINING_RUN" });
   }
   try {
     await refreshTrainingStatus();
   } catch { /* not an error: refreshTrainingStatus() already reported the failure */ }
   trainingJob.submitting = false;
   renderRunButton();
+  // After the status is read again: that read's own answer takes the line away.
+  if (refused) showWarning(refused);
 }
 
 // One runtime poll in flight at a time, and a reply from before the polling was restarted or stopped is dropped:
@@ -228,12 +238,13 @@ export async function refreshTrainingRuntimeOnly() {
   runtimePollInFlight = true;
   const generation = runtimePollGeneration;
   const read = nextJobRead();
+  const ran = jobRunning();
   try {
     const runtime = await apiGetOk("/api/training/runtime", { timeoutMs: 5000 });
     if (generation !== runtimePollGeneration || !acceptJob(read, runtime)) return;
     renderJob();
-    // The job ended: the models answer brings what it trained.
-    if (!jobRunning()) await refreshTrainingStatus();
+    // The job ended (or the last read of the models failed): the models answer brings what it trained.
+    if ((ran && !jobRunning()) || statusFailed) await refreshTrainingStatus();
   } catch (error) {
     console.warn("[MODEL CENTER] runtime poll failed", error);
   } finally {
@@ -242,16 +253,12 @@ export async function refreshTrainingRuntimeOnly() {
 }
 
 function managePolling(running) {
-  if (running && !pollTimer) {
-    runtimePollGeneration += 1;
-    pollTimer = window.setInterval(() => refreshTrainingRuntimeOnly(), 2000);
-    return;
-  }
-  if (!running && pollTimer) {
-    runtimePollGeneration += 1;
-    window.clearInterval(pollTimer);
-    pollTimer = null;
-  }
+  const every = running ? 2000 : 30000;
+  if (pollTimer && pollEvery === every) return;
+  if (pollTimer) window.clearInterval(pollTimer);
+  runtimePollGeneration += 1;
+  pollEvery = every;
+  pollTimer = window.setInterval(() => refreshTrainingRuntimeOnly(), every);
 }
 
 // The countdown and the elapsed time tick every second from the last answer; the next start itself is the server's.
@@ -295,6 +302,8 @@ export function bindTrainingEvents() {
   bindClick("modelPairCards", togglePair);
   logToggle?.dispose();
   logToggle = createJobLogToggle($("trainingLogToggle"), $("trainingLogPane"));
+  statusFailed = false;
+  managePolling(false);
   if (!countdownTimer) countdownTimer = window.setInterval(tickClock, 1000);
 }
 

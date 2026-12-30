@@ -19,10 +19,20 @@ def test_the_folds_are_the_training_days_or_with_one_day_contiguous_time_blocks(
     assert [m.tolist() for m in folds] == [[True, False, True, False], [False, True, False, False],
                                            [False, False, False, True]]
     one_day = models.logistic_folds(np.array(["2026-11-05"] * 10), np.arange(10)[::-1])
-    assert len(one_day) == models.LOGISTIC_TIME_FOLDS
+    assert len(one_day) == models.LOGISTIC_FOLDS
     assert sum(m.sum() for m in one_day) == 10 and not np.any(np.sum(one_day, axis=0) != 1)
     # Each block is a contiguous stretch of time: the first holds the earliest rows (the last two positions here).
     assert one_day[0].tolist() == [False] * 8 + [True, True]
+
+
+def test_many_training_days_are_five_groups_of_whole_days_spread_over_the_window():
+    # One fold a day made a slot of 20 days fit 120 logistic models: the nightly run never ended within its two hours.
+    days = [f"2026-11-{d:02d}" for d in range(2, 24)]
+    dates = np.repeat(days, 3)
+    folds = models.logistic_folds(dates, np.arange(len(dates)))
+    assert len(folds) == models.LOGISTIC_FOLDS and (np.sum(folds, axis=0) == 1).all()
+    groups = [sorted(set(dates[mask])) for mask in folds]
+    assert groups == [days[k::5] for k in range(5)], "a day is in one group, its neighbours in others"
 
 
 def _two_regimes(rng, rows_per_day: int = 400):
@@ -66,3 +76,17 @@ def test_a_value_beyond_the_training_range_moves_the_probability_no_further_and_
     check = models.export_check(onnx_bytes, fitted, np.vstack([x, rows]))
     assert check["ok"], check
     assert models.predict_onnx(onnx_bytes, rows)[1] == pytest.approx(p[0], abs=1e-6)
+
+
+def test_the_medians_are_the_imputer_s_own_without_its_memory():
+    from sklearn.impute import SimpleImputer
+
+    rng = np.random.default_rng(2)
+    x = rng.normal(size=(1001, 4)).astype(np.float32)
+    x[rng.random(x.shape) < 0.3] = np.nan
+    x[:, 2] = np.nan
+    own = SimpleImputer(strategy="median", keep_empty_features=True).fit(x.astype(np.float64)).statistics_
+    np.testing.assert_array_equal(models._column_medians(x), own)
+    y = (rng.random(1001) > 0.5).astype(int)
+    fitted = models.fit("logistic", x, y, folds=models.logistic_folds(np.array(["d"] * 1001), np.arange(1001)))
+    np.testing.assert_array_equal(fitted.named_steps["impute"].statistics_, own)

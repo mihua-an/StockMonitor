@@ -36,12 +36,17 @@ class _Builder:
         return {}
 
 
+class _Registry:
+    def prune_models(self, kept_runs):
+        return []
+
+
 class _Trainer:
     def __init__(self, registry):
         pass
 
     def train(self, path, **kwargs):
-        return {"run_id": "run-1", "slots": {"3m_up": {"status": "TRAINED"}}}
+        return {"run_id": "run-1", "slots": {"3m_up": {"status": "TRAINED", "promoted": True}}}
 
 
 @pytest.fixture
@@ -58,7 +63,7 @@ def domain(tmp_path: Path, monkeypatch):
     monkeypatch.setattr(job, "settled_sessions_path", lambda: tmp_path / "jobs" / "settled" / "shioaji.json")
     monkeypatch.setattr(dataset_module, "available_dates", lambda *args, **kwargs: list(DAYS))
     monkeypatch.setattr(dataset_module, "OnlineDatasetBuilder", _Builder)
-    monkeypatch.setattr(registry_module, "OnlineModelRegistry", lambda: None)
+    monkeypatch.setattr(registry_module, "OnlineModelRegistry", _Registry)
     monkeypatch.setattr(trainer_module, "OnlineModelTrainer", _Trainer)
     # The 14:30 attempt that waits for its retry, as the ledger stood on 10-28.
     job._write(tmp_path / "training" / "schedule.json", {
@@ -75,7 +80,7 @@ def _settle(root: Path, day: str) -> None:
 def _today(clock: str, ready: bool):
     now = datetime.fromisoformat(f"2026-10-28T{clock}:00").replace(tzinfo=ZoneInfo("Asia/Taipei"))
     return training_today(now, schedule=job.read_schedule(), window_days=20, state=job.read_state(), job=None, window=(list(DAYS), []),
-                          running=False, available=list(DAYS), materialized=(ready, "materialized" if ready else "not yet"),
+                          running=False, available=list(DAYS), materialized_of=lambda _day: (ready, "materialized" if ready else "not yet"),
                           is_trading=lambda day: True, data_of=lambda day: {"date": day, "instruments": 1, "events": 1, "bytes": 1},
                           session_span=(540, 810))
 

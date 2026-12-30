@@ -71,9 +71,7 @@ class SessionIdentity:
 class SessionSpec:
     """Static provider/product session rule.
 
-    Session lifecycle is common.  Providers only supply this specification.
-    ``close_time=None`` represents a calendar-day session ending at the next
-    midnight (used by 24/7 crypto).
+    Session lifecycle is common.  Providers only supply this specification: one window within a calendar day.
     """
 
     source: str
@@ -81,7 +79,7 @@ class SessionSpec:
     timezone: str
     session: str
     open_time: time
-    close_time: time | None
+    close_time: time
     weekday_only: bool = True
     session_order: int = 0
 
@@ -101,49 +99,21 @@ class SessionSpec:
         return not self.weekday_only or day.weekday() < 5
 
     def previous_trading_day(self, day: date, predicate: Callable[[date], bool] | None = None) -> date:
-        return self._search_trading_day(day, -1, predicate)
-
-    def next_trading_day(self, day: date, predicate: Callable[[date], bool] | None = None) -> date:
-        return self._search_trading_day(day, 1, predicate)
-
-    def _search_trading_day(self, day: date, step: int, predicate: Callable[[date], bool] | None) -> date:
-        candidate = day + timedelta(days=step)
+        candidate = day - timedelta(days=1)
         for _ in range(TRADING_DAY_SEARCH_DAYS):
             if self.is_trading_day(candidate, predicate):
                 return candidate
-            candidate += timedelta(days=step)
+            candidate -= timedelta(days=1)
         raise TradingDayResolutionError(
-            f"no {'next' if step > 0 else 'previous'} {self.source}:{self.market} {self.session} trading day within "
+            f"no previous {self.source}:{self.market} {self.session} trading day within "
             f"{TRADING_DAY_SEARCH_DAYS} days of {day.isoformat()} (predicate={getattr(predicate, '__name__', predicate)!r})")
 
     def window_for(self, trading_date: date) -> tuple[datetime, datetime]:
-        start = datetime.combine(trading_date, self.open_time, tzinfo=self.zone)
-        if self.close_time is None:
-            end = datetime.combine(trading_date + timedelta(days=1), time(0, 0), tzinfo=self.zone)
-        else:
-            end_day = trading_date + timedelta(days=1) if self.close_time <= self.open_time else trading_date
-            end = datetime.combine(end_day, self.close_time, tzinfo=self.zone)
-        return start, end
+        return (datetime.combine(trading_date, self.open_time, tzinfo=self.zone),
+                datetime.combine(trading_date, self.close_time, tzinfo=self.zone))
 
     def identity(self, trading_date: date) -> SessionIdentity:
         return SessionIdentity(self.source, self.market, trading_date.isoformat(), self.session, session_order=self.session_order)
-
-    def trading_date_for(self, stamp: datetime | None = None) -> date:
-        """Return the ownership date for a timestamp in a possibly overnight window.
-
-        A session whose close is at or before its open starts on the previous
-        calendar evening and owns the after-midnight portion as well.  Keeping
-        this rule in the shared session spec prevents late-night/pre-market
-        events from rotating the lifecycle into the next calendar date.
-        """
-        return self.window_day_for(stamp)
-
-    def window_day_for(self, stamp: datetime | None = None) -> date:
-        """The trading date whose window (``window_for``) holds or follows ``stamp``."""
-        local = self.localize(stamp)
-        if self.close_time is not None and self.close_time <= self.open_time and local.time() < self.open_time:
-            return self.previous_trading_day(local.date())
-        return local.date()
 
 
 @dataclass(frozen=True, slots=True)
@@ -165,7 +135,7 @@ class SessionResolution:
                 "timezone": self.spec.timezone,
                 "session": self.spec.session,
                 "open_time": self.spec.open_time.isoformat(),
-                "close_time": self.spec.close_time.isoformat() if self.spec.close_time is not None else None,
+                "close_time": self.spec.close_time.isoformat(),
                 "weekday_only": self.spec.weekday_only,
                 "session_order": self.spec.session_order,
             },

@@ -64,6 +64,21 @@ const { runManualTraining, refreshTrainingStatus } = await import("../ui/rendere
   assert.equal(button.textContent, "重新訓練");
 }
 
+// --- Scenario C: the run is refused and the status reads fine: the page says the training did not start. ---
+{
+  const warning = { hidden: true, innerHTML: "" };
+  elements = new Map([["manualTrainBtn", makeButton()]]);
+  globalThis.fetch = (url) => Promise.resolve(jsonResponse(String(url).includes("/api/training/run")
+    ? { ok: false, error: "MODEL_TRAINING_DISABLED" } : { ok: true, running: false, job: { state: "SUCCEEDED" }, slots: [] }));
+  // Only the line's visibility is read here: morphInto needs a DOM (renderer_model_center_loading_ui.cjs draws it).
+  const shown = [];
+  elements.set("trainingWarningBar", { set hidden(value) { shown.push(!value); }, get hidden() { return warning.hidden; },
+    get innerHTML() { return warning.innerHTML; }, set innerHTML(value) { warning.innerHTML = value; }, childNodes: [], cloneNode() { return this; } });
+  await runManualTraining().catch(() => {});
+  assert.equal(elements.get("manualTrainBtn").disabled, false);
+  assert.equal(shown.at(-1), true, "a refused run is said on the page, after the status that read fine took the line away");
+}
+
 // --- Scenario D: trigger POST succeeds, follow-up refresh succeeds and
 // reports completion -- button must return to the enabled default. ---
 {

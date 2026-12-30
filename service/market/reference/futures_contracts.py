@@ -120,13 +120,18 @@ class FuturesTable:
         return self.stock_category(code)
 
     def symbols(self, category: str, chosen: Iterable[str]) -> list[str]:
-        """The months to subscribe of a category: its near month always, then every chosen month (YYYYMM) still
-        listed -- a chosen month that became the near month is the near month, never twice."""
+        """The months to subscribe of a category: its near month always, on that month's last trading day also the
+        month after it, then every chosen month (YYYYMM) still listed -- a chosen month that became the near month is
+        the near month, never twice.
+
+        The month after an expiring one is the near month from 15:00, when the night opens. Its 五檔 cannot be read
+        back from the broker, so it is subscribed before that open and not by the refresh that follows it."""
         months = self.months(category)
         if not months:
             return []
+        always = 2 if months[0].delivery_date == self.trading_date else 1
         wanted = {str(m) for m in chosen}
-        return [m.symbol for i, m in enumerate(months) if i == 0 or m.delivery_month in wanted]
+        return [m.symbol for i, m in enumerate(months) if i < always or m.delivery_month in wanted]
 
     def as_dict(self) -> dict[str, Any]:
         """For the settings pages: every category's months, and the stocks with 個股期貨."""

@@ -8,7 +8,7 @@ export class EquityTrendAdapter {
   }
 
   adapt(vm = {}) {
-    const referencePrice = positiveNumberOrNull(vm.prevClose ?? vm.referencePrice);
+    const referencePrice = positiveNumberOrNull(vm.prevClose);
     return {
       points: Array.isArray(vm.points) ? vm.points : [],
       prevClose: referencePrice,
@@ -61,7 +61,7 @@ export class FuturesTrendAdapter {
 
   adapt(vm = {}) {
     const session = String(vm.session || vm.options?.session || "full").toLowerCase();
-    const referencePrice = positiveNumberOrNull(vm.referencePrice);
+    const referencePrice = positiveNumberOrNull(vm.prevClose);
     const contractCode = String(vm.contractCode || vm.contract_code || "TXFR1");
     return {
       points: Array.isArray(vm.points) ? vm.points : [],

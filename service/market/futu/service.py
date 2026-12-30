@@ -4,11 +4,13 @@ import os
 import threading
 import time
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 from service.market.futu.reference import FutuReferencePublisher
 from service.market.futu.trend_backfill import FutuTrendBackfill
+from service.market.futu.history_download import FutuKBarDownloads
 from service.market.futu.callback import FutuThinCallbackAdapter
+from service.market.futu.ingest_shards import FutuIngestShards, ShardedFutuCallbackAdapter
 from service.market.futu.subscriptions import FutuSubscriptionManager
 from service.market.futu.store import FutuControlStore
 from service.market.futu.product_catalog import FutuProductCatalog
@@ -16,6 +18,7 @@ from service.market.futu.security_master import FutuSecurityMasterLifecycle
 from config.market_holidays import us_calendar_path
 from config.network_settings import endpoint
 from service.market.futu.trading_calendar import FutuTradingCalendar
+from service.market.futu.instrument_code import market_of
 from service.market.futu.opend_lifecycle import FutuOpenDLifecycle, OpenDConnectionState
 from service.market.shared.generation_seed import advance_generation, reserve_generation
 from service.market.futu.session_lifecycle import FutuSessionLifecycleCoordinator
@@ -27,7 +30,7 @@ from service.market.shared.provider_contract import (
     provider_lane_freshness,
     provider_readiness,
 )
-from service.market.shared.rust_live import RustDaemonEventSink, RustEventSink
+from service.market.shared.rust_live import RustEventSink
 import logging
 from service.platform.failure_record import record_failure
 from service.market.futu.clock import utc_now
@@ -58,8 +61,9 @@ def _advance_generation_seed(value: int) -> int:
 class FutuMarketService:
     """Futu source daemon service: OpenD connection, subscriptions and event forwarding.
 
-    Provider callbacks are decoded by ``FutuThinCallbackAdapter`` and forwarded
-    to Market Runtime through ``event_sink``. This service keeps no
+    Provider callbacks are handed to the ingest shards (ingest_shards.py), which
+    decode them with ``FutuThinCallbackAdapter`` and deliver to Market Runtime;
+    given an ``event_sink``, they are decoded here and published to it. This service keeps no
     current-market state and writes no market rows: its only local persistence
     is the control store (watchlist + session lifecycle) and the security-master
     reference file. Market Runtime owns live state and its WAL/checkpoint.
@@ -67,7 +71,8 @@ class FutuMarketService:
 
     source = "futu"
 
-    def __init__(self, db_path: Path | None = None, *, event_sink: RustEventSink | None = None) -> None:
+    def __init__(self, db_path: Path | None = None, *, event_sink: RustEventSink | None = None,
+                 on_ingest_failed: Callable[[str], None] | None = None) -> None:
         layout = process_market_layout()
         self.db_path = Path(db_path or os.environ.get("FUTU_MARKET_DB", str(layout.futu_canonical_root / "futu_market.db")))
         self.security_master_path = Path(os.environ.get("FUTU_SECURITY_MASTER_FILE") or layout.futu_security_master)
@@ -94,12 +99,15 @@ class FutuMarketService:
         # step is reported here, the context is kept.
         self.operation_state: dict[str, dict[str, Any]] = {}
         self._last_callback_at = ""
+        self._last_callback_ns = 0
         # When Market Runtime's US session became unknown here (None: known, or not read yet) -- _note_us_session.
         self._us_session_unknown_since: str | None = None
-        self.event_sink = event_sink or RustDaemonEventSink()
+        self.event_sink = event_sink or FutuIngestShards(
+            load_path=layout.futu_root / "cache" / "ingest_shard_loads.json", on_failed=on_ingest_failed)
         # The OpenD connection the lifecycle runs (opend_lifecycle.py), reported here.
         self._opend = OpenDConnectionState(context_generation=_load_and_advance_persisted_generation_seed())
-        self.thin_callback = FutuThinCallbackAdapter(
+        callback = ShardedFutuCallbackAdapter if isinstance(self.event_sink, FutuIngestShards) else FutuThinCallbackAdapter
+        self.thin_callback = callback(
             self.event_sink,
             generation=lambda: self._opend.context_generation,
             observe=self._observe_callback,
@@ -140,13 +148,15 @@ class FutuMarketService:
         )
         self.trading_calendar = FutuTradingCalendar(self._call, lambda: self._opend.sdk, path=us_calendar_path())
         self.opend_lifecycle = FutuOpenDLifecycle(self, state=self._opend, lock=self._lock, stop=self._stop, wake=self._wake)
+        # Earlier K bars a chart asked for (history_download.py), on their own threads beside the worker cycle.
+        self.kbar_downloads = FutuKBarDownloads(self._call, self._connection)
         self.advance_context_generation = _advance_generation_seed
         self.control_store.initialize_schema()
         self.session_lifecycle = FutuSessionLifecycleCoordinator(self.control_store, event_sink=self.event_sink)
         self.security_master.load()
 
-    def _observe_callback(self, code: str, kind: str) -> None:
-        """An event admitted for ``code``: the lane evidence for readiness/Health records which lanes have called back,
+    def _observe_callback(self, code: str, kind: str, count: int = 1) -> None:
+        """``count`` events admitted for ``code``: the lane evidence for readiness/Health records which lanes have called back,
         when. (The session lifecycle learns of each session from Market Runtime's partition records.)"""
         lane = _LANE_BY_KIND.get(str(kind))
         if not lane:
@@ -156,8 +166,34 @@ class FutuMarketService:
         with self._lock:
             self._lane_last_event_monotonic[key] = time.monotonic()
             self._lane_last_event_at[key] = now_text
-            self._lane_callback_count[key] = self._lane_callback_count.get(key, 0) + 1
+            self._lane_callback_count[key] = self._lane_callback_count.get(key, 0) + count
             self._last_callback_at = now_text
+            self._last_callback_ns = time.time_ns()
+
+    def feed_stopped_ns(self) -> int:
+        """When OpenD's data last came: this process's newest callback, else -- a new process -- the newest event Market
+        Runtime stored of this source. 0: nothing is known to have come."""
+        with self._lock:
+            newest = self._last_callback_ns
+        if newest:
+            return newest
+        evidence = getattr(self.event_sink, "evidence", None)
+        if evidence is None:
+            return 0
+        return max((int(evidence.summary(*window).get("last_ts_ns") or 0) for window in evidence.sessions("futu")), default=0)
+
+    def report_feed_gap(self, from_ns: int, to_ns: int) -> bool:
+        """OpenD delivers again after a time it did not (a restart of this provider, an OpenD that was down or not up
+        yet): told to Market Runtime like any broker outage, which judges it against the trading minutes and marks the
+        gap in every subscribed code. Futu's history is not fetched for it (AGENTS.md 券商歷史資料 API 不接上). False:
+        nothing is subscribed yet."""
+        codes = sorted({code for code, _lane in self.subscription_manager.confirmed_snapshot()})
+        if not codes:
+            return False
+        report = getattr(self.event_sink, "report_outage", None)
+        if callable(report) and 0 < from_ns < to_ns:
+            report([(market_of(code), code) for code in codes], from_ns, to_ns, connection="opend")
+        return True
 
     def reset_lane_activity(self) -> None:
         """A new (or no) quote context: no lane has called back on it yet."""
@@ -214,6 +250,10 @@ class FutuMarketService:
 
     def _call(self, context: Any, method: str, *args: Any, **kwargs: Any) -> Any:
         return self.opend_lifecycle.call(context, method, *args, **kwargs)
+
+    def _connection(self) -> tuple[Any, Any]:
+        with self._lock:
+            return self._opend.context, self._opend.sdk
 
     @staticmethod
     def _canonical_futu_code(code: str) -> str:

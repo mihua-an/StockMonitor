@@ -2,7 +2,7 @@
 //!
 //! The screens get a session's newest trades over the live view; every page behind them is read here, from what A
 //! already owns: its WAL for a session not materialized yet, the historical store for one that is. The API that
-//! used to do this in Python (an index of the WAL built from a scan's output, a whole day's `events.jsonl` parsed on
+//! used to do this in Python (an index of the WAL built from a scan's output, a whole day's events parsed on
 //! the first page) held the GIL of the process answering the screens for seconds at every start.
 //!
 //! The WAL side is an index of every trade-tape record, built in the start's own WAL scan (`wal::scan_indexing_trades`)
@@ -15,7 +15,8 @@
 
 use crate::calendar::{CalKey, Calendar};
 use crate::event::{is_session_partitioned, local_minute_ns, source_for_market, tape_side, wal_sessions, MarketEvent, Payload};
-use crate::replay::{check_committed, read_lines, Partition};
+use crate::partition_events;
+use crate::replay::Partition;
 use crate::state::{Reference, SymbolState, Trade};
 use crate::voided::Voided;
 use crate::volume as vol;
@@ -563,7 +564,8 @@ pub fn partition_end_ns(source: &str, market: &str, trading_date: &str, session:
     crate::event::parse_calendar_date(trading_date)?;
     let (source, market, session) = (source.to_lowercase(), market.to_uppercase(), session.to_uppercase());
     let end_minute = if is_session_partitioned(&source, &market) {
-        let key = CalKey { source: &source, market: &market, session: Some(&session), date: Some(trading_date) };
+        // The latest any contract of the partition trades: an expiring month's ends earlier.
+        let key = CalKey::of_partition(&source, &market, &session, trading_date, false);
         Calendar::bundled().segments(key).iter().filter(|s| s.known_market).map(|s| s.end).max()?
     } else {
         1440
@@ -577,6 +579,12 @@ pub enum Stored {
     /// No committed manifest: the session is not materialized (yet).
     NotMaterialized,
     Failed(String),
+}
+
+impl From<String> for Stored {
+    fn from(reason: String) -> Self {
+        Self::Failed(reason)
+    }
 }
 
 /// Materialized sessions' tapes, parsed once per content: a pager opening a window asks for several pages of the same
@@ -625,34 +633,32 @@ impl MaterializedCache {
     /// The partition's tape from the historical store under `root`, or why there is none.
     pub fn tape(&self, root: &Path, req: &PageRequest) -> Result<Arc<StoredTape>, Stored> {
         let partition = Partition::new(&req.source, &req.market, &req.code, &req.trading_date, &req.session).map_err(Stored::Failed)?;
-        let path = partition.events_path(root);
-        let hash = match crate::replay::committed_hash(&path) {
+        let dir = partition.dir(root);
+        let hash = match crate::replay::committed_hash(&dir) {
             Ok(hash) => hash,
             // No partition, or one still being written (no manifest yet): not materialized.
             Err(reason) if reason.starts_with("NOT_AVAILABLE") || reason.starts_with("NOT_COMMITTED") => return Err(Stored::NotMaterialized),
             Err(reason) => return Err(Stored::Failed(reason)),
         };
-        if let Some(tape) = self.kept.lock().unwrap().iter().find(|(p, h, _)| *p == path && *h == hash).map(|(_, _, tape)| tape.clone()) {
+        if let Some(tape) = self.kept.lock().unwrap().iter().find(|(p, h, _)| *p == dir && *h == hash).map(|(_, _, tape)| tape.clone()) {
             return Ok(tape);
         }
         // Line by line: the partition's hash and count are measured on the way, and only its tape is decoded and held.
-        let failed = |e: String| Stored::Failed(format!("{}: {e}", path.display()));
-        let reader = BufReader::with_capacity(1 << 20, File::open(&path).map_err(|e| failed(e.to_string()))?);
+        let failed = |number: u64, e: &str| Stored::Failed(format!("{} line {number}: {e}", dir.display()));
         let mut events = Vec::new();
-        let (lines, hash) = read_lines(reader, |e| failed(e.to_string()), |number, line| {
-            let head: LineHead = serde_json::from_slice(line).map_err(|e| failed(format!("line {number}: {e}")))?;
+        let committed = partition_events::read(&dir, |number, line| {
+            let head: LineHead = serde_json::from_slice(line).map_err(|e| failed(number, &e.to_string()))?;
             if head.read(&req.market) {
                 events.push(MarketEvent::decode_slice(line.strip_suffix(b"\n").unwrap_or(line))
-                    .map_err(|e| failed(format!("line {number}: {}", e.reason())))?);
+                    .map_err(|e| failed(number, &e.reason()))?);
             }
-            Ok(())
+            Ok::<(), Stored>(())
         })?;
-        let committed = check_committed(&path, lines, hash).map_err(Stored::Failed)?;
         let tape = Arc::new(tape_of(&events));
         drop(events);
         let mut kept = self.kept.lock().unwrap();
-        kept.retain(|(p, _, _)| *p != path);
-        kept.push_back((path, committed.content_hash, tape.clone()));
+        kept.retain(|(p, _, _)| *p != dir);
+        kept.push_back((dir, committed.content_hash, tape.clone()));
         let mut total: usize = kept.iter().map(|(_, _, tape)| tape.bytes()).sum();
         while total > self.limit_bytes && kept.len() > 1 {
             if let Some((_, _, gone)) = kept.pop_front() {
@@ -762,14 +768,20 @@ mod tests {
                    "a cached print's row is the row a page read from the WAL sends");
     }
 
+    fn write_events(dir: &Path, body: &str) {
+        let mut writer = partition_events::Writer::create(dir).unwrap();
+        std::io::Write::write_all(&mut writer, body.as_bytes()).unwrap();
+        writer.finish().unwrap();
+    }
+
     fn materialized(root: &Path, code: &str, lines: &[String]) -> PageRequest {
         let request = PageRequest::parse(&json!({"market": "STK", "code": code, "trading_date": "2026-11-04", "session": "DAY"})).unwrap();
         let partition = Partition::new(&request.source, &request.market, &request.code, &request.trading_date, &request.session).unwrap();
-        let path = partition.events_path(root);
-        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let dir = partition.dir(root);
+        std::fs::create_dir_all(&dir).unwrap();
         let body: String = lines.iter().map(|l| format!("{l}\n")).collect();
-        std::fs::write(&path, &body).unwrap();
-        std::fs::write(path.with_file_name("manifest.json"), json!({"event_count": lines.len(), "content_hash_fnv1a64": crate::replay::fnv1a64(body.as_bytes())}).to_string()).unwrap();
+        write_events(&dir, &body);
+        std::fs::write(dir.join("manifest.json"), json!({"event_count": lines.len(), "content_hash_fnv1a64": crate::replay::fnv1a64(body.as_bytes())}).to_string()).unwrap();
         request
     }
 
@@ -797,7 +809,7 @@ mod tests {
         let line = serde_json::to_string(&event(1, "STK", print(1, json!({})))).unwrap();
         let request = materialized(&root, "X", &[line.clone()]);
         let partition = Partition::new(&request.source, &request.market, &request.code, &request.trading_date, &request.session).unwrap();
-        std::fs::write(partition.events_path(&root), format!("{line}\n{line}\n")).unwrap();
+        write_events(&partition.dir(&root), &format!("{line}\n{line}\n"));
         match MaterializedCache::default().tape(&root, &request) {
             Err(Stored::Failed(reason)) => assert!(reason.contains("CORRUPT"), "{reason}"),
             _ => panic!("a partition that differs from its manifest is refused"),

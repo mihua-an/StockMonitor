@@ -39,9 +39,15 @@ for (const user of ["js/core/components/event_feed_component.js"]) {
 assert.ok(!/paper-ledger-step\b|paper-ledger-amount|paper-ledger-link|paper-ledger-actions/.test(css), "no second stepper or button row");
 assert.match(read("js/features/realtime/components/paper_ledger_component.js"), /<div class="order-ticket-field">[\s\S]*?<div class="order-ticket-stepper">[\s\S]*?data-ledger-step=/);
 
-// 委託紀錄's filters are the settings pill.
+// Every segmented choice is core/settings_ui.js's: it alone draws the buttons and says which one is pressed, and a choice
+// is a group of aria-pressed buttons on every page.
 assert.ok(!/account-orders-chip\b/.test(css));
-assert.match(read("js/features/account/paper_order_history_view.js"), /class="settings-pill\$\{current === id \? " is-active" : ""\}"/);
+const SEGMENTED = "js/core/settings_ui.js";
+assert.match(read(SEGMENTED), /class="settings-seg-btn\$\{value === chosen \? " is-active" : ""\}" type="button" aria-pressed="\$\{value === chosen\}"/);
+for (const file of fs.readdirSync(new URL("../ui/renderer/", import.meta.url), { recursive: true }).map((name) => name.replaceAll("\\", "/"))) {
+  if (/\.js$/.test(file) && file !== SEGMENTED) assert.ok(!/settings-seg(-btn)?[ "$]/.test(read(file).replaceAll('.settings-seg"', "")), `${file} draws no switch of its own`);
+  if (/\.html$/.test(file)) for (const [tag] of read(file).matchAll(/<[^>]*class="settings-seg[ "][^>]*>/g)) assert.match(tag, /role="group" aria-label=/, `${file}: ${tag}`);
+}
 
 // A status badge is settings-badge with a tone, every tone at the same share of its colour.
 assert.ok(!/\.dc-status/.test(css), "no status capsule of the data center's own");

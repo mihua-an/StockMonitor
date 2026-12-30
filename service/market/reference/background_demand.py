@@ -54,8 +54,6 @@ PREFERRED_OWNERS = ("watchlist", "holdings", "paper_holdings")
 FULL_KINDS = ["quote", "trade", "orderbook"]
 # A Shioaji stock has no quote stream: its 明細 (Tick) and 五檔 (BidAsk).
 STOCK_KINDS = ["trade", "orderbook"]
-# Futu product-page instruments never took the order book (FutuCapabilities.watchlist_lanes): quote and ticker only.
-FUTU_WATCHLIST_KINDS = ["quote", "trade"]
 TAIEX = {"source": "shioaji", "market": "IDX", "code": "TAIEX", "kinds": ["quote"]}
 # 台指期 on the dashboard: the continuous near month's Quote.
 TXFR1 = {"source": "shioaji", "market": "FUT", "code": "TXFR1", "kinds": ["quote"]}
@@ -109,7 +107,7 @@ def watchlist_items_of(pages: Iterable[Mapping[str, Any]]) -> list[dict[str, Any
             elif source == "shioaji" and code:
                 item = {"source": "shioaji", "market": "STK", "code": code, "kinds": STOCK_KINDS}
             elif source == "futu" and futu_market(code):
-                item = {"source": "futu", "market": futu_market(code), "code": code, "kinds": FUTU_WATCHLIST_KINDS}
+                item = {"source": "futu", "market": futu_market(code), "code": code, "kinds": FULL_KINDS}
             else:
                 continue
             out.setdefault(_key(item), item)

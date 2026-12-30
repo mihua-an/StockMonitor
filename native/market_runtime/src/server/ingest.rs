@@ -21,7 +21,7 @@ use std::time::Instant;
 use super::{hub::*, session::replan, startup::*};
 
 /// Emit one delta for `key` to every viewer watching the instrument. Must be called with `core` held.
-pub(crate) fn emit_delta(hub: &Hub, core: &mut Core, key: &StateKey, generation: u64, delta_type: &str, channels: &[&str], payload: Value,
+pub(crate) fn emit_delta(hub: &Hub, core: &mut Core, key: &StateKey, generation: u64, delta_type: &str, channels: &[&'static str], payload: Value,
               extra: Map<String, Value>, trace: Option<(u64, u64, u64)>) {
     let seq = {
         let s = core.view_seq.entry(key.clone()).or_insert(0);
@@ -34,19 +34,15 @@ pub(crate) fn emit_delta(hub: &Hub, core: &mut Core, key: &StateKey, generation:
     if watchers.is_empty() {
         return;
     }
-    let mut extra = extra;
-    // `trace.version` is the key A files this delta's send time under (latency::on_sent) and the one the renderer must
-    // echo in latency.report. The delta's own `sequence` is the VIEW's numbering, a different space: reporting it
-    // matched 86% of samples to nothing and the rest to unrelated sends (資料套用延遲 p50 106 s).
-    if let Some((backend_us, a_us, _)) = trace {
-        extra.insert("trace".into(), json!({"version": seq, "backend_received_us": backend_us, "a_received_us": a_us}));
-    }
-    let body = wire::delta(&hub.identity(), key, generation, seq, delta_type, channels, payload, extra);
-    let bytes = Arc::new(serde_json::to_vec(&json!({"type": "view.delta", "payload": body})).unwrap_or_default());
+    let bytes = Arc::new(wire::delta(&hub.identity(), key, generation, delta_type, channels, &payload, &extra));
+    let channels: Arc<[&'static str]> = channels.into();
     for client in watchers {
         send_to(client, Outgoing {
-            kind: OutKind::Delta { key: key.clone(), sequence: seq, replay: None },
+            kind: OutKind::Delta { key: key.clone(), sequence: seq, channels: channels.clone(), replay: None },
             bytes: bytes.clone(),
+            // Its version -- the key A files this delta's send time under (latency::on_sent) and the one the renderer
+            // must echo in latency.report -- is this sequence, never the view's own numbering of the delta: reporting
+            // that matched 86% of samples to nothing and the rest to unrelated sends (資料套用延遲 p50 106 s).
             trace: trace.map(|(b, a, x)| (key.instrument.wire(), seq, b, a, x)),
         }, &hub.counters);
     }
@@ -269,10 +265,10 @@ pub(crate) fn payload_from(kind: &str, data: Value, minute: i32) -> Result<Paylo
             #[derive(Deserialize)]
             struct R { #[serde(default)] limit_up: Option<i64>, #[serde(default)] limit_down: Option<i64>, #[serde(default)] prev_close: Option<i64>,
                        #[serde(default)] prev_volume: Option<f64>, #[serde(default)] reference_price: Option<i64>, #[serde(default)] name: Option<String>,
-                       #[serde(default)] reference_source: Option<String> }
+                       #[serde(default)] reference_source: Option<String>, #[serde(default)] last_trading_day: Option<String> }
             let d: R = serde_json::from_value(data).map_err(bad)?;
             Payload::Reference { limit_up: d.limit_up, limit_down: d.limit_down, prev_close: d.prev_close, prev_volume: d.prev_volume,
-                reference_price: d.reference_price, name: d.name, reference_source: d.reference_source }
+                reference_price: d.reference_price, name: d.name, reference_source: d.reference_source, last_trading_day: d.last_trading_day }
         }
         "source_status" => Payload::SourceStatus {
             state: data.get("state").and_then(Value::as_str).unwrap_or("unknown").to_string(),
@@ -355,6 +351,8 @@ pub(crate) fn ingest_one(hub: &Arc<Hub>, role: &Role, raw: Value) -> Value {
     let a_received = now_ns();
     let time_quality = if env.time_quality.is_empty() { "exchange".to_owned() } else { env.time_quality.clone() };
     let mut answer: Option<Value> = None;
+    // The refusal of a partition of the described day that is over: the event's answer only when no other took it.
+    let mut closed: Option<Value> = None;
     let mut data = env.data.clone();
     let stated = stated_reference(&env.event_type, &mut data);
     for (trading_date, session, minute) in partitions {
@@ -400,6 +398,11 @@ pub(crate) fn ingest_one(hub: &Arc<Hub>, role: &Role, raw: Value) -> Value {
             ingest_event(hub, event, idr, a_received)
         };
         if one["accepted"] != true {
+            // A FUT trading day's NIGHT is sealed while its DAY is still to come: the DAY takes the reference.
+            if env.describes_trading_date.is_some() && one["reason"] == PARTITION_CLOSED {
+                closed = Some(one);
+                continue;
+            }
             return one;
         }
         answer = Some(match answer {
@@ -408,7 +411,7 @@ pub(crate) fn ingest_one(hub: &Arc<Hub>, role: &Role, raw: Value) -> Value {
             _ => one,
         });
     }
-    answer.unwrap_or_else(|| ack(false, Some("NO_PARTITION"), idr, None))
+    answer.or(closed).unwrap_or_else(|| ack(false, Some("NO_PARTITION"), idr, None))
 }
 
 /// The reference a print or a quote states, taken out of its data: a Shioaji print's 昨收 (close - price_chg) and an
@@ -426,14 +429,14 @@ pub(crate) fn stated_reference(kind: &str, data: &mut Value) -> Option<Payload> 
     let reference_price = object.remove("stated_reference_price").and_then(|v| v.as_i64()).filter(|v| *v > 0);
     let reference_source = object.remove("reference_source").and_then(|v| v.as_str().map(str::to_owned));
     (prev_close.is_some() || reference_price.is_some()).then(|| Payload::Reference { limit_up: None, limit_down: None, prev_close,
-        prev_volume: None, reference_price, name: None, reference_source: reference_price.and(reference_source) })
+        prev_volume: None, reference_price, name: None, reference_source: reference_price.and(reference_source), last_trading_day: None })
 }
 
 /// Whether the event's partition already holds every value this reference states (a stated 昨收 / 參考價, or a
 /// provider's reference event: limits, 昨收, 昨量, name): then it is not written again. A provider states its
 /// references again whenever its process starts; only Market Runtime knows the partition already holds them.
 fn partition_holds(hub: &Hub, reference: &MarketEvent) -> bool {
-    let Payload::Reference { limit_up, limit_down, prev_close, prev_volume, reference_price, name, reference_source } = &reference.payload
+    let Payload::Reference { limit_up, limit_down, prev_close, prev_volume, reference_price, name, reference_source, last_trading_day } = &reference.payload
         else { return false };
     let core = lock(&hub.core);
     let Some(state) = core.engine.state(&reference.state_key()) else { return false };
@@ -445,7 +448,12 @@ fn partition_holds(hub: &Hub, reference: &MarketEvent) -> bool {
         && prev_volume.is_none_or(|v| held.prev_volume == Some(v))
         && name.as_ref().is_none_or(|v| held.name.as_ref() == Some(v))
         && reference_source.as_ref().is_none_or(|v| held.reference_source.as_ref() == Some(v))
+        && last_trading_day.as_ref().is_none_or(|v| held.last_trading_day.as_ref() == Some(v))
 }
+
+/// The refusal of an event whose partition its owner sealed; of a reference describing a trading day, whose every
+/// partition is.
+const PARTITION_CLOSED: &str = "PARTITION_CLOSED";
 
 /// A counter of a refusal reason, chosen where the refusal is decided.
 type RefusalCounter = fn(&Counters) -> &std::sync::atomic::AtomicU64;
@@ -456,7 +464,7 @@ type RefusalCounter = fn(&Counters) -> &std::sync::atomic::AtomicU64;
 /// read from the broker carries the time it was read (backend_clock), which names no partition: it states the
 /// trading day it describes (`describes_trading_date`) and is written to every partition of that day by the session
 /// contract -- a shioaji FUT day's NIGHT (opened on the previous trading day) and DAY, a stock or index day's DAY, a
-/// Futu day's FULL. Only such a reference may name a day; any other event that does is refused.
+/// Futu day's FULL -- that is not sealed yet. Only such a reference may name a day; any other event that does is refused.
 fn partitions_of(hub: &Hub, env: &Envelope) -> Result<Vec<(String, &'static str, i32)>, (String, RefusalCounter)> {
     let read_time = env.time_quality == "backend_clock";
     match (&env.describes_trading_date, read_time && env.event_type == "reference") {
@@ -561,7 +569,7 @@ fn ingest_event(hub: &Arc<Hub>, mut event: MarketEvent, idr: (&str, u64, u64), a
             eprintln!("[market_runtime] events of the closed session {}|{}|{}|{} refused (PARTITION_CLOSED)", event.provider,
                 event.market, event.trading_date, event.session);
         }
-        return ack(false, Some("PARTITION_CLOSED"), idr, None);
+        return ack(false, Some(PARTITION_CLOSED), idr, None);
     }
     // Whether it is stored is read under `core`, the lock the background list's storage policy is replaced under
     // (install_background): every event is classified by one applied revision, in the order events are applied and
@@ -786,7 +794,7 @@ fn store_held_references(hub: &Hub, core: &mut Core, next: &mut u64) {
             versions: BTreeMap::new(),
             payload: Payload::Reference { limit_up: reference.limit_up, limit_down: reference.limit_down, prev_close: reference.prev_close,
                 prev_volume: reference.prev_volume, reference_price: reference.reference_price, name: reference.name,
-                reference_source: reference.reference_source },
+                reference_source: reference.reference_source, last_trading_day: reference.last_trading_day },
         };
         if core.storage.classify(&event) != Storage::Durable || core.evidence.is_closed(&event.clock_scope()) {
             continue;
@@ -841,17 +849,17 @@ pub(crate) fn state_frame(state: &SymbolState, entry: Option<&ProjectionEntry>, 
         let trade = wire::applied_trade(state);
         let point = wire::current_point(state, entry);
         Some(if point.is_null() {
-            (state.generation, "trade.frame", &["summary", "trades"][..], json!({"summary": summary, "trade": trade}), extra, trace)
+            (state.generation, "trade.frame", &["summary", "trades"][..], wire::object([("summary", summary), ("trade", trade)]), extra, trace)
         } else {
             (state.generation, "trade.frame", &["summary", "trend", "trades"][..],
-             json!({"summary": summary, "trade": trade, "trend": {"point": point}}), extra, trace)
+             wire::object([("summary", summary), ("trade", trade), ("trend", wire::object([("point", point)]))]), extra, trace)
         })
     } else if changed.quote {
         let point = wire::current_point(state, entry);
         Some(if point.is_null() {
-            (state.generation, "quote.frame", &["summary"][..], json!({"summary": summary}), extra, trace)
+            (state.generation, "quote.frame", &["summary"][..], wire::object([("summary", summary)]), extra, trace)
         } else {
-            (state.generation, "quote.frame", &["summary", "trend"][..], json!({"summary": summary, "trend": {"point": point}}), extra, trace)
+            (state.generation, "quote.frame", &["summary", "trend"][..], wire::object([("summary", summary), ("trend", wire::object([("point", point)]))]), extra, trace)
         })
     } else if changed.book {
         Some((state.generation, "orderbook.latest", &["orderbook"][..], wire::book(&state.book), extra, trace))

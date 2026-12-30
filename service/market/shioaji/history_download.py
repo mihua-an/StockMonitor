@@ -1,7 +1,7 @@
 """Durable Shioaji historical minute-K download, budget and retention manager.
 
-The manager is deliberately daemon-owned.  FastAPI can submit and inspect work,
-but only the daemon's ``api_provider`` is allowed to call ``usage``/``kbars``.
+The manager is deliberately daemon-owned: a chart scrolled to its oldest bar asks it for earlier ones, and only the
+daemon's ``api_provider`` is allowed to call ``usage``/``kbars``.
 All state is persisted in the existing runtime SQLite database so a restart does
 not create a second source of truth.
 
@@ -15,10 +15,8 @@ Four parts, one lock (a segment's claim and the retention's per-file decision mu
 
 from __future__ import annotations
 
-import json
 import math
 import sqlite3
-import tempfile
 import threading
 import time
 import uuid
@@ -30,8 +28,10 @@ from typing import Any, Callable
 import pandas as pd
 
 from config.market_holidays import tw_is_trading_day
+from service.market.history.kbar_import import import_into_kbar_store, kbar_root
 from service.market.history.technical_history import TechnicalHistoryReader, valid_code
 from service.market.shared.session_identity_contract import iso_trading_date
+from service.market.shared.wal_retention import TAIPEI, session_end
 from service.market.storage.market_storage_layout import process_market_layout
 import logging
 from service.platform.failure_record import record_failure
@@ -39,8 +39,6 @@ from service.platform.failure_record import record_failure
 _failure_log = logging.getLogger(__name__)
 
 MAX_KBARS_DAYS = 30
-# One product's downloaded segment (at most MAX_KBARS_DAYS of minutes) into its K-bar file.
-KBAR_IMPORT_TIMEOUT_SECONDS = 120
 ESTIMATE_MODEL_VERSION = "shioaji-kbars-by-day-v1"
 AGGREGATION_VERSION = "minute-to-daily-v1"
 # Before any download was observed: an upper bound of one calendar day of 1-minute bars (about 270 rows of 7 numbers).
@@ -58,7 +56,7 @@ WAITING_ESTIMATE = "WAITING_ESTIMATE"
 WAITING_USAGE = "WAITING_USAGE"
 WAITING_BUDGET = "WAITING_BUDGET"
 # A job drain stops at a final state or a wait.
-_DRAIN_STOPS = frozenset({"COMPLETED", "FAILED", "CANCELLED", "PAUSED", WAITING_BUDGET, WAITING_ESTIMATE, WAITING_USAGE})
+_DRAIN_STOPS = frozenset({"COMPLETED", "FAILED", "CANCELLED", WAITING_BUDGET, WAITING_ESTIMATE, WAITING_USAGE})
 _TAIPEI = timezone(timedelta(hours=8))
 
 
@@ -126,9 +124,8 @@ def product_code(code: Any) -> str:
 
 
 def technical_history_job(code: str, before: str, *, trading_days: int = 20) -> dict[str, Any]:
-    """The download job that fetches up to `trading_days` trading days before `before` for 技術分析: the payload of the
-    job 資料中心's download creates (quota reservation, retention), so its bars reach the chart through the store the
-    chart already reads. One broker request covers less than MAX_KBARS_DAYS calendar days."""
+    """The download job that fetches up to `trading_days` trading days before `before` for 技術分析 (quota
+    reservation, retention): its bars reach the chart through the store the chart already reads. One broker request covers less than MAX_KBARS_DAYS calendar days."""
     end = _date(before) - timedelta(days=1)
     days = [day for day in (end - timedelta(days=back) for back in range(MAX_KBARS_DAYS))
             if tw_is_trading_day(day)][:max(1, int(trading_days))]
@@ -265,11 +262,6 @@ class KBarJobStore:
             result["segments"] = [dict(row) for row in conn.execute("SELECT * FROM kbar_download_segments WHERE job_id=? ORDER BY start_date", (str(job_id),))]
             return result
 
-    def list_jobs(self, limit: int = 50) -> list[dict[str, Any]]:
-        with self.connect() as conn:
-            ids = [str(row[0]) for row in conn.execute("SELECT job_id FROM kbar_download_jobs ORDER BY updated_at DESC LIMIT ?", (max(1, min(500, int(limit))),))]
-        return [self.job(job_id) for job_id in ids]
-
     def inflight_reserved_bytes(self, conn: sqlite3.Connection | None = None) -> int:
         """What segments downloading now have reserved of the quota."""
         if conn is None:
@@ -290,14 +282,6 @@ class KBarJobStore:
             return
         with self.connect() as conn:
             conn.execute("UPDATE kbar_download_segments SET " + ",".join(f"{key}=?" for key in allowed) + " WHERE segment_id=?", (*allowed.values(), segment_id))
-
-    def reset_segments(self, job_id: str) -> None:
-        with self.connect() as conn:
-            conn.execute("UPDATE kbar_download_segments SET state='PENDING',last_error='',reserved_bytes=0 WHERE job_id=? AND state IN ('FAILED','WAITING_BUDGET','WAITING_ESTIMATE')", (job_id,))
-
-    def cancel_segments(self, job_id: str) -> None:
-        with self.connect() as conn:
-            conn.execute("UPDATE kbar_download_segments SET state='CANCELLED',reserved_bytes=0,last_error='CANCELLED_BY_USER' WHERE job_id=? AND state NOT IN ('COMPLETED','CANCELLED')", (job_id,))
 
     def auto_resume_waiting(self) -> list[tuple[str, str]]:
         """(job_id, state) of every auto-resume job waiting for the quota (too little, or unreadable)."""
@@ -492,9 +476,7 @@ class DownloadedBars:
         self.validate(value)
         days = [{"date": day, "minutes": self.minute_rows(group)}
                 for day, group in value.groupby(value["datetime"].dt.strftime("%Y-%m-%d"), sort=True)]
-        answer = self._runner(self.root, {"source": "shioaji", "market": "STK", "session": "DAY", "code": code, "days": days})
-        if answer.get("ok") is not True:
-            raise RuntimeError(f"KBAR_IMPORT_FAILED: {answer.get('error')}")
+        self._runner(self.root, {"source": "shioaji", "market": "STK", "session": "DAY", "code": code, "days": days})
 
     @staticmethod
     def validate(frame: pd.DataFrame) -> None:
@@ -522,24 +504,6 @@ class DownloadedBars:
                 in zip(minutes, day["open"], day["high"], day["low"], day["close"], day["volume"])]
 
 
-def import_into_kbar_store(kbar_root: Path, payload: dict[str, Any]) -> dict[str, Any]:
-    """The Rust B run that writes `payload` under the store's own lock, retention and fold (kbar_store.rs)."""
-    from config.config_revisions import config_root
-    from service.platform.native_binaries import run_job
-
-    with tempfile.TemporaryDirectory(prefix="kbar-import-") as folder:
-        source = Path(folder) / "days.json"
-        source.write_text(json.dumps(payload), encoding="utf-8")
-        return run_job(["--import-kbars", "--kbar-dir", str(kbar_root), "--retention-config-root", str(config_root()),
-                        "--input", str(source)], KBAR_IMPORT_TIMEOUT_SECONDS)
-
-
-def _kbar_root() -> Path:
-    from service.platform.model_storage_layout import process_kbar_root
-
-    return process_kbar_root()
-
-
 class KBarDownloadManager:
     """Plans and runs K-bar download jobs: reserves each segment against the quota, downloads it, and waits when it
     cannot. The jobs, the quota and the minute files are its parts (``jobs``, ``usage``, ``minutes``)."""
@@ -550,7 +514,7 @@ class KBarDownloadManager:
         repository: Any,
         *,
         db_path: str | Path | None = None,
-        kbar_root: Callable[[], Path] = _kbar_root,
+        kbar_root: Callable[[], Path] = kbar_root,
         import_runner: Callable[[Path, dict[str, Any]], dict[str, Any]] = import_into_kbar_store,
         clock: Callable[[], datetime] = _now,
         usage_ttl_seconds: int = 120,
@@ -583,16 +547,29 @@ class KBarDownloadManager:
     def job(self, job_id: str) -> dict[str, Any]:
         return self.jobs.job(job_id)
 
-    def list_jobs(self, limit: int = 50) -> list[dict[str, Any]]:
-        return self.jobs.list_jobs(limit)
-
     # -- planning --------------------------------------------------------------------------------------------------
 
     def _missing_dates(self, code: str, start: date, end: date) -> list[str]:
-        """The trading days of the range the K-bar store does not hold."""
+        """The trading days of the range the K-bar store does not hold, up to the last one that has closed: the broker
+        answers a day still trading with the bars so far, the store never replaces a day it holds, and that day would
+        stay half. Today is drawn from the live stream."""
         held = self.bars.held_dates(code)
+        now = self._now()
+        today = now.date()
+        if end >= today and not self._day_closed(today, now):
+            end = today - timedelta(days=1)
         days = (day.date() for day in pd.date_range(start, end, freq="D"))
         return [day.isoformat() for day in days if tw_is_trading_day(day) and day.isoformat() not in held]
+
+    @staticmethod
+    def _now() -> datetime:
+        return datetime.now(TAIPEI)
+
+    @staticmethod
+    def _day_closed(day: date, now: datetime) -> bool:
+        """Whether the stock day session of `day` is over, its after-hours match included (when its owner seals it)."""
+        closes_at = session_end("shioaji", "STK", day.isoformat(), "DAY")
+        return closes_at is not None and now >= closes_at
 
     @staticmethod
     def _segments(code: str, missing: list[str]) -> list[dict[str, Any]]:
@@ -691,7 +668,7 @@ class KBarDownloadManager:
         job = self.job(job_id)
         if not job:
             return {"ok": False, "error": "job_not_found"}
-        if job.get("state") in {"PAUSED", "CANCELLED", "COMPLETED"}:
+        if job.get("state") == "COMPLETED":
             return job
         segment = next((row for row in job.get("segments", []) if row.get("state") == "PENDING"), None)
         if segment is None:
@@ -792,6 +769,29 @@ class KBarDownloadManager:
             with self._lock:
                 self._planning.discard(code)
 
+    def day_bars(self, code: str, dates: list[str]) -> dict[str, Any]:
+        """The whole 1-minute bars of a few single days, answered and stored nowhere here (service/account/
+        trade_day_bars.py keeps a traded day's). A day the broker has nothing of comes back empty."""
+        code = product_code(code)
+        days = sorted({_date(value) for value in dates})
+        usage = self.usage.refresh(force=True)
+        if not usage.get("known"):
+            raise RuntimeError(str(usage.get("error") or "USAGE_UNAVAILABLE"))
+        per_day, _samples, _confidence = self.usage.estimate_model()
+        left = int(usage["remaining_bytes"]) - self.jobs.inflight_reserved_bytes()
+        answer: list[dict[str, Any]] = []
+        for day in days:
+            if self._shutdown:
+                raise RuntimeError("shutdown_in_progress")
+            left -= math.ceil(per_day)
+            if left < 0:
+                return {"ok": True, "state": "QUOTA_FULL", "code": code, "days": answer}
+            frame = self.repository.fetch_broker_kbars_for_download(code, day.isoformat(), day.isoformat())
+            if not frame.empty:
+                self.bars.validate(frame)
+            answer.append({"date": day.isoformat(), "minutes": self.bars.minute_rows(frame) if not frame.empty else []})
+        return {"ok": True, "state": "DONE", "code": code, "days": answer}
+
     def _run_older(self, code: str, before: str, job_id: str) -> None:
         try:
             result = self._drain(job_id, max_segments=1000)
@@ -825,26 +825,10 @@ class KBarDownloadManager:
             return {**answer, "state": "QUOTA_FULL"}
         return {**answer, "state": "FAILED", "error": str(job.get("last_error") or state)}
 
-    def set_action(self, job_id: str, action: str) -> dict[str, Any]:
-        action = str(action or "").lower()
-        if action == "pause":
-            self.jobs.set_job_state(job_id, "PAUSED")
-        elif action in {"resume", "retry"}:
-            self.jobs.reset_segments(job_id)
-            self.jobs.set_job_state(job_id, "READY")
-        elif action == "cancel":
-            self.jobs.cancel_segments(job_id)
-            self.jobs.set_job_state(job_id, "CANCELLED")
-        elif action == "run":
-            return self.run_job(job_id)
-        else:
-            raise ValueError("invalid action")
-        return self.job(job_id)
-
     def plan_auto_downloads(self, *, today: date) -> dict[str, Any]:
         """Entry point of the automatic download -- deliberately not implemented yet.
 
-        Decided scope: every download feature stays; an automatic download is only ever for a stock the actual
+        Decided scope: an automatic download is only ever for a stock the actual
         account has traded, never for any other. Left open by the user until it is built: when it runs (after the
         14:40 STK seal), which dates, how much of the daily quota it may take (through ``_reserve`` like every job)
         and how the daemon reads the traded stocks (read-only; the account data is never changed). The daily

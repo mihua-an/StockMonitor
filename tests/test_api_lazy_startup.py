@@ -76,7 +76,7 @@ def test_a_failed_build_is_a_state_retried_after_a_backoff(monkeypatch):
     clock[0] += 1.5
     assert deferred.resolve() == "ok" and len(attempts) == 2
     assert components.states()["flaky"]["state"] == "READY" and components.failed() == []
-    assert isinstance(Deferred("x", lambda: 1).status(), dict)
+    assert isinstance(Deferred("x", lambda: 1).build_state(), dict)
 
 
 def test_shutdown_ends_a_build_recovery_that_never_succeeded(monkeypatch):

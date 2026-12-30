@@ -70,12 +70,11 @@ def test_the_next_run_removes_the_staging_of_an_ended_job_and_keeps_a_live_one(t
     (out / "shards" / "2026-10-27" / f"abc.tmp-{dead}").mkdir(parents=True)
     (out / "shards" / "2026-10-27" / f"abc.tmp-{dead}" / "samples.jsonl").write_text("x")
     (out / f"ods-1.tmp-{dead}").mkdir()
-    (out / f".samples-{dead}-1234abcd.parquet.tmp").write_bytes(b"x")
-    keep = [out / "shards" / "2026-10-27" / f"def.tmp-{live}", out / f".samples-{live}-5678abcd.parquet.tmp"]
-    keep[0].mkdir()
-    keep[1].write_bytes(b"x")
+    keep = [out / "shards" / "2026-10-27" / f"def.tmp-{live}", out / f"ods-2.tmp-{live}"]
+    for path in keep:
+        path.mkdir()
     removed = OnlineDatasetBuilder(tmp_path, out, exporter=object()).discard_dead_staging()
-    assert len(removed) == 3
+    assert len(removed) == 2
     assert [p.name for p in out.rglob(f"*{dead}*")] == []
     assert all(p.exists() for p in keep)
 

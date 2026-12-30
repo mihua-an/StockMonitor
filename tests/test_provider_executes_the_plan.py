@@ -383,7 +383,7 @@ def test_the_product_pages_are_the_watchlist_owner(tmp_path, monkeypatch):
     items = ConfigRevisionStore(tmp_path / "config", "background").active()["values"]["items"]
     by_code = {i["code"]: i for i in items}
     assert by_code["2330"]["owners"] == ["watchlist"] and by_code["2330"]["kinds"] == ["trade", "orderbook"], "a stock has no quote stream"
-    assert by_code["US.AAPL"]["kinds"] == ["quote", "trade"], "Futu page instruments never took the order book"
+    assert by_code["US.AAPL"]["kinds"] == ["quote", "trade", "orderbook"], "a Futu product is subscribed whole"
     assert by_code["TAIEX"]["owners"] == ["market_context"]
 
 

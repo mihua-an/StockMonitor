@@ -107,32 +107,8 @@
   color: var(--slate-400);
 }
 
-/* The running step's own share, under its words. */
-.job-step-bar {
-  height: 3px;
-  margin: 6px 12px 0 0;
-  border-radius: 2px;
-  background: var(--slate-800);
-  overflow: hidden;
-}
-
 .job-step:last-child .job-step-v {
   padding: 0 0 0 12px;
-}
-
-.job-step:last-child .job-step-bar {
-  margin: 6px 0 0 12px;
-}
-
-.job-step:not(.now) .job-step-bar {
-  display: none;
-}
-
-.job-step-bar i {
-  display: block;
-  height: 100%;
-  background: var(--blue-400);
-  transition: width 0.4s;
 }
 
 .job-progress {
@@ -150,8 +126,8 @@
   overflow: hidden;
 }
 
-/* The app's one progress bar (a job's progress and its log phases, 模型中心's feature weights, 分析重建, 儲存空間's
-   move); the fill's colour and motion are the i's own class (.job-bar-fill for progress). */
+/* The app's one progress bar (a job's progress, its running step and its log phases, 模型中心's AUC and feature weights,
+   分析重建, 儲存空間's move); a place of its own sets its height and margins, the fill's colour and motion are the i's own class (.job-bar-fill for progress). */
 .job-bar i {
   display: block;
   height: 100%;
@@ -163,13 +139,27 @@
   transition: width 0.4s;
 }
 
+/* The running step's own share, under its words. */
+.job-step-bar {
+  height: 3px;
+  margin: 6px 12px 0 0;
+}
+
+.job-step:last-child .job-step-bar {
+  margin: 6px 0 0 12px;
+}
+
+.job-step:not(.now) .job-step-bar {
+  display: none;
+}
+
 /* The figures: settings-item rows, its name on the left and its value at the end. */
 .job-stats[hidden] {
   display: none;
 }
 
-/* The line above each figure, the first too (settings.css draws it between rows only); it starts after the inset. */
-.job-stats > div::before {
+/* The first figure has the line above it too (settings.css draws the ones between rows). */
+.job-stats > div:first-child::before {
   content: "";
   position: absolute;
   top: 0;

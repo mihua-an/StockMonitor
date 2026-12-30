@@ -56,7 +56,10 @@ def test_an_event_dated_to_a_day_without_a_session_is_refused_before_admission()
 
     assert is_business_session("shioaji", "STK", "DAY", "2026-10-05") is True
     assert is_business_session("shioaji", "STK", "DAY", "2026-10-03") is False, "Saturday"
-    assert is_business_session("shioaji", "FUT", "NIGHT", "2026-10-03") is True, "a night session is dated by its open"
+    assert is_business_session("shioaji", "FUT", "NIGHT", "2026-10-02") is True, "Friday's night runs into Saturday, dated by its open"
+    assert is_business_session("shioaji", "FUT", "NIGHT", "2026-10-03") is False, "no night opens on a Saturday"
+    assert is_business_session("shioaji", "FUT", "NIGHT", "2026-12-24") is True, "the evening before a holiday"
+    assert is_business_session("shioaji", "FUT", "NIGHT", "2026-12-25") is False, "the holiday's own evening"
     assert is_business_session("futu", "US", "FULL", "2026-10-03") is True, "no venue calendar: not judged"
 
 

@@ -6,7 +6,6 @@ writer -> security_master_feed (provider SSE) -> SecurityMasterWatch (app_api) -
 from __future__ import annotations
 
 import asyncio
-import os
 import threading
 import time
 from pathlib import Path
@@ -14,16 +13,7 @@ from types import SimpleNamespace
 
 import pytest
 
-HEADER = "code,name,market,type,source,updated_at\n"
-
-
-def _write(path: Path, rows: str, stamp: str = "2026-10-20 08:05:04", *, before_catalog: bool = False) -> None:
-    path.write_text(HEADER + "".join(f"{row},{stamp}\n" for row in rows.splitlines()), encoding="utf-8")
-    # An initial master is an hour older than the catalog built from it, however long the build takes; a later write
-    # keeps its real time: newer than the catalog built before it, older than one rebuilt from it.
-    if before_catalog:
-        moment = time.time() - 3600
-        os.utime(path, (moment, moment))
+from tests.support.product_catalog import catalog_of, write_master
 
 
 def _rebuild_events(monkeypatch):
@@ -34,27 +24,15 @@ def _rebuild_events(monkeypatch):
     return lambda: [e for e in emitted if e.get("mechanism_id") == "reference.catalog_rebuild"]
 
 
-def _catalog(tmp_path: Path):
-    from service.market.projection.product_catalog_service import ProductCatalogService
-
-    shioaji, futu = tmp_path / "shioaji.csv", tmp_path / "futu.csv"
-    _write(shioaji, "2330,台積電,tse,stock,shioaji", before_catalog=True)
-    _write(futu, "US.AAPL,Apple,us,stock,futu", before_catalog=True)
-    catalog_file = tmp_path / "catalog.parquet"
-    service = ProductCatalogService(catalog_file, shioaji_master_file=shioaji, futu_master_file=futu)
-    assert service.ensure_current()["rebuilt"] is True
-    return service, shioaji, futu, catalog_file
-
-
 def test_a_written_master_rebuilds_the_catalog_as_the_normal_update_not_a_remediation(tmp_path: Path, monkeypatch) -> None:
     pytest.importorskip("pyarrow")
-    service, shioaji, _futu, catalog_file = _catalog(tmp_path)
+    service, shioaji, _futu, catalog_file = catalog_of(tmp_path)
     rebuilds = _rebuild_events(monkeypatch)
     published = []
     service.feed.publish = published.append
     before = service.revision()
 
-    _write(shioaji, "2330,台積電,tse,stock,shioaji\n2454,聯發科,tse,stock,shioaji")   # the 08:05 relogin's new contracts
+    write_master(shioaji, "2330,台積電,tse,stock,shioaji\n2454,聯發科,tse,stock,shioaji")   # the 08:05 relogin's new contracts
     result = service.source_written({"source": "shioaji", "revision": "x"})
     assert result["rebuilt"] is True and result["count"] == 3
     assert rebuilds() == [], "the daily update is not a remediation"
@@ -77,12 +55,12 @@ def test_a_written_master_rebuilds_the_catalog_as_the_normal_update_not_a_remedi
 
 def test_a_write_with_the_same_products_rewrites_and_tells_nothing(tmp_path: Path, monkeypatch) -> None:
     pytest.importorskip("pyarrow")
-    service, shioaji, _futu, catalog_file = _catalog(tmp_path)
+    service, shioaji, _futu, catalog_file = catalog_of(tmp_path)
     rebuilds = _rebuild_events(monkeypatch)
     published = []
     service.feed.publish = published.append
     before = catalog_file.read_bytes()
-    _write(shioaji, "2330,台積電,tse,stock,shioaji", stamp="2026-10-21 08:05:03")
+    write_master(shioaji, "2330,台積電,tse,stock,shioaji", stamp="2026-10-21 08:05:03")
     result = service.source_written({"source": "shioaji"})
     assert result["ok"] is True and result["rebuilt"] is False and result["unchanged"] is True
     assert catalog_file.read_bytes() == before and published == [] and rebuilds() == []
@@ -92,8 +70,8 @@ def test_a_master_written_while_nothing_listened_is_found_and_recorded_at_start(
     pytest.importorskip("pyarrow")
     from service.market.projection.product_catalog_service import ProductCatalogService
 
-    _service, shioaji, futu, catalog_file = _catalog(tmp_path)
-    _write(shioaji, "2330,台積電,tse,stock,shioaji\n2454,聯發科,tse,stock,shioaji")   # while the App was closed
+    _service, shioaji, futu, catalog_file = catalog_of(tmp_path)
+    write_master(shioaji, "2330,台積電,tse,stock,shioaji\n2454,聯發科,tse,stock,shioaji")   # while the App was closed
     rebuilds = _rebuild_events(monkeypatch)
     restarted = ProductCatalogService(catalog_file, shioaji_master_file=shioaji, futu_master_file=futu)
     assert restarted.ensure_current()["rebuilt"] is True
@@ -104,11 +82,11 @@ def test_a_failed_rebuild_after_a_write_is_recorded_and_stated(tmp_path: Path, m
     pytest.importorskip("pyarrow")
     from service.market.projection import product_catalog_service as module
 
-    service, shioaji, _futu, _catalog_file = _catalog(tmp_path)
+    service, shioaji, _futu, _catalog_file = catalog_of(tmp_path)
     failures = []
     monkeypatch.setattr(module, "record_failure", lambda log, what, exc: failures.append((what, str(exc))))
     monkeypatch.setattr(module, "write_frame", lambda *a, **k: (_ for _ in ()).throw(OSError("disk full")))
-    _write(shioaji, "2330,台積電,tse,stock,shioaji\n2454,聯發科,tse,stock,shioaji")
+    write_master(shioaji, "2330,台積電,tse,stock,shioaji\n2454,聯發科,tse,stock,shioaji")
     result = service.source_written({"source": "shioaji"})
     assert result["ok"] is False and "disk full" in result["error"] and service.status()["state"] == "DEGRADED"
     assert failures and "shioaji security master" in failures[0][0]
@@ -116,10 +94,10 @@ def test_a_failed_rebuild_after_a_write_is_recorded_and_stated(tmp_path: Path, m
 
 def test_reads_never_rederive_staleness(tmp_path: Path, monkeypatch) -> None:
     pytest.importorskip("pyarrow")
-    service, shioaji, _futu, _catalog_file = _catalog(tmp_path)
+    service, shioaji, _futu, _catalog_file = catalog_of(tmp_path)
     monkeypatch.setattr(service, "ensure_current", lambda **kw: pytest.fail("a read checked the masters"))
     monkeypatch.setattr(service, "rebuild", lambda: pytest.fail("a read rebuilt the catalog"))
-    _write(shioaji, "2330,台積電,tse,stock,shioaji\n2454,聯發科,tse,stock,shioaji")
+    write_master(shioaji, "2330,台積電,tse,stock,shioaji\n2454,聯發科,tse,stock,shioaji")
     assert [row["code"] for row in service.search("shioaji", "")] == ["2330"]
     assert len(service.rows()) == 2
 
@@ -348,7 +326,7 @@ def test_join_waits_for_the_reader_and_closes_the_session(monkeypatch) -> None:
     assert watch.join(5) is True and session.closed
 
 
-def test_a_revision_that_cannot_be_read_never_fails_the_committed_write(tmp_path: Path, monkeypatch) -> None:
+def test_a_revision_that_cannot_be_read_never_fails_the_committedwrite_master(tmp_path: Path, monkeypatch) -> None:
     from service.market.reference import security_master_feed
 
     master = tmp_path / "security_master.csv"
@@ -370,7 +348,7 @@ def test_a_revision_that_cannot_be_read_never_fails_the_committed_write(tmp_path
     assert notice["notified"] is False and "feed broken" in notice["error"]
 
 
-def test_the_shioaji_writer_reports_a_failed_notice_without_failing_the_write(tmp_path: Path, monkeypatch) -> None:
+def test_the_shioaji_writer_reports_a_failed_notice_without_failing_thewrite_master(tmp_path: Path, monkeypatch) -> None:
     from service.market.reference import security_master_feed
     from service.market.reference.security_master_service import SecurityMasterService
 

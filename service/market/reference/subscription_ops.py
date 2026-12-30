@@ -104,7 +104,7 @@ def _entry(prefs: dict[str, Any], key: tuple[str, str, str], current_kinds: Mapp
         return prefs["instruments"][-1]
     kinds = current_kinds.get(key)
     if kinds is None:
-        kinds = bd.STOCK_KINDS if key[0] == "shioaji" else bd.FUTU_WATCHLIST_KINDS
+        kinds = bd.STOCK_KINDS if key[0] == "shioaji" else bd.FULL_KINDS
     entry = {"source": key[0], "market": key[1], "code": key[2], "trade": "trade" in kinds, "orderbook": "orderbook" in kinds}
     if key[:2] == ("shioaji", "STK"):
         entry["futures"] = {"on": False, "trade": True, "orderbook": True, "months": []}
@@ -280,8 +280,7 @@ def instrument_rows(pages: list[dict[str, Any]], prefs: Mapping[str, Any], items
         if entry is not None:
             r["trade"], r["orderbook"] = bool(entry["trade"]), bool(entry["orderbook"])
         else:
-            r["trade"] = True
-            r["orderbook"] = key[0] == "shioaji" or bool({"holdings", "paper_holdings"} & set(r["owners"]))
+            r["trade"] = r["orderbook"] = True
         r["name"] = names(key[0], key[2])
         if key[:2] == ("shioaji", "FUT"):
             # An index future: the product is its months; 明細／五檔 above are those of every month subscribed.

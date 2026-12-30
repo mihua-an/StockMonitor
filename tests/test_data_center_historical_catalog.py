@@ -15,7 +15,7 @@ def write_index(root, market, date, partitions):
     """A date's index as Rust B writes it (native/market_runtime/src/historical_totals.rs)."""
     date_dir = root / "source=shioaji" / f"market={market}" / f"trading_date={date}"
     date_dir.mkdir(parents=True, exist_ok=True)
-    doc = {"schema": "historical-date-totals-v3", "trading_date": date, "partitions": [
+    doc = {"schema": "historical-date-totals-v4", "trading_date": date, "partitions": [
         {"session": "DAY", "stamp_ns": 1, "events": sum(p["lanes"].values()), "events_bytes": 0, "bytes": 0, **p} for p in partitions]}
     (date_dir / "totals.json").write_text(json.dumps(doc), encoding="utf-8")
     return date_dir
@@ -25,7 +25,7 @@ def catalog(root):
     return HistoricalEvidenceCatalog(SimpleNamespace(root=root, source="shioaji"))
 
 
-STOCK = {"code": "3481", "lanes": {"trade": 3, "orderbook": 5, "source_status": 1}, "events_bytes": 4096}
+STOCK = {"code": "3481", "lanes": {"trade": 3, "orderbook": 5, "source_status": 1}, "events_bytes": 80_000, "bytes": 4096}
 
 
 def test_historical_dates_are_listed_with_their_streams(tmp_path):
@@ -37,12 +37,13 @@ def test_historical_dates_are_listed_with_their_streams(tmp_path):
     rows = {row["kind"]: row for row in service.metadata.raw_part_identities(trading_date=DATE)}
     assert (rows["tick"]["logical_code"], rows["tick"]["row_count"], rows["bidask"]["row_count"]) == ("3481", 3, 5)
     assert set(rows["tick"]) == {"source", "market", "logical_code", "actual_contract", "trading_date", "session",
-                                 "kind", "row_count", "part_count", "partition_bytes", "completeness"}
+                                 "kind", "row_count", "part_count", "partition_bytes", "completeness", "generated_at"}
 
 
 def test_each_day_reports_its_records_by_kind_and_its_size_on_disk(tmp_path):
     """每日資料總覽 judges a day by 筆數 and 空間 (user 10-13): records per kind and bytes, per market and in all.
-    A historical partition's size covers all its lanes, so it is counted once, not once per lane."""
+    A historical partition's size covers all its lanes, so it is counted once, not once per lane -- and it is what the
+    partition takes on disk, its events packed."""
     write_index(tmp_path, "STK", DATE, [STOCK])
     by_date = {item["date"]: item["storage"] for item in DataCenterService(catalog(tmp_path)).dates()["items"]}
     assert by_date[DATE]["ALL"] == {"products": 1, "rows": {"tick": 3, "bidask": 5}, "industry_index_rows": 0, "bytes": 4096}
@@ -76,7 +77,7 @@ def test_the_date_list_reads_one_index_per_market_and_date_and_no_manifest(tmp_p
     from service.platform import historical_totals
 
     for date in ("2026-09-29", DATE):
-        date_dir = write_index(tmp_path, "STK", date, [STOCK, {"code": "2330", "lanes": {"trade": 2}, "events_bytes": 10}])
+        date_dir = write_index(tmp_path, "STK", date, [STOCK, {"code": "2330", "lanes": {"trade": 2}, "bytes": 10}])
         for code in ("3481", "2330"):
             # What a manifest would say is not what the index says: only the index is read.
             (date_dir / "session=DAY" / code).mkdir(parents=True)
@@ -102,13 +103,13 @@ def test_an_unreadable_index_leaves_its_date_out_and_is_recorded(tmp_path, monke
     monkeypatch.setattr(historical_catalog, "record_failure", lambda _log, what, exc: recorded.append((what, str(exc))))
     items = DataCenterService(catalog(tmp_path)).dates()["items"]
     assert [item["date"] for item in items] == [DATE]
-    assert len(recorded) == 1 and "2026-09-29" in recorded[0][0] and "historical-date-totals-v3" in recorded[0][1]
+    assert len(recorded) == 1 and "2026-09-29" in recorded[0][0] and "historical-date-totals-v4" in recorded[0][1]
 
 
 def test_an_index_day_filled_from_history_is_listed_by_its_minute_bars(tmp_path):
     """decisions.md 指數整天沒有分區的日子: the fill holds only price bars and a Reference; the date still lists the
     index with its partition's size and completeness (a reference or status event is no market data)."""
-    write_index(tmp_path, "IDX", DATE, [{"code": "TAIEX", "lanes": {"minute_bar": 267, "reference": 1}, "events_bytes": 900,
+    write_index(tmp_path, "IDX", DATE, [{"code": "TAIEX", "lanes": {"minute_bar": 267, "reference": 1}, "bytes": 900,
                                          "completeness": "repaired"}])
     rows = catalog(tmp_path).raw_part_identities(trading_date=DATE)
     assert [(r["kind"], r["row_count"], r["partition_bytes"], r["completeness"]) for r in rows] == [("minute_bar", 267, 900, "repaired")]

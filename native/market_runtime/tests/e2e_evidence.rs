@@ -157,6 +157,41 @@ fn a_closed_session_takes_no_event_after_its_record_is_pruned_and_market_runtime
 }
 
 #[test]
+fn a_reference_of_a_futures_day_whose_night_is_over_is_written_to_its_day_session() {
+    // Stated after the night's seal (a restart or a new subscription before the day session): refused by the night, it
+    // was never written to the day either, and its provider stated it again every minute.
+    let (d, _root) = start("evidence-described-day");
+    let mut p = d.client(SHIOAJI);
+    command(&mut p, "ingest.hello", json!({"instance": "p1"}));
+    let reference = |seq: u64, last_day: &str| json!({"schema": "market-event-v2", "source": "shioaji", "market": "FUT",
+        "code": "TXF202701", "generation": 1, "sequence": seq, "event_type": "reference", "exchange_ts_ns": TAIPEI_0930_NS,
+        "arrival_ns": TAIPEI_0930_NS as u64, "time_quality": "backend_clock", "describes_trading_date": "2026-09-29",
+        "data": {"last_trading_day": last_day}});
+    let mut b = d.client(ANALYSIS);
+    b.send(json!({"type": "durable.subscribe", "payload": {"after_sequence": 0}}));
+    b.await_type("durable.subscribed");
+    assert_eq!(ingest(&mut p, reference(1, "2027-01-19"))["accepted"], true, "both sessions open");
+    // 2026-09-29's night opened on 09-24 (09-25 and 09-28 closed).
+    let night = json!({"market": "FUT", "trading_date": "2026-09-24", "session": "NIGHT"});
+    assert_eq!(command(&mut p, "evidence.seal", night)["ok"], true);
+    let stated = ingest(&mut p, reference(2, "2027-01-20"));
+    assert_eq!(stated["accepted"], true, "{stated}");
+    let written = |seen: &[Value]| -> Vec<(String, String)> {
+        seen.iter().filter(|m| m["type"] == "durable.batch").flat_map(|m| m["payload"]["events"].as_array().cloned().unwrap_or_default())
+            .filter(|e| e["payload"]["last_trading_day"] == "2027-01-20")
+            .map(|e| (e["trading_date"].as_str().unwrap().to_owned(), e["session"].as_str().unwrap().to_owned())).collect()
+    };
+    let seen = b.until(|seen| !written(seen).is_empty());
+    assert_eq!(written(&seen), vec![("2026-09-29".to_owned(), "DAY".to_owned())]);
+    // The day session over too: nothing of the day takes it.
+    let day = json!({"market": "FUT", "trading_date": "2026-09-29", "session": "DAY"});
+    assert_eq!(command(&mut p, "evidence.seal", day)["ok"], true);
+    let late = ingest(&mut p, reference(3, "2027-01-21"));
+    assert_eq!((late["accepted"].as_bool(), late["reason"].as_str()), (Some(false), Some("PARTITION_CLOSED")), "{late}");
+    d.shutdown();
+}
+
+#[test]
 fn only_a_provider_may_decide_on_evidence_and_only_for_its_own_source() {
     let (d, root) = start("evidence-roles");
     let mut viewer = d.client(VIEWER);

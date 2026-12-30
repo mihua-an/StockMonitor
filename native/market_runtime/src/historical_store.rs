@@ -30,6 +30,7 @@ use serde_json::{json, Value};
 use crate::config_store::{read_active_revision, RevisionRead};
 use crate::fsutil::atomic_write;
 use crate::historical_totals;
+use crate::partition_events;
 use crate::remediation;
 use crate::rollover;
 use crate::storage;
@@ -354,6 +355,41 @@ impl Store {
         Ok(Published::Stored(target))
     }
 
+    /// Puts the packed events staged at `key` beside the plain ones of the stored partition, which stays otherwise as it
+    /// is (pack_history.rs in Rust B). `content_hash`: what was packed; Err when the partition is by now another content
+    /// (materialized again meanwhile), or gone.
+    pub fn add_packed(&self, staging: &Staging, key: &PartitionKey, content_hash: &str) -> Result<(), String> {
+        let _lock = self.lock().map_err(|e| format!("historical store lock: {e}"))?;
+        let dir = key.dir(&self.config.root);
+        let stored = crate::replay::committed_hash(&dir)?;
+        if stored != content_hash {
+            return Err(format!("{} was materialized again while it was packed", dir.display()));
+        }
+        let packed = dir.join(partition_events::PACKED);
+        fs::rename(staging.partition_dir(key).join(partition_events::PACKED), &packed).map_err(|e| format!("{}: {e}", packed.display()))?;
+        // The folder's stamp and bytes changed: the date's index follows, as after a publish.
+        let date_dir = key.date_dir(&self.config.root);
+        historical_totals::sync(&date_dir).map_err(|e| format!("{} {}: {e}", historical_totals::FILE_NAME, date_dir.display()))?;
+        Ok(())
+    }
+
+    /// Replaces the `state.json` of the stored partition, folded again from its own events (pack_history.rs in Rust B); its
+    /// events and manifest stay as they are. `content_hash`: what was folded; Err when the partition is by now another
+    /// content (materialized again meanwhile), or gone.
+    pub fn replace_state(&self, key: &PartitionKey, content_hash: &str, state: &[u8]) -> Result<(), String> {
+        let _lock = self.lock().map_err(|e| format!("historical store lock: {e}"))?;
+        let dir = key.dir(&self.config.root);
+        if crate::replay::committed_hash(&dir)? != content_hash {
+            return Err(format!("{} was materialized again while it was folded", dir.display()));
+        }
+        let path = dir.join("state.json");
+        crate::fsutil::atomic_write(&path, state).map_err(|e| format!("{}: {e}", path.display()))?;
+        // The folder's stamp changed: the date's index follows, as after a publish.
+        let date_dir = key.date_dir(&self.config.root);
+        historical_totals::sync(&date_dir).map_err(|e| format!("{} {}: {e}", historical_totals::FILE_NAME, date_dir.display()))?;
+        Ok(())
+    }
+
     /// Retention over the whole store, under the lock: what A's rollover cutoffs, the policy and the traded codes say
     /// goes, goes; then every date's totals are compared with its partitions and rebuilt where they differ. Also
     /// removes staging folders whose job is gone. Run by B's daemon at its start and at each rollover.
@@ -660,8 +696,8 @@ mod tests {
         pairs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect()
     }
 
-    /// A store whose policy is the defaults (Shioaji 3 trading dates, Futu not kept) and whose ledgers traded `traded`
-    /// on shioaji STK.
+    /// A store whose policy keeps 3 trading dates of Shioaji and nothing of Futu and whose ledgers traded `traded` on
+    /// shioaji STK.
     fn store(root: &Path, cutoffs: &[(&str, &str)], traded: &[&str]) -> Store {
         let codes = root.with_extension("traded");
         let _ = fs::remove_dir_all(&codes);
@@ -669,7 +705,13 @@ mod tests {
         fs::write(codes.join("actual.json"), json!({"schema": storage::TRADED_CODES_SCHEMA, "codes": {"shioaji": {"STK": traded}}}).to_string()).unwrap();
         let cutoffs_path = root.with_extension("cutoffs.json");
         write_cutoffs(&cutoffs_path, &rolled(cutoffs)).unwrap();
-        Store::new(StoreConfig { root: root.to_path_buf(), cutoffs: Some(cutoffs_path), config_root: None, traded_codes_dir: Some(codes) })
+        let config = root.with_extension("config");
+        let revisions = config.join("storage_retention").join("revisions");
+        fs::create_dir_all(&revisions).unwrap();
+        fs::write(config.join("storage_retention").join("pointer.json"), r#"{"active":1}"#).unwrap();
+        fs::write(revisions.join("r000001.json"), json!({"revision": 1, "values": {"sources": {
+            "shioaji": {"persist": true, "retention_days": 3}, "futu": {"persist": false, "retention_days": null}}}}).to_string()).unwrap();
+        Store::new(StoreConfig { root: root.to_path_buf(), cutoffs: Some(cutoffs_path), config_root: Some(config), traded_codes_dir: Some(codes) })
     }
 
     fn stk(date: &str, code: &str) -> PartitionKey {
@@ -962,6 +1004,41 @@ mod tests {
         assert_eq!(events(&root, &key), 4);
         assert_eq!(store.prune().unwrap(), Maintained { removed: 0, totals_rebuilt: 1 });
         assert_eq!(events(&root, &key), 2);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// Packing a stored partition changes how its events lie on disk and nothing else of it.
+    #[test]
+    fn packed_events_go_beside_the_plain_ones_of_the_content_they_were_packed_from() {
+        let root = temp("pack");
+        let store = store(&root, &[("shioaji|STK|DAY", "2026-11-03")], &[]);
+        let key = stk("2026-11-03", "2330");
+        let write = |dir: &Path, text: &str, plain: bool| {
+            fs::create_dir_all(dir).unwrap();
+            if plain {
+                fs::write(dir.join(partition_events::PLAIN), text).unwrap();
+            } else {
+                let mut writer = partition_events::Writer::create(dir).unwrap();
+                io::Write::write_all(&mut writer, text.as_bytes()).unwrap();
+                writer.finish().unwrap();
+            }
+            fs::write(dir.join("manifest.json"), json!({"event_count": text.lines().count(),
+                "content_hash_fnv1a64": crate::replay::fnv1a64(text.as_bytes())}).to_string()).unwrap();
+        };
+        let staging = store.stage().unwrap();
+        let text = "{}\n".repeat(4);
+        write(&staging.partition_dir(&key), &text, true);
+        store.publish(&staging, &key).unwrap();
+        let dir = key.dir(&root);
+        let manifest = fs::read(dir.join("manifest.json")).unwrap();
+        write(&staging.partition_dir(&key), &text, false);
+        assert!(store.add_packed(&staging, &key, "another content").unwrap_err().contains("materialized again"));
+        assert!(!dir.join(partition_events::PACKED).exists());
+        store.add_packed(&staging, &key, &crate::replay::fnv1a64(text.as_bytes())).unwrap();
+        assert!(dir.join(partition_events::PACKED).is_file() && dir.join(partition_events::PLAIN).is_file(), "the plain file stays");
+        assert_eq!(fs::read(dir.join("manifest.json")).unwrap(), manifest);
+        assert_eq!(partition_events::read(&dir, |_, _| Ok::<(), String>(())).unwrap().lines, 4);
+        assert_eq!(store.prune().unwrap(), Maintained { removed: 0, totals_rebuilt: 0 }, "the date's totals followed at once");
         let _ = fs::remove_dir_all(&root);
     }
 

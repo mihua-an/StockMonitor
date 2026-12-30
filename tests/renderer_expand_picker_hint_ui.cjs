@@ -11,13 +11,13 @@ app.disableHardwareAcceleration();
 app.setPath("userData", fs.mkdtempSync(path.join(os.tmpdir(), "stockmonitor-expand-picker-hint-ui-")));
 app.on("window-all-closed", () => {});
 
-const MODES = [["table", false], ["card", true]];
+const MODES = [["table", ""], ["card", "corner"]];
 
-async function setup(base, corner) {
+async function setup(base, place) {
   const { expandPickerHtml } = await import(`${base}js/core/components/expand_picker.js`);
   const options = [["spot", "現"], ["m0", "11"], ["m1", "12"], ["m2", "03"], ["m3", "06"], ["m4", "09"]];
   const main = document.querySelector("main");
-  main.innerHTML = `<div id="owner" style="position:relative;width:300px;height:80px;margin:40px">${expandPickerHtml({ options, current: "spot", hint: ["m0", "期"], corner })}</div>`;
+  main.innerHTML = `<div id="owner" style="position:relative;width:300px;height:80px;margin:40px">${expandPickerHtml({ options, current: "spot", hint: ["m0", "期"], place })}</div>`;
   await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
   const box = main.querySelector(".is-hint").getBoundingClientRect();
   return { x: Math.round(box.left + box.width / 2), y: Math.round(box.top + box.height / 2) };
@@ -36,8 +36,8 @@ app.whenReady().then(async () => {
   const win = new BrowserWindow({ show: false, width: 700, height: 300, webPreferences: { sandbox: false, offscreen: true } });
   await win.loadURL(pathToFileURL(path.join(__dirname, "fixtures", "renderer_ui_geometry.html")).href);
   try {
-    for (const [name, corner] of MODES) {
-      const at = await win.webContents.executeJavaScript(`(${setup.toString()})(${JSON.stringify(base)}, ${corner})`);
+    for (const [name, place] of MODES) {
+      const at = await win.webContents.executeJavaScript(`(${setup.toString()})(${JSON.stringify(base)}, ${JSON.stringify(place)})`);
       const seen = await underPointer(win, at);
       if (!seen.opened) throw new Error(`${name}: the pointer did not open the picker`);
       if (seen.pick !== "m0") throw new Error(`${name}: under the 「期」 opened ${seen.pick}, not the near month m0`);

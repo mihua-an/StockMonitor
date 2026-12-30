@@ -6,7 +6,7 @@ from datetime import date, datetime
 
 from service.market.shioaji.history_download import KBarDownloadManager
 
-from tests.support.kbar_download_fakes import FakeAPI, FakeRepository, store_import
+from tests.support.kbar_download_fakes import FakeAPI, FakeRepository, job_count, store_import
 
 
 def test_the_entry_point_exists_and_creates_nothing(tmp_path):
@@ -15,7 +15,7 @@ def test_the_entry_point_exists_and_creates_nothing(tmp_path):
     manager = KBarDownloadManager(lambda: api, repo, db_path=tmp_path / "runtime.db", kbar_root=lambda: tmp_path / "kbars", import_runner=store_import)
     report = manager.plan_auto_downloads(today=date(2026, 10, 6))
     assert report == {"ok": True, "enabled": False, "reason": "NOT_IMPLEMENTED", "date": "2026-10-06", "jobs_created": 0}
-    assert manager.list_jobs() == [] and repo.calls == [] and api.usage_calls == 0
+    assert job_count(manager) == 0 and repo.calls == [] and api.usage_calls == 0
 
 
 def test_the_daily_maintenance_reports_the_hook():

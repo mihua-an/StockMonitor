@@ -5,7 +5,7 @@ import fs from "node:fs";
 // emptyStateRowHtml / loadStateRowHtml for a table's only row, loadStateHtml for a section. These views wrote the row
 // by hand, each its own markup.
 const files = [
-  "features/account/daily_pairs_view.js", "features/account/daytrade_view.js", "features/account/stock_stats_view.js",
+  "features/account/page_markup.js", "features/account/daytrade_spread_tab.js", "features/account/daytrade_page.js", "features/account/stocks_view.js",
   "features/data_center/days_view.js", "features/realtime/product_list.js",
   "features/workspace/workspace_trades_component.js", "features/realtime/components/industry_index_list_component.js",
 ];

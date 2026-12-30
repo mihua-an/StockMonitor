@@ -36,6 +36,7 @@ const cellLabels = (html) => [...html.matchAll(/<div[^>]*>(?:<span[^>]*>)?([^<]+
 const predictionNames = (html) => [...html.matchAll(/data-role="prediction-name"><span data-role="prediction-label">(\d+)<\/span><span class="direction-glyph" data-direction="(up|down)"/g)]
   .map((m) => `${m[1]}|${m[2]}`);
 assert.deepEqual(predictionNames(predictionTapeHtml()), ["10|up", "10|down", "30|up", "30|down"]);
+assert.match(predictionTapeHtml(), /data-secondary-row="prediction">\s*<span>波動<\/span>/, "the row is named 波動 (user 12-24)");
 assert.deepEqual(cellLabels(stockInfoTapeHtml()), ["昨收", "最高", "漲幅", "漲停", "開盤", "最低", "振幅", "跌停"]);
 // Both rows keep .trend-stock-metrics: the 漲停 / 跌停 chips (white on red / green) and the prediction colours are
 // styled through it, and dropping it lost them.

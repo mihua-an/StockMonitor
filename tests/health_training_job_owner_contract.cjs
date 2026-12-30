@@ -140,6 +140,21 @@ const flush = () => new Promise((resolve) => setImmediate(resolve));
   assert.strictEqual(sixth.spawned[0].child.stdin.written, "", "stdin closed without start: the job exits untouched");
   assert.ok(!fs.existsSync(ownerFile));
 
+  // An earlier Health's job whose progress stands still is ended by this one, which has its end recorded.
+  for (const name of fs.readdirSync(requests)) fs.rmSync(path.join(requests, name));
+  let clock = Date.now();
+  fs.writeFileSync(ownerFile, JSON.stringify({ instance: "training-old", job_id: "manual-w", child_pid: 903, child_created_ms: 9, started_at: new Date(0).toISOString() }));
+  fs.writeFileSync(path.join(dataRoot, "model", "online_training", "status.json"), JSON.stringify({ job_id: "manual-w", state: "RUNNING", updated_at: "x" }));
+  alive.set(903, 9);
+  const seventh = health({ now: () => new Date(clock) });
+  seventh.runner.tick();
+  await flush();
+  assert.ok(alive.has(903), "started long ago is no reason to end it");
+  for (let i = 0; i < 100 && alive.has(903); i += 1) { clock += 10000; seventh.runner.tick(); await flush(); await flush(); }
+  assert.ok(!alive.has(903), "no progress for the bound");
+  seventh.runner.tick();
+  assert.deepStrictEqual(seventh.spawned.at(-1).args.slice(2, 6), ["--record-end", "TIMED_OUT", "--job-id", "manual-w"]);
+
   console.error = originalError;
   console.warn = originalWarn;
   fs.rmSync(projectRoot, { recursive: true, force: true });

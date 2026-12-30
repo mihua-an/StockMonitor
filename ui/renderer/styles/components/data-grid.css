@@ -52,19 +52,13 @@
    Nice local scrollbars
    只美化局部 scrollview，不影響整體大畫面
 ====================== */
-.table-wrap {
-  max-height: none;
-  border-radius: 12px;
-  border: 1px solid var(--slate-400-a14);
-}
-
-/* A component's scroll area carries table-wrap-plain: .table-wrap's last-column inset and area colour, without its frame. */
-:is(.table-wrap, .table-wrap-plain) > table > thead > tr > th:last-child {
+/* A component's scroll area carries table-wrap-plain: the last column's inset and the area's colour, no frame. */
+.table-wrap-plain > table > thead > tr > th:last-child {
   padding-right: 14px;
 }
 
 /* Not a detail row's one cell (.record-expand-detail): its content sets its own inset. */
-:is(.table-wrap, .table-wrap-plain) > table > tbody > tr:where(:not([data-row-detail])) > td:last-child {
+.table-wrap-plain > table > tbody > tr:where(:not([data-row-detail])) > td:last-child {
   padding-right: 14px;
 }
 
@@ -108,7 +102,7 @@
    Therefore the vertical scrollbar physically starts below the Title; no
    pseudo-element track margin, cloned overlay, sticky thead or black gutter.
    The wrapper is the grid's shell (data_grid.js adds this class to it): it never scrolls, its body viewport does, so no
-   wrapper class (.table-wrap, .finance-table-wrap, a component's table wrap) says how it overflows. The title cells'
+   wrapper class (a component's table wrap) says how it overflows. The title cells'
    band colour and line are tokens here, shared by the cap over the body's scrollbar. */
 .standard-data-grid {
   display: flex;
@@ -698,7 +692,7 @@ th.canonical-title-cell {
 }
 
 /* The area behind the rows, and the band behind a split header (zero specificity: any table may set its own). */
-:where(.standard-data-grid-body-scroll, .table-wrap, .table-wrap-plain) {
+:where(.standard-data-grid-body-scroll, .table-wrap-plain) {
   background: var(--surface-panel);
 }
 
@@ -708,33 +702,40 @@ th.canonical-title-cell {
   transition: none;
 }
 
-/* A table that stands alone on a page (帳務's main tables, 資料中心's dates and closes): the settings look's table card
- * -- a rounded card, the column titles a 34 px band on the card's colour, rows 40 px high parted by a line (no
- * stripes). Set by data-grid-variant="page" on the table's wrapper, a split data grid or a wrapper holding one table. */
+/* A table that stands alone on a page: a rounded card, its column titles a 34 px band on the card's colour. 帳務中心's
+ * tables (.table-card; their rows, edges and sticky titles are pages/account.css's) and 資料中心's (data-grid-variant="page",
+ * below). A place with another surface behind its cards sets --table-card-bg. */
+[data-grid-variant="page"],
+.table-card {
+  --data-grid-head-bg: var(--table-card-bg, var(--slate-900));
+  border-radius: 12px;
+  background: var(--data-grid-head-bg);
+}
+
+:is([data-grid-variant="page"], .table-card) > table > thead > tr > th {
+  height: 34px;
+  background: var(--data-grid-head-bg);
+  font-size: 12px;
+  font-weight: 600;
+}
+
+:is([data-grid-variant="page"], .table-card) > table > thead > tr > th:where(:not(.price-up, .price-down)) {
+  color: var(--slate-400);
+}
+
+/* 資料中心's dates, closes, events and products: rows 40 px high parted by a line (no stripes), on the element holding the
+ * table. */
 [data-grid-variant="page"] {
-  --data-grid-head-bg: var(--slate-900);
   --data-grid-head-rule: var(--pane-border);
   border: 0;
-  border-radius: 12px;
-  background: var(--slate-900);
   overflow: hidden;
 }
 
-.standard-data-grid[data-grid-variant="page"] > :is(.standard-data-grid-header-band, .standard-data-grid-body-scroll) {
-  background: var(--slate-900);
-}
-
-.standard-data-grid[data-grid-variant="page"] .standard-data-grid-header-table > thead > tr > th,
 [data-grid-variant="page"] > table > thead > tr > th {
   position: static;
-  height: 34px;
   padding: 0 12px;
   box-sizing: border-box;
   vertical-align: middle;
-  background: var(--data-grid-head-bg);
-  color: var(--slate-400);
-  font-size: 12px;
-  font-weight: 600;
   border-bottom: 1px solid var(--data-grid-head-rule);
 }
 
@@ -760,7 +761,6 @@ th.canonical-title-cell {
 
 /* A record row is 40 px; an expanded row's detail cell is as tall as its block (a cell's height is its minimum, so
    40 px held a closing block's row open until it was hidden). */
-.standard-data-grid[data-grid-variant="page"] .standard-data-grid-body-table > tbody > tr:where(:not(.record-expand-detail)) > td,
 [data-grid-variant="page"] > table > tbody > tr:where(:not(.record-expand-detail)) > td {
   height: 40px;
   padding-block: 0;

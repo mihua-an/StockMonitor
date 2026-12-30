@@ -10,8 +10,11 @@ assert.deepEqual(closingStatusView({ state: "failed_retryable", next_attempt_at:
 assert.deepEqual(closingStatusView({ state: "failed_retryable", next_attempt_at: null }), { text: "等待重試", tone: "warn" });
 assert.deepEqual(closingStatusView({ state: "failed_terminal" }), { text: "失敗", tone: "fail" });
 assert.deepEqual(closingStatusView({ state: "running" }), { text: "整理中", tone: "" });
-assert.deepEqual(closingStatusView({ state: "none" }), { text: "—", tone: "" });
-assert.deepEqual(closingStatusView(null), { text: "—", tone: "" });
+assert.deepEqual(closingStatusView({ state: "none" }), { text: "--", tone: "" });
+assert.deepEqual(closingStatusView(null), { text: "--", tone: "" });
+// A missing value reads "--" in every table and tile of the settings, 連線診斷 and 資料中心 (decisions.md 筆數與缺值的寫法).
+const { LAT } = await import("../ui/renderer/js/core/diagnostics_format.js");
+assert.equal(LAT("計算", "1 ms", null, "3 ms")[1][0].v, "1 ms · -- · 3 ms");
 
 // 物化結果 (user 11-06): once materialized, what the partitions are; while it runs or failed, the ledger's state.
 const done = (completeness, state = "succeeded") => ({ materialization: { state }, completeness });

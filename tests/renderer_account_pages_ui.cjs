@@ -1,0 +1,570 @@
+// 帳務中心's pages in a real Chromium (run with Electron), drawn from what the ledger service answers. Checked:
+//   - every figure shown is the ledger's as sent: a changed answer changes the page (nothing is added up in it);
+//   - a filter is the backend's (it is in the question), and a question is asked once per dashboard;
+//   - while the next answer is on its way the last one stays, a failed read and a ledger awaiting its rebuild say so;
+//   - a redraw writes only what changed: the search box, the switches and the rows stay the same elements;
+//   - links between pages carry their stock, day and pair; the switches of market and ledger start over.
+const { runAccountPageTest } = require("./support/account_page.cjs");
+
+runAccountPageTest("account pages ui", async ({ state, answers, reads, custom, wait, fail, same, text, panel, rows, cells, until, settled, click, open, show, act, type, page }) => {
+  const asked = (path) => reads.filter((read) => read.startsWith(`/api/actual-account${path}?`));
+  await open();
+
+  // ---- 首頁
+  same("the title", text(document.getElementById("actualAccountViewTitle")), "實際帳務");
+  const facts = () => [...panel("home").querySelectorAll(".account-facts.is-lead > div")].map(text);
+  same("首頁's amounts", facts(), ["今日0", "本週5,574", "本月5,574", "累計已實現5,893"]);
+  const figure = panel("home").querySelector(".account-facts.is-lead > div:nth-child(2) b > span");
+  same("a loss is green, without a minus sign", figure.className, "price-down");
+  await act("period", "week");
+  same("a period is the backend's question", asked("/overview").at(-1), "/api/actual-account/overview?market=台股&period=week");
+  same("本週's own total", facts()[3], "本週已實現5,574");
+  await act("period", "all");
+  same("an answered question is not asked again", asked("/overview").length, 2);
+  const curve = panel("home").querySelector("[data-account-curve]"), box = curve.getBoundingClientRect();
+  curve.dispatchEvent(new PointerEvent("pointermove", { bubbles: true, clientX: box.right - 4, clientY: box.top + 20 }));
+  same("the curve's day under the mouse", facts()[3], "2026-11-02 當天 5,5745,893");
+  panel("home").dispatchEvent(new PointerEvent("pointerleave", { clientX: 0 }));
+  same("and the total once it leaves", facts()[3], "累計已實現5,893");
+  await act("day", "2026-11-02");
+  if (!text(panel("home")).includes("成交 4") || !text(panel("home")).includes("配對 2")) fail("a day of the calendar opens its trades and pairs");
+  // The day's profit is the ledger's own, as the calendar has it, not one added up from the pairs.
+  const days = answers["/days?market=%E5%8F%B0%E8%82%A1"], said = (date) => [...panel("home").querySelectorAll(".account-head > span:first-child")].map(text).find((title) => title.startsWith(date));
+  same("the chosen day's profit", said("2026-11-02"), "2026-11-02 5,574");
+  custom["/days"] = { ...days, days: days.days.map((day) => (day.date === "2026-11-02" ? { ...day, profit: 1234 } : day)) };
+  await page.refreshAccountLedgerPage(false);
+  await until(() => said("2026-11-02") === "2026-11-02 1,234", "a changed answer changes it");
+  delete custom["/days"];
+  await page.refreshAccountLedgerPage(false);
+  await until(() => said("2026-11-02") === "2026-11-02 5,574", "and back");
+  await act("day", "2026-11-03");
+  same("a day with nothing realized names no profit", said("2026-11-03"), "2026-11-03");
+  await act("day", "2026-11-02");
+  const stories = [...panel("home").querySelectorAll(".account-story-head")].map(text);
+  if (!stories[0].includes("最賺一筆") || !stories[0].includes("2330台積電") || !stories[1].includes("最賠一筆") || !stories[1].includes("空單")) fail(`最賺／最賠: ${stories}`);
+  if (!text(panel("home")).includes("400,000 / 600,000")) fail("今日已用額度 of the limit");
+
+  // 賺賠來源's kind goes to its pairs over the days the ledger said the period has.
+  const dates = () => ["start", "end"].map((name) => panel().querySelector(`[data-account-input="${name}"]`).value);
+  await act("period", "month");
+  await act("toPairs", "long");
+  same("the same period in 配對明細", [asked("/pairs").at(-1), dates()], ["/api/actual-account/pairs?market=台股&period=month&kind=long&result=all", ["2026-11-01", "2026-11-03"]]);
+  await show("home");
+  await act("period", "week");
+  await act("toPairs", "long");
+  same("本週, which 配對明細 has no switch of, is its dates", [asked("/pairs").at(-1), dates()], ["/api/actual-account/pairs?market=台股&start=2026-11-02&end=2026-11-03&kind=long&result=all", ["2026-11-02", "2026-11-03"]]);
+  await act("span", "all");
+  await act("kind", "all");
+  await show("home");
+  await act("period", "all");
+
+  // ---- 交易明細
+  await show("trades");
+  await act("span", "month");
+  same("本月 is the backend's question, and its dates the backend's answer", [asked("/trades").at(-1), dates()], ["/api/actual-account/trades?market=台股&period=month&kind=all&side=all", ["2026-11-01", "2026-11-03"]]);
+  await type("start", "2026-11-02");
+  same("a date of its own keeps the other end", [asked("/trades").at(-1), dates()], ["/api/actual-account/trades?market=台股&start=2026-11-02&end=2026-11-03&kind=all&side=all", ["2026-11-02", "2026-11-03"]]);
+  await act("clear");
+  same("清除 has no dates", dates(), ["", ""]);
+  same("every trade, newest first", rows().map((row) => cells(row)[2]), ["2603長榮", "2603長榮", "2603長榮", "2317鴻海", "2603長榮", "2317鴻海", "2317鴻海", "2330台積電", "2317鴻海", "2330台積電"]);
+  same("twice the same trade is marked", [...panel().querySelectorAll(".settings-badge")].map(text), ["重複？", "重複？"]);
+  const fieldLook = (field) => { const look = getComputedStyle(field); return [look.height, look.borderRadius, look.fontSize, look.colorScheme]; };
+  same("a filter's field is the shared compact one", fieldLook(panel().querySelector('[data-account-input="start"]')), ["32px", "8px", "13px", "dark"]);
+  same("交易編輯's date draws its calendar icon light", getComputedStyle(document.getElementById("actualTradeDate")).colorScheme, "dark");
+  const search = panel().querySelector('[data-account-input="query"]'), kinds = panel().querySelector('[data-account-value="daytrade"]');
+  await act("kind", "daytrade");
+  same("the filter is in the question", asked("/trades").at(-1), "/api/actual-account/trades?market=台股&kind=daytrade&side=all");
+  if (panel().querySelector('[data-account-input="query"]') !== search || panel().querySelector('[data-account-value="daytrade"]') !== kinds) fail("a filter keeps the search box and the switches");
+  await act("clear");
+  // The next answer is on its way: the rows on screen stay until it comes.
+  let answer;
+  custom["/trades"] = () => new Promise((resolve) => { answer = resolve; });
+  const shown = rows().length, input = panel().querySelector('[data-account-input="query"]');
+  input.value = "9";
+  input.dispatchEvent(new Event("input", { bubbles: true }));
+  await wait(60);
+  same("while a search is answered the last rows stay", rows().length, shown);
+  answer({ ok: false, error: "帳本忙碌" });
+  await until(() => text(panel()).includes("帳本忙碌"), "a failed read says why");
+  if (panel().querySelector('[data-account-input="query"]') !== input) fail("the search box stays through a failed read");
+  delete custom["/trades"];
+  await type("query", "2330");
+  same("a stock's two trades", rows().map((row) => cells(row)[0]), ["10-15", "10-14"]);
+  await type("broker", "2000");
+  if (!text(panel()).includes("帳本少 1,000 股，可能漏記買進或多記賣出；數量吻合的 1 筆已標示")) fail(`the reconciliation: ${text(panel().querySelector(".is-reconcile"))}`);
+  same("the suspect is marked", [...panel().querySelectorAll("tr.is-on")].map((row) => cells(row)[4]), ["賣出"]);
+  await type("broker", "1000");
+  same("一致", text(panel().querySelector(".is-reconcile strong")), "一致");
+
+  // ---- 個股數據
+  await show("stockStats");
+  const stocks = () => [...panel().querySelectorAll(".account-stocks-item")].map((item) => item.dataset.accountValue);
+  same("the most profitable first", stocks(), ["2330", "2317", "2603"]);
+  await act("stock", "2317");
+  same("the chosen stock's figures", asked("/stock").at(-1), "/api/actual-account/stock?market=台股&code=2317&kind=all");
+  await type("query", "長");
+  same("the name anywhere", stocks(), ["2603"]);
+  same("the search is the backend's question", asked("/stocks").at(-1), "/api/actual-account/stocks?market=台股&kind=all&query=長");
+  same("the stock beside the list stays", text(panel().querySelector(".account-title")), "2317鴻海");
+  await type("query", "17");
+  same("a code from its start only", stocks(), []);
+  await type("query", "2330 台積電");
+  same("a code with its name", stocks(), ["2330"]);
+  custom["/stocks"] = { ok: false, error: "帳本忙碌" };
+  await type("query", "2");
+  await until(() => text(panel().querySelector(".account-stocks-list")).includes("帳本忙碌"), "a failed search says why, in the list");
+  same("and the box to type in is still there", panel().querySelector('[data-account-input="query"]').value, "2");
+  delete custom["/stocks"];
+  await type("query", "");
+  await act("tab", "trades");
+  same("its trades", rows().filter((row) => row.querySelector('[data-account-do="editTrade"]')).length, 4);
+  await click('[data-account-do="toTrades"]', panel());
+  same("到交易明細 carries the stock", [state.account.currentView, state.pageState.trades.query], ["trades", "2317 鴻海"]);
+
+  // ---- 每日明細
+  await show("daily");
+  same("the calendar opens on the latest day", text(panel().querySelector(".account-title")), "2026-11-03 --");
+  await act("day", "2026-11-02");
+  same("the chosen day", text(panel().querySelector(".account-title")), "2026-11-02 5,574");
+  await act("mode", "table");
+  same("a day each", rows().map((row) => cells(row)[0]), ["11-03", "11-02", "10-15", "10-14"]);
+  await click(rows()[1]);
+  if (!text(panel().querySelector("tr[data-row-detail]")).includes("鴻海")) fail("a day opens on its trades and pairs");
+  await click(panel().querySelector('th[data-column-id="today_realized"]'));
+  same("sorted by 已實現, a day without one last", rows().map((row) => cells(row)[0]), ["10-15", "11-02", "11-03", "10-14"]);
+
+  // ---- 配對明細
+  await show("pairs");
+  const pairRow = () => rows().map(cells).map((row) => `${row[1]} ${row[2]} ${row[9]} ${row[10]}`);
+  same("報酬率 and 損益 are the ledger's", pairRow(), ["2603長榮 多單 2,457 1.23%", "2317鴻海 空單 3,117 6.23%", "2317鴻海 多單 1,881 3.76%", "2330台積電 一般 9,586 9.59%"]);
+  same("一般 shows its days and times, a 空單 its sell first", [cells(rows()[3])[4], cells(rows()[3])[6], cells(rows()[1])[4], cells(rows()[1])[6]], ["10-14 10:00:00", "10-15 10:00:00", "09:05:20", "09:20:41"]);
+  const [normal] = answers["/pairs?kind=normal&market=%E5%8F%B0%E8%82%A1&result=all"].items;
+  custom["/pairs"] = { ...answers["/pairs?kind=normal&market=%E5%8F%B0%E8%82%A1&result=all"], items: [{ ...normal, direction: "空", entry: normal.exit, exit: normal.entry }] };
+  await act("kind", "normal");
+  same("a 一般 pair sold first shows its sell as the entry", cells(rows()[0]).slice(4, 8), ["10-15 10:00:00", "110.00", "10-14 10:00:00", "100.00"]);
+  delete custom["/pairs"];
+  await act("kind", "all");
+  await act("result", "loss");
+  same("賠", pairRow().length, 2);
+  await act("result", "all");
+  await click(rows()[3]);
+  same("a pair opens as a card", text(panel().querySelector(".account-story-name")), "2330台積電 一般");
+  if (panel().querySelector('[data-account-do="replay"]')) fail("a 一般 pair has no replay");
+  await wait(400);   // a record still opening takes no click
+  await click(rows()[2]);
+  await wait(400);
+  await until(() => panel().querySelectorAll("tr[data-row-detail]").length === 1, "one pair open at a time");
+  if (!panel().querySelector('[data-account-do="replay"]')) fail(`a 當沖 pair has one: ${text(panel().querySelector("tr[data-row-detail]"))}`);
+
+  // ---- 當沖: 損益分布
+  let run = { ok: true, state: "IDLE", done: 0, total: 0, error: "" };
+  custom["/daytrade-review/paths"] = (_url, init) => { if (init?.method === "POST") run = { ...run, state: "RUNNING", total: 2 }; return run; };
+  await show("daytrade");
+  const review = state.pageState.daytrade, groupsOf = () => [...document.querySelectorAll('[data-account-do="partGroup"]')].map(text), partsOf = () => [...panel().querySelectorAll('[data-account-do="part"]')].map(text);
+  const PARTS = { every: ["every", "overview"], entry: ["direction", "boards", "entry", "stocks"], hold: ["earn", "flow", "usual", "clock", "stood", "again", "settled", "path"], exit: ["stops", "after", "squeeze", "loss", "big", "plan", "rules"], time: ["spread", "order", "rhythm"] };
+  /** A part of the page, by way of its group when another one is open. */
+  const toPart = async (part) => {
+    const [group] = Object.entries(PARTS).find(([, parts]) => parts.includes(part));
+    if (!panel().querySelector(`[data-account-do="part"][data-account-value="${part}"]`)) await act("partGroup", group);
+    if (review.part !== part) await act("part", part);
+  };
+  same("five groups, the first shown", [groupsOf(), partsOf()], [["每一筆", "進場", "抱著", "停損", "時間"], ["每一筆", "總覽"]]);
+  await act("partGroup", "time");
+  same("a group opens its first part", [review.part, partsOf()], ["spread", ["損益分布", "第幾筆", "一天的節奏"]]);
+  same("the 當沖 total", text(panel().querySelector(".account-lead")), "3,693");
+  const lists = () => [...panel().querySelector("[data-account-picked]").querySelectorAll("tbody > tr")].map((row) => cells(row)[1]);
+  same("最賠", lists(), ["2317鴻海", "2603長榮"]);
+  await act("list", "win");
+  same("最賺", lists(), ["2317鴻海"]);
+  await act("list", "loss");
+  await click(panel().querySelector('[data-account-do="spreadPick"][data-account-value^="entry "]'));
+  same("a band picks its pairs", [lists().length, panel().querySelectorAll("tr.is-on").length], [1, 1]);
+  await act("scope", "long");
+  await until(() => text(panel().querySelector(".account-lead")) === "576" && !review.spreadPick, "多單 only, the pick dropped");
+  same("the side is the page's one choice", asked("/daytrade-analysis").at(-1), "/api/actual-account/daytrade-analysis?market=台股&scope=long");
+  await act("scope", "all");
+  // 盤別: a kind of day or a time leaves the trades that were like it; 第幾筆: a card or a row lists its trades.
+  await toPart("boards");
+  await until(() => panel().querySelectorAll("[data-chart-nearest] circle").length + panel().querySelectorAll(".account-trait.is-counted").length > 0, "what the days looked like");
+  const everyBoard = lists().length, up = [...panel().querySelectorAll('[data-morph-key^="board:market:"] > span:first-child .price-up')], down = [...panel().querySelectorAll('[data-morph-key^="board:market:"] > span:first-child .price-down')];
+  same("up and down are said in the App's colours", [up.length, down.length, up.every((item) => text(item).startsWith("漲")), down.every((item) => text(item).startsWith("跌"))], [3, 3, true, true]);
+  const headed = [...panel().querySelectorAll(".account-kind.is-head > span")].map(text), side = panel().querySelector('.account-kind-side[data-account-do="boardSide"]');
+  same("every kind of day has its 多單 and 空單 apart", [headed, panel().querySelectorAll(".account-kind:not(.is-head)").length], [["", "多單", "空單", "合計", "", "多單", "空單", "合計"], 19]);
+  const both = [...side.closest(".account-kind").querySelectorAll(".is-both > span")].map(text), bars = [...panel().querySelectorAll('[data-morph-key^="board:time:"] .account-count-bar')].filter((bar) => bar.getBoundingClientRect().width && [...bar.children].some((part) => part.offsetWidth));
+  same("the sum says its share and its win rate", both.map((words) => words.replace(/\d+/g, "N")), ["N 筆", "占 N%", "勝 N%"]);
+  same("a count is a bar of won and lost in the App's colours", [bars.length > 0, bars.every((bar) => getComputedStyle(bar.children[0]).backgroundColor === getComputedStyle(up[0]).color && getComputedStyle(bar.children[1]).backgroundColor === getComputedStyle(down[0]).color)], [true, true]);
+  const [, kindKey, sideKey] = side.dataset.accountValue.split("|");
+  await click(side);
+  same("a side of a kind counts only that side", [review.scope, review.board], [sideKey, { kind: kindKey }]);
+  await act("scope", "all");
+  Object.assign(review, { board: {} });
+  await page.refreshAccountLedgerPage(false);
+  await until(() => panel().querySelector("[data-account-picked]") && lists().length === everyBoard, "both sides again");
+  await act("board", "time|09:10~09:20");
+  await until(() => panel().querySelectorAll(".account-chip.is-on").length === 1 && lists().length < everyBoard, "only that time's trades");
+  same("the time is the backend's question", asked("/daytrade-review/boards").at(-1), "/api/actual-account/daytrade-review/boards?market=台股&when=entry&time=09:10~09:20");
+  await act("boardNone");
+  await until(() => lists().length === everyBoard, "every trade again");
+  await toPart("order");
+  await until(() => panel().querySelectorAll(".account-card-pick").length === 10, "the first, the second, the third trade");
+  await click(panel().querySelector('[data-account-value="place:2"]'));
+  same("the second trades of a day", [lists().length, panel().querySelectorAll(".account-card-pick.is-on").length], [1, 1]);
+  same("美股 has no 當沖", document.querySelector('.account-market-switch [data-market="美股"]').disabled, true);
+
+  // ---- 當沖: 總覽
+  await toPart("overview");
+  if (!text(panel()).includes("1 筆交易還沒有走勢")) fail(`the trades without minutes: ${text(panel()).slice(-120)}`);
+  // Figures and counts only: what to make of them is the reader's, whether they win or lose.
+  const judged = ["適合", "健康", "看不出", "變好", "變差", "比較好", "可信", "有進步"], plainly = (where) => { const said = judged.find((word) => text(panel()).includes(word)); if (said) fail(`${where} judges: ${said}`); };
+  plainly("總覽");
+  const picked = () => [...panel().querySelectorAll("[data-account-picked] tbody > tr:not([data-row-detail])")];
+  // 總覽: a dot per trade; a group lights its trades up, and leads to its page and to 調整試算.
+  const dots = () => [...panel().querySelectorAll("[data-chart-nearest] circle")];
+  same("a dot for each trade", dots().length, 3);
+  const plain = answers["/daytrade-review?market=%E5%8F%B0%E8%82%A1&stop=5"], [longLoss] = plain.pairs;
+  const leak = { key: "side", value: "long", label: "多空：多單", count: 1, days: 1, wins: 0, profit: longLoss.profit, average: longLoss.profit, plan: { on: "avoid", avoid: "side.long+weekday.0" }, net: -longLoss.profit, pair_ids: [longLoss.id] };
+  custom["/daytrade-review"] = { ...plain, groups: [leak] };
+  await page.refreshAccountLedgerPage(false);
+  await until(() => panel().querySelectorAll(".account-group").length === 1, "the group that lost");
+  await act("group", "group:side:long");
+  same("its dot is lit and its trade listed", [dots().filter((dot) => !dot.classList.contains("is-faded")).length, picked().length], [1, 1]);
+  const dot = dots().find((item) => !item.classList.contains("is-faded")), at = dot.getBoundingClientRect(), chart = dot.closest("svg");
+  chart.dispatchEvent(new PointerEvent("pointermove", { bubbles: true, clientX: at.x + 12, clientY: at.y + 3 }));
+  const words = document.querySelector(".account-tip");
+  if (words.hidden || !text(words).includes("抱 ")) fail(`the nearest dot is read out: ${text(words)}`);
+  chart.dispatchEvent(new MouseEvent("click", { bubbles: true, clientX: at.x + 12, clientY: at.y + 3 }));
+  await settled();
+  same("a click beside it picks that trade", [review.pick, words.hidden], [dot.dataset.accountValue, true]);
+  await click(panel().querySelector('.account-row.is-ranking [data-account-do="goTo"]'));
+  same("看細節 opens its page with the choice made", [review.part, review.like, review.pick], ["entry", { side: "long" }, ""]);
+  await toPart("overview");
+  await click(panel().querySelector('.account-row.is-ranking [data-account-do="tryPlan"]'));
+  same("拿去試算 switches the change on", [review.part, review.plan.on, review.plan.avoid], ["plan", ["avoid"], ["side.long+weekday.0"]]);
+  await until(() => text(panel()).includes("條件 1 個"), "the finding tried");
+  await act("planPart", "avoid|side.long+weekday.0");
+  same("its chip lets go of it", review.plan.avoid, []);
+  delete custom["/daytrade-review"];
+  Object.assign(review, { part: "overview", like: {}, plan: { ...review.plan, on: [] }, askedPlan: { ...review.plan, on: [] } });
+  await page.refreshAccountLedgerPage(false);
+  await until(() => panel().querySelectorAll(".account-group").length > 1, "the ledger's own answer");
+  const amounts = () => [...panel().querySelectorAll(".account-group > b .price-up")].length;
+  same("賠最多 lists no group that made money", amounts(), 0);
+  await act("groups", "win");
+  same("賺最多 lists only those that did", amounts() > 0 && amounts() === panel().querySelectorAll(".account-group").length, true);
+  await act("groups", "loss");
+  await act("metric", "win_rate");
+  if (!text(panel()).includes("交易還不到 30 筆")) fail("too few trades draw no trend");
+  const leads = () => [...panel().querySelectorAll(".account-lead")].map(text);
+  // The trades counted are the same on every page: the side, the days, the ones left out.
+  await act("scope", "long");
+  await until(() => dots().length === 2, "only 多單");
+  same("the side is the backend's question", asked("/daytrade-review").at(-1), "/api/actual-account/daytrade-review?market=台股&scope=long&stop=5");
+  await act("scope", "all");
+  await until(() => dots().length === 3, "both sides");
+  await toPart("plan");
+  await until(() => leads().length === 1 && panel().querySelector(".account-offered"), "the plan's answer");
+  plainly("調整試算");
+  const everyDay = leads()[0], from = panel().querySelector('[data-account-input="start"]');
+  from.value = "2026-11-01";
+  from.dispatchEvent(new Event("input", { bubbles: true }));
+  await until(() => leads().length === 1 && leads()[0] !== everyDay, "only those days");
+  same("the filter stays the same element", panel().querySelector('[data-account-input="start"]') === from, true);
+  await toPart("overview");
+  same("another page counts the same days", dots().length, 2);
+  await act("span", "month");
+  await until(() => asked("/daytrade-review").at(-1).includes("period=month") && dates()[1] === "2026-11-03", "本月 as the ledger counts it");
+  same("its days", [dots().length, dates()], [2, ["2026-11-01", "2026-11-03"]]);
+  await act("span", "all");
+  await until(() => dots().length === 3, "every day again");
+  // 調整試算: a habit switched on is counted at once, with what it adds and what it costs.
+  await toPart("plan");
+  same("no condition yet, all of them offered", [leads(), panel().querySelectorAll(".account-condition").length, panel().querySelectorAll(".account-offered .account-chip").length], [[everyDay], 0, 15]);
+  if (panel().querySelector('[data-account-do="saveRules"]')) fail("no rule to keep yet");
+  const conditions = () => [...panel().querySelectorAll(".account-condition-head > b")].map(text);
+  await act("planOn", "no_long");
+  same("its card is there at once, and the choice is closed", [conditions(), panel().querySelectorAll(".account-offered").length], [["不做多單"], 0]);
+  await until(() => asked("/daytrade-review/plan").at(-1).includes("on=no_long") && text(panel()).includes("條件 1 個"), "the habit counted");
+  await until(() => rows().length === 1 && text(rows()[0]).includes("2317"), "the pair the habit changes");
+  await click(panel().querySelector('tbody [data-account-do="without"]'));
+  await until(() => asked("/daytrade-review/plan").at(-1).includes("without=B2|S2") && text(panel()).includes("不算的交易") && text(panel()).includes("交易（原本 2）"), "the pair left out of every figure");
+  await act("withAll");
+  await until(() => text(panel()).includes("交易（原本 3）"), "counted again");
+  await act("planPart", "no_long|market_strong");
+  await until(() => asked("/daytrade-review/plan").at(-1).includes("no_long=none"), "no situation chosen is said so, not left out");
+  await act("planPart", "no_long|market_strong");
+  await act("planNone");
+  // 滑價: a choice of every page that tries something, not of the pages that only look back.
+  custom["/daytrade-review"] = plain;
+  const planned = answers[Object.keys(answers).find((key) => key.startsWith("/daytrade-review/plan") && key.includes("on=none"))];
+  custom["/daytrade-review/plan"] = planned;
+  await act("slip", "2");
+  await until(() => asked("/daytrade-review/plan").at(-1).includes("slip=2") && asked("/daytrade-review").at(-1).includes("slip=2"), "the tries asked for again");
+  if (!text(panel()).includes("沒成交明細：2 筆")) fail("trades without their prints are said to be");
+  await act("slip", "0");
+  await until(() => panel().querySelector('[data-account-do="slip"][aria-pressed="true"]').dataset.accountValue === "0", "without it again");
+  delete custom["/daytrade-review"];
+  delete custom["/daytrade-review/plan"];
+  await page.refreshAccountLedgerPage(false);
+  await until(() => panel().querySelector(".account-offered"), "the ledger's own plan");
+  // Turning happens at the stop: the stop comes and goes with it.
+  await act("planOn", "turn");
+  same("turning brings the stop", conditions(), ["停損 Tick", "反著做"]);
+  await until(() => asked("/daytrade-review/plan").at(-1).includes("on=turn,stop") && text(panel()).includes("反著做賺錢"), "turning counted");
+  const stepper = (root) => root.querySelector(".account-stepper"), plus = (root, times) => { for (let time = 0; time < times; time += 1) stepper(root).lastElementChild.click(); };
+  const stopCard = panel().querySelector('[data-morph-key="plan:stop"]'), counts = asked("/daytrade-review/plan").length;
+  plus(stopCard, 5);
+  same("each press is one more, shown at once", text(stepper(stopCard)), "−10＋");
+  await until(() => asked("/daytrade-review/plan").at(-1).includes("stop=10") && text(panel()).includes("反著做賺錢"), "the number asked for");
+  same("asked once it rested", asked("/daytrade-review/plan").length, counts + 1);
+  // Two conditions with a number each stand against each other; a cell sets both.
+  await act("adding");
+  await act("planOn", "trail");
+  await until(() => panel().querySelectorAll(".account-heat button.is-on").length === 1, "stop and trail against each other");
+  await click([...panel().querySelectorAll(".account-heat button")].at(0));
+  same("a cell sets both", [review.plan.stop, review.plan.trail], [1, 1]);
+  Object.assign(review, { plan: { ...review.plan, stop: 10, trail: 5 }, askedPlan: { ...review.plan, stop: 10, trail: 5 } });
+  await page.refreshAccountLedgerPage(false);
+  await until(() => panel().querySelector(".account-condition-drop"), "back");
+  await act("planOn", "trail");
+  await until(() => conditions().length === 2 && text(panel()).includes("存成我的規則"), "one dropped again");
+  // 我的規則: what is kept is the plan as asked; the page then shows whether the trades since kept to it.
+  let rules = null;
+  custom["/daytrade-review/rules"] = (_url, init) => { if (init?.method && init.method !== "GET") { rules = init.method === "POST" ? JSON.parse(init.body) : null; return { ok: true }; } return rules ? answers["rules kept"] : answers["/daytrade-review/rules?market=%E5%8F%B0%E8%82%A1"]; };
+  await act("saveRules");
+  await until(() => review.part === "rules" && text(panel()).includes("現在的規則"), "the rules in force");
+  plainly("我的規則");
+  same("the plan kept", [rules.on, rules.stop, rules.turn], ["turn,stop", "10", "stop"]);
+  const ruleDays = () => [...panel().querySelectorAll('tr[data-row-key^="ruleDay:"]')], brokenRows = () => rows().filter((row) => !ruleDays().includes(row));
+  same("the trade that did not keep to them", brokenRows().map((row) => cells(row).slice(1, 4)), [["2603長榮", "多單", "停損"]]);
+  same("each day says how many kept and how many did not", ruleDays().map((row) => cells(row).slice(0, 4)), [["11-02", "2", "1 筆", "1 筆"]]);
+  panel().querySelector('[data-account-do="ruleDay"]').dispatchEvent(new MouseEvent("click", { bubbles: true }));
+  await until(() => panel().querySelector('tr[data-detail-key^="ruleDay:"]'), "the day opened");
+  same("a day's bar opens its trades", [...panel().querySelectorAll('tr[data-detail-key^="ruleDay:"] tbody > tr')].map((row) => cells(row)[3]).sort(), ["停損", "都有守"]);
+  if (panel().querySelector('[data-account-do="scope"]')) fail("the rules count every trade");
+  await act("askEnd");
+  await act("endRules");
+  await until(() => text(panel()).includes("還沒有規則"), "no rules any more");
+  same("ended", rules, null);
+  delete custom["/daytrade-review/rules"];
+  // 進場: choosing a trait leaves the trades that had it; choosing it again lets go.
+  await toPart("entry");
+  const listed = () => [...panel().querySelectorAll("tr[data-row-key]")];
+  await until(() => listed().length === 3 || listed().length === 2, "every trade");
+  plainly("進場");
+  await act("like", "weekday|0");
+  await until(() => panel().querySelectorAll(".account-chip.is-on").length === 1 && asked("/daytrade-review/markets").at(-1).includes("weekday=0"), "only that weekday's");
+  await act("like", "side|long");
+  await until(() => asked("/daytrade-review/markets").at(-1).includes("side=long") && listed().length === 1, "both traits");
+  await click(panel().querySelector('[data-account-do="tryPlan"]'));
+  same("a kind of day not to trade in", [review.part, review.plan.avoid], ["plan", ["side.long+weekday.0"]]);
+  await act("planNone");
+  await toPart("entry");
+  await act("likeNone");
+  await until(() => !panel().querySelector(".account-chip.is-on"), "all of them again");
+  const combos = panel().querySelectorAll(".account-heat button");
+  if (!combos.length) fail("how 大盤 and the stock stood at an entry");
+  await click(combos[0]);
+  same("a combination lists its trades", picked().length > 0, true);
+  await act("window", "recent");
+  same("another way of telling drops the pick", panel().querySelector("[data-account-picked]"), null);
+  for (const button of [...panel().querySelectorAll('[data-account-do="dimension"]')]) {
+    await act("dimension", button.dataset.accountValue);
+    if (!rows().length) fail(`no groups for ${button.dataset.accountValue}`);
+  }
+  // 抱單和出場, how it went: 全部, 多單 and 空單 apart; a row lists its trades, and a trade opens there.
+  await toPart("path");
+  same("both sides together, and the one that traded", panel().querySelectorAll(".account-shares").length, 2);
+  // Another way of leaving, tried on every way a trade ended: its own figures, and all of its values once it is chosen.
+  await act("way", "back");
+  const longs = answers["/daytrade-review?market=%E5%8F%B0%E8%82%A1&stop=5"].swings.sides[1].ends.find((end) => end.count), kind = () => panel().querySelector(`[data-morph-key="end:long:${longs.key}"]`);
+  const figuresAt = (at) => { const { profit: made, change, count, wins } = longs.tried.back; return [longs.profit, made[at], change[at], `${count[at]} 筆`, `${longs.wins} 筆`, `${wins[at]} 筆`].map((value) => (typeof value === "number" ? Math.abs(value).toLocaleString("en-US") : value)); };
+  same("what coming back to the entry makes of them", [...kind().querySelectorAll(".account-tile > b")].map(text), figuresAt(4));
+  await act("back", "4");
+  await act("back", "3");
+  await act("back", "2");
+  same("less moves the figures at once", [...kind().querySelectorAll(".account-tile > b")].map(text), figuresAt(1));
+  for (const [name, said] of [["take", "賺到 10 Tick 就出場"], ["trail", "賺到 5 Tick 後，從最高點跌回 5 Tick 就出場"]]) {
+    await act("way", name);
+    same(`${name}: its own number`, panel().querySelectorAll(`.account-stepper [data-account-do="${name}"]`).length, 2);
+    await toPart("stops");
+    if (!text(panel()).includes(said)) fail(`what ${name} does is said`);
+    await toPart("path");
+  }
+  await act("way", "longer");
+  same("a long and a short held on are never added up", panel().querySelectorAll(".account-shares").length, 1);
+  await act("way", "back");
+  await click(panel().querySelector('[data-account-do="tryPlan"]'));
+  same("the way goes to 調整試算", [review.part, review.plan.on, review.plan.back], ["plan", ["back"], 2]);
+  await until(() => asked("/daytrade-review/plan").at(-1).includes("back=2") && text(panel()).includes("條件 1 個"), "the way tried there");
+  await act("planNone");
+  await toPart("path");
+  await act("pick", "end:long:clean_win");
+  same("the long that was never under water", picked().map((row) => cells(row)[1]), ["2317鴻海"]);
+  await click(picked()[0]);
+  await until(() => panel().querySelectorAll("[data-account-picked] tr[data-row-detail] svg").length === 3, "the trade opens under its row");
+  const sheet = () => Object.fromEntries([...panel().querySelectorAll("[data-account-picked] tr[data-row-detail] .account-sheet-group")].map((group) => [text(group.firstElementChild), [...group.lastElementChild.children].map((item) => text(item.firstElementChild))]));
+  same("its figures in groups, none for the day before that is not held", Object.keys(sheet()), ["交易", "過程"]);
+  same("what it was", sheet().交易, ["方向", "進場（買）", "出場（賣）", "抱", "最好", "最差", "報酬率"]);
+  if (/--/.test(text(panel().querySelector("[data-account-picked] tr[data-row-detail] .account-sheet")))) fail("what never happened is left out");
+  await act("sources");
+  same("where it was read from, once asked for", Object.keys(sheet()).slice(-3), ["帳本", "金額", "行情"]);
+  await act("sources");
+  same("and put away again", Object.keys(sheet()).length, 2);
+  same("the page stays", [state.account.currentView, review.part], ["daytrade", "path"]);
+  // When to leave: one rule over one kind of trades; a winner held on is 多單 and 空單 each for itself.
+  await toPart("stops");
+  await act("way", "under");
+  if (!text(panel()).includes("連續賠 1 時 0 分 沒回來")) fail(`under water that long: ${text(panel()).slice(0, 400)}`);
+  await act("way", "stop");
+  if (!text(panel()).includes("第 5 個 Tick 變賣一，就賣在買一")) fail("a stop's result");
+  plus(panel(), 5);
+  if (!text(panel()).includes("第 10 個 Tick 變賣一，就賣在買一")) fail("the stop is shown at once");
+  await until(() => asked("/daytrade-review").at(-1) === "/api/actual-account/daytrade-review?market=台股&stop=10", "the stop asked for");
+  for (let time = 0; time < 5; time += 1) stepper(panel()).firstElementChild.click();
+  await until(() => review.askedStop === 5, "the stop back at 5");
+  await act("pick", "cut-loss");
+  same("the pairs a stop saves on", picked().map((row) => cells(row)[1]), ["2603長榮"]);
+  await act("way", "longer");
+  const time = panel().querySelector('[data-account-input="hold"]');
+  time.value = time.max;
+  time.dispatchEvent(new Event("input", { bubbles: true }));
+  plainly("抱單和出場");
+  if (text(panel().querySelector(".account-slider b")) !== "收盤" || !text(panel()).includes("沒有賺錢的單")) fail(`多單 and 空單 held to the close: ${leads()}`);
+  same("each winner at that time", rows().map((row) => cells(row)[1]), ["2317鴻海"]);
+  // 被軋: out, held, added to and turned round, from the same minute.
+  await toPart("squeeze");
+  plainly("被軋時怎麼做");
+  same("four ways from one moment", leads().length, 4);
+  same("the trade that was", listed().map((row) => cells(row)[1]), ["2603長榮"]);
+  const [, , added] = leads();
+  await act("until", "0");
+  if (leads()[2] === added) fail("another moment to look at is another result");
+  // The losing trades one by one.
+  await toPart("loss");
+  const losers = () => [...panel().querySelectorAll(".account-stocks-item > span:first-child")].map(text), chosenTitle = () => text(panel().querySelector(".account-column .account-title"));
+  same("the losing stocks, the largest loss first", [losers(), chosenTitle()], [["2317鴻海", "2603長榮"], "2317鴻海"]);
+  if (!text(panel()).includes("沒走勢")) fail("a loss without its day's path says so");
+  await act("lossStock", "2603");
+  await until(() => panel().querySelectorAll(".account-column svg").length === 3, "the chosen trade's minutes, its day and what the market did");
+  same("the chosen stock's losses", [chosenTitle(), rows().length, panel().querySelectorAll("tr.is-on").length], ["2603長榮", 1, 1]);
+  if (!panel().querySelector(".account-chart-touch")) fail("where the stop was touched is marked");
+  await act("reason", "market:part");
+  same("a reason leaves the stocks lost for it", losers(), ["2603長榮"]);
+  await act("reason");
+  same("all of them again", losers().length, 2);
+  // 一天的節奏
+  await toPart("rhythm");
+  same("a day of two trades has two bars", [...panel().querySelectorAll(".account-chart-day")].map((day) => day.querySelectorAll(".account-chart-holding").length), [2]);
+  const step = dots().length;
+  await act("after", "growth");
+  same("the same steps on the other scale", dots().length, step);
+  await act("pick", "trait:order:2");
+  same("the second trades of a day", picked().length, 1);
+  await toPart("overview");
+  same("another part drops the pick", panel().querySelector("[data-account-picked]"), null);
+  // ---- 當沖 minute by minute: a share, a part of a bar or a minute leads to the trades it is counted from.
+  Object.assign(review, { stop: 5, askedStop: 5 });
+  await toPart("every");
+  await until(() => panel().querySelectorAll(".account-minutes").length === 2, "each trade with its minutes");
+  plainly("每一筆");
+  const figures = () => [...panel().querySelectorAll(".account-fact")];
+  if (panel().querySelectorAll(".account-split-row").length < 3) fail("the ways the trades divide");
+  const firsts = answers["/daytrade-review/every?market=%E5%8F%B0%E8%82%A1"].splits[0].values.find(({ key }) => key === "up");
+  await act("split", "first|up");
+  await until(() => panel().querySelectorAll(".account-minutes").length === firsts.count, "only those that set off so");
+  await act("splitNone");
+  await until(() => panel().querySelectorAll(".account-minutes").length === 2, "all of them again");
+  await act("order", "loss");
+  same("the largest loss first", cells(panel().querySelector("tr[data-row-key]"))[1], "2603長榮");
+  await click(panel().querySelector("tr[data-row-key]"));
+  await until(() => panel().querySelectorAll("tr[data-row-detail] .account-chart-minute").length > 5, "a trade opens to its minutes");
+  const share = figures().find((fact) => !fact.disabled), counted = Number(text(share.querySelector("i")).match(/^\d+/)[0]);
+  await click(share);
+  same("a figure lists the trades it is counted from", picked().length, counted);
+  for (const [part, marks] of [["direction", ".account-chart-share"], ["stocks", ".account-trait.is-course"], ["earn", ".account-chart-way"], ["flow", ".account-chart-share"], ["usual", ".account-chart-way"], ["clock", ".account-chart-way"], ["settled", ".account-chart-way"]]) {
+    await toPart(part);
+    await until(() => panel().querySelector(marks), `${part} drawn`);
+    plainly(part);
+    if (/NaN|undefined/.test(panel().innerHTML)) fail(`${part} has a number that is none`);
+  }
+  await toPart("again");
+  const slider = panel().querySelector('[data-account-input="minute"]');
+  slider.value = "5";
+  slider.dispatchEvent(new Event("input", { bubbles: true }));
+  if (!text(panel()).includes("第 5 分")) fail("a minute is shown at once");
+  await until(() => asked("/daytrade-review/progress").at(-1).includes("at=5"), "its trades asked for once it rests");
+  same("the slider stays the same element", panel().querySelector('[data-account-input="minute"]') === slider, true);
+  await toPart("stops");
+  await act("way", "percent");
+  if (!text(panel()).includes("賠到投入金額的 1% 就出場")) fail("a stop by the money put in");
+  await act("way", "notyet");
+  if (!text(panel()).includes("還沒賺過，就出場")) fail("leaving what has not come to a profit");
+  plainly("停損試算");
+  await click(panel().querySelector('[data-account-do="tryPlan"]'));
+  same("it goes to 調整試算 as a time with its own condition", [review.part, review.plan.on, review.plan.cut_way], ["plan", ["cut"], "notyet"]);
+  Object.assign(review, { plan: { ...review.plan, on: [], cut: 60, cut_way: "losing" }, askedPlan: { ...review.plan, on: [], cut: 60, cut_way: "losing" }, minute: 60, askedMinute: 60 });
+  await toPart("after");
+  await until(() => panel().querySelector(".account-chart-way"), "what holding on adds");
+  Object.assign(review, { way: "stop" });
+  await act("leftBy", "rule");
+  await until(() => asked("/daytrade-review/after").at(-1).includes("source=stop&value=5"), "after a stop instead");
+  await toPart("big");
+  await until(() => panel().querySelectorAll(".account-trait.is-shares").length > 0, "the largest losses beside every holding");
+  plainly("大賠單");
+  same("the largest loss first", [...panel().querySelectorAll("tr[data-row-key]")].map((row) => cells(row)[1]), ["2317鴻海", "2603長榮"]);
+  await act("big", "5");
+  await until(() => asked("/daytrade-review/big").at(-1).includes("count=5"), "fewer of them");
+  await click(panel().querySelectorAll("tr[data-row-key]")[1]);
+  await until(() => text(panel().querySelector("tr[data-row-detail]") || panel()).includes("守 5 Tick，差"), "what is known of one opens under it");
+  await toPart("overview");
+  const reviews = asked("/daytrade-review").length;
+  await act("fill");
+  await until(() => text(panel()).includes("補齊中 0 / 2"), "the run's progress");
+  run = { ...run, state: "QUOTA_FULL", done: 1, error: "額度用完" };
+  await until(() => text(panel()).includes("額度用完"), "why a run stopped");
+  same("the review is asked again after a run", asked("/daytrade-review").length, reviews + 1);
+
+  // ---- 資料檢查
+  await show("errors");
+  const checks = [...panel().querySelectorAll(".settings-group .settings-item")].map(text);
+  if (!checks.some((check) => check.includes("同日、同價、同量的交易") && check.includes("1 組"))) fail(`the repeated trade: ${checks}`);
+  same("its trades", panel().querySelectorAll("tbody > tr").length, 2);
+
+  // ---- a new dashboard: every question is asked again, and the page is written in place.
+  await show("pairs");
+  const before = asked("/pairs").length;
+  custom["/pairs"] = () => new Promise((resolve) => { answer = resolve; });
+  await page.refreshAccountLedgerPage(false);
+  await wait(60);
+  same("the old rows until the new answer", rows().length > 0, true);
+  same("asked once again", asked("/pairs").length, before + 1);
+  answer({ ok: true, available: false, ledger_state: { reason: "帳務需要重新計算" } });
+  await until(() => text(panel()).includes("帳務需要重新計算"), "a ledger awaiting its rebuild says so");
+  delete custom["/pairs"];
+  await page.refreshAccountLedgerPage(false);
+  await until(() => rows().length === 4, "the pairs once it is computed");
+  const kept = rows()[3];
+  await page.refreshAccountLedgerPage(false);
+  await wait(80);
+  await settled();
+  same("asked again for the refresh", asked("/pairs").length, before + 3);
+  if (rows()[3] !== kept) fail("a refresh keeps the rows' elements");
+
+  // A dashboard that cannot be read keeps what is shown and says so.
+  custom["/dashboard"] = { ok: false, error: "MONITOR_RUNTIME_NOT_READY" };
+  await page.refreshAccountLedgerPage(false);
+  same("the load error", text(document.getElementById("actualAccountLoadErrorBanner")), "帳務資料讀取失敗：MONITOR_RUNTIME_NOT_READY");
+  if (rows()[3] !== kept) fail("an unread dashboard keeps the last pairs");
+  delete custom["/dashboard"];
+
+  // ---- the other ledger starts over
+  state.pageState.pairs.query = "2317";
+  document.querySelector('[data-account-mode-tab="paper"]').click();
+  await until(() => reads.some((read) => read.startsWith("/api/paper-wallet/")), "the paper ledger is read");
+  await settled();
+  same("the ledger pressed", [...document.querySelectorAll('.account-mode-seg [aria-pressed="true"]')].map(text), ["模擬"]);
+  same("模擬帳務", [state.account.mode, state.pageState.pairs.query, document.body.dataset.dockTradeEntry], ["paper", "", "hidden"]);
+  same("委託紀錄 is the paper ledger's, 美股 the actual one's", [document.querySelector('[data-account-view="orders"]').hidden, document.querySelector(".account-market-switch").hidden], [false, true]);
+  page.disposeAccountPage();
+  same("leaving gives the dock its 新增交易 back", document.body.dataset.dockTradeEntry, undefined);
+});

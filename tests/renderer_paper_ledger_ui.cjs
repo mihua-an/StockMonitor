@@ -6,7 +6,7 @@ const { fixViewport } = require("./support/fixed_viewport.cjs");
 // one's 成交均價 / 股數 / time and its 買進 / 賣出, a cancelled one grey at the bottom; a row opens to its 委託 and 成交
 // lines), the 已實現 tab (a pair opens to 買入 / 賣出 × 時間, 單價, 價金 with fee and tax, 報酬率), the lists' scrollbar
 // under their column titles, 未實現 rows (unsigned) and the figures at the bottom (a holding without a price leaves them
-// "-"), and 刪改: it selects the order's stock, swaps 未實現 for the panel, 刪單
+// "--"), and 刪改: it selects the order's stock, swaps 未實現 for the panel, 刪單
 // defaults to everything left and sends cancel or reduce, 改價 steps by the 升降單位 and stops at 漲停 / 跌停, the digits
 // take 昨收's side, a 買賣報價 price fills it, 確認改價 sends replace and 未實現 comes back. 下單: 委託's search box (at the
 // end of its title row) opens the 下單 panel of the stock found in place of 未實現 -- its 買賣報價 (5 levels, 價格 / 漲跌 row)
@@ -35,15 +35,15 @@ async function scenario(base, pricePolicy) {
   // The ledger's closing terms (AccountingCore.closing_terms at 2.8 折): stock and ETF 證交稅.
   const terms = (tax) => ({ amount_rounding: "floor", fee_rate: "0.000399", min_fee: "1", fee_rounding: "ceil", sell_tax_rate: tax, tax_rounding: "floor" });
   const stock = terms("0.003"), etf = terms("0.001");
-  // A holding without a live price: its P&L and the totals are null ("-" on screen), never 0; the cost still adds up.
+  // A holding without a live price: its P&L and the totals are null ("--" on screen), never 0; the cost still adds up.
   const partial = unrealizedRows([{ code: "2330", position_qty: 1000, avg_cost: 1000, cost_amount: 1000000, closing_terms: stock },
     { code: "2317", position_qty: 2000, avg_cost: 200, cost_amount: 400000, closing_terms: stock }],
     (code) => (code === "2330" ? 1010 : null));
-  if (partial.rows[1].pnl !== null || partial.totals.pnl !== null || partial.totals.value !== null || partial.totals.cost !== 1400000
-    || partial.missing.join() !== "2317") fail(`a missing price: ${JSON.stringify(partial)}`);
+  if (partial.rows[1].unrealized_pnl !== null || partial.totals.pnl !== null || partial.totals.value !== null || partial.totals.rate !== null
+    || partial.totals.cost !== 1400000) fail(`a missing price: ${JSON.stringify(partial)}`);
   // A short (qty < 0): 成本 is what the sell brought in, closing is buying back -- 480,000 + fee 192 against 489,830.
   const short = unrealizedRows([{ code: "4958", position_qty: -1000, avg_cost: 489.83, cost_amount: 489830, closing_terms: stock }], () => 480);
-  if (short.rows[0].pnl !== 9638 || short.rows[0].qty !== -1000 || short.totals.cost !== 489830 || short.totals.value !== 499468)
+  if (short.rows[0].unrealized_pnl !== 9638 || short.rows[0].qty !== -1000 || short.totals.cost !== 489830 || short.totals.value !== 499468)
     fail(`a short: ${JSON.stringify(short)}`);
 
   const order = (id, extra) => ({ order_id: id, trading_date: "2026-10-16", created_at: "09:30:00", code: "2330", name: "台積電", side: "買進",
@@ -96,7 +96,10 @@ async function scenario(base, pricePolicy) {
       limitUp: 52.9, limitDown: 43.35, bidLevels: levels(48.6, 0.05, -1), askLevels: levels(48.65, 0.05, 1) }),
   };
   const selected = [];
-  const bookListeners = [];
+  // stock -> what its open panel is handed (stock_books.js): the page's selection has no part in it.
+  const bookListeners = new Map();
+  const stockBooks = { follow: (code, fn) => { bookListeners.set(code, fn); setTimeout(() => books[code] && fn(books[code]), 0); return () => bookListeners.delete(code); } };
+  window.__ledgerFollowed = () => [...bookListeners.keys()];
   let symbol = "2330";
   // The page's selection service hands the reason to the market panel state (realtime.js persistSelectedSymbol), which
   // throws on a reason it does not know: 刪改 once sent one (10-19 error.log), so the fake goes through the real check.
@@ -111,11 +114,10 @@ async function scenario(base, pricePolicy) {
   };
   window.__ledgerSearched = searched;
   window.__ledgerBooks = books;
-  window.__ledgerPushBook = (vm) => bookListeners.forEach((fn) => fn(vm));
-  const context = { mode: "live", services: { paperOrders: store, paperHoldings, positionMarks, selection: { select }, productSearch },
+  window.__ledgerPushBook = (vm) => bookListeners.get(vm.code)?.(vm);
+  const context = { mode: "live", services: { paperOrders: store, paperHoldings, positionMarks, selection: { select }, productSearch, stockBooks },
     symbolStore: { getSelectedSymbol: () => symbol, subscribe: () => () => {} },
-    dataSource: { subscribe: (name, fn) => { if (name === "orderbook") bookListeners.push(fn); return () => {}; },
-      invalidate: (name, { symbol: code } = {}) => setTimeout(() => books[code] && bookListeners.forEach((fn) => fn(books[code])), 0) } };
+    dataSource: { subscribe: () => () => {}, invalidate: () => {} } };
 
   const main = document.querySelector("main");
   main.innerHTML = '<div id="ledger" style="width:1100px;height:560px"></div>';
@@ -150,23 +152,30 @@ async function scenario(base, pricePolicy) {
   if (buy.cells[0].textContent !== "台積電" || colour(buy.cells[0].firstElementChild) !== red) fail(`buy name: ${buy.cells[0].outerHTML}`);
   if (sell.cells[0].textContent !== "鴻海" || colour(sell.cells[0].firstElementChild) !== green) fail(`sell name: ${sell.cells[0].outerHTML}`);
   // A working order: 委託價, 成交／委託, its state, 刪改.
-  if (cellsOf(buy) !== "台積電|1,040|1／3 張|部分成交|刪改" || !buy.cells[4].querySelector("[data-ledger-edit]")) fail(`a working order: ${cellsOf(buy)}`);
+  if (cellsOf(buy) !== "台積電|1,040.00|1／3 張|部分成交|刪改" || !buy.cells[4].querySelector("[data-ledger-edit]")) fail(`a working order: ${cellsOf(buy)}`);
   // A filled one: 成交均價, 股數, its last fill's time, its side in 刪改's place (text, coloured; 使用者 11-04).
-  if (cellsOf(filled) !== "聯發科|1,315|1,000 股|09:12:40|賣出" || filled.querySelector("button") || colour(filled.cells[4].firstElementChild) !== green)
+  if (cellsOf(filled) !== "聯發科|1,315.00|1,000 股|09:12:40|賣出" || filled.querySelector("button") || colour(filled.cells[4].firstElementChild) !== green)
     fail(`a filled order: ${cellsOf(filled)}`);
   if (colour(filled.cells[1]) !== grey) fail("a filled order is grey");
   // A cancelled one: grey, its state, no side, no 刪改.
-  if (cellsOf(done) !== "長榮|198|0／1 張|已取消|" || done.querySelector("button") || done.cells[0].firstElementChild || colour(done.cells[0]) !== grey)
+  if (cellsOf(done) !== "長榮|198.00|0／1 張|已取消|" || done.querySelector("button") || done.cells[0].firstElementChild || colour(done.cells[0]) !== grey)
     fail(`a cancelled order: ${cellsOf(done)}`);
   // A trade typed in by hand is a filled row too.
-  if (cellsOf(manual) !== "長榮|199|2,000 股|09:40:10|買進") fail(`a trade by hand: ${cellsOf(manual)}`);
+  if (cellsOf(manual) !== "長榮|199.00|2,000 股|09:40:10|買進") fail(`a trade by hand: ${cellsOf(manual)}`);
+  // In a narrow pane too a price with its two decimals is whole.
+  host.style.width = "620px";
+  await settle();
+  const cut = [...host.querySelectorAll('[data-role="ledger-orders"] tr[data-row-key] > td:nth-child(2)')].filter((cell) => cell.scrollWidth > cell.clientWidth).map((cell) => cell.textContent);
+  host.style.width = "1100px";
+  await settle();
+  if (cut.length) fail(`a price is cut in a narrow pane: ${cut}`);
   // Opened: its lines under the same columns -- the order (委託時間 to the minute, the price it was placed at, 股數),
   // then each 改價 (the new price) and each fill, in time order (使用者 11-11: 改價 is the same order).
   buy.click();
   await wait(450);
   const detail = $('tr[data-detail-key="o:PO-20261016-0001"]');
   const lines = detail ? [...detail.querySelectorAll(".paper-ledger-lines tr")].map((r) => [...r.cells].map((c) => c.textContent).join("|")) : [];
-  if (lines.join(";") !== "09:30|1,045|3,000 股||委託;09:30|1,040|||改價;09:31|1,040|1,000 股||成交") fail(`the opened order: ${lines.join(";")}`);
+  if (lines.join(";") !== "09:30|1,045.00|3,000 股||委託;09:30|1,040.00|||改價;09:31|1,040.00|1,000 股||成交") fail(`the opened order: ${lines.join(";")}`);
   if (!buy.classList.contains("expanded")) fail("the opened row is marked");
   const lineCells = [...detail.querySelector(".paper-ledger-lines tr").cells].map((c) => Math.round(c.getBoundingClientRect().left));
   const rowCells = [...buy.cells].map((c) => Math.round(c.getBoundingClientRect().left));
@@ -185,13 +194,14 @@ async function scenario(base, pricePolicy) {
   $('[data-ledger-tab="realized"]').click();
   await settle();
   if (!$('[data-role="ledger-orders-view"]').hidden || $('[data-role="ledger-realized-view"]').hidden) fail("已實現 replaces 委託・成交");
+  if ([...host.querySelectorAll('[data-ledger-tab][aria-pressed="true"]')].map((b) => b.dataset.ledgerTab).join() !== "realized") fail("已實現 is the pressed one");
   if ($('[data-ledger-tab="realized"]').textContent !== "已實現") fail("the tab carries no amount");
   const pair = $('[data-role="ledger-realized"] tr[data-row-key="r:7"]');
-  if (cellsOf(pair) !== "華邦電|2,000|142|144|3,242" || colour(pair.cells[4].firstElementChild) !== red) fail(`a pair: ${cellsOf(pair)}`);
+  if (cellsOf(pair) !== "華邦電|2,000|142.00|144.00|3,242" || colour(pair.cells[4].firstElementChild) !== red) fail(`a pair: ${cellsOf(pair)}`);
   pair.click();
   await wait(450);
   const pairRows = [...host.querySelectorAll('tr[data-detail-key="r:7"] .ledger-pair tr')].map((r) => [...r.cells].map((c) => c.textContent).join("|"));
-  if (pairRows.join(";") !== "|買入|賣出;時間|09:33|09:05;單價|142|144;價金|284,162|287,404;報酬率|1.14%") fail(`the opened pair: ${pairRows.join(";")}`);
+  if (pairRows.join(";") !== "|買入|賣出;時間|09:33|09:05;單價|142.00|144.00;價金|284,162|287,404;報酬率|1.14%") fail(`the opened pair: ${pairRows.join(";")}`);
   $('[data-ledger-tab="orders"]').click();
   await settle();
 
@@ -210,7 +220,8 @@ async function scenario(base, pricePolicy) {
   tsmc.click();
   await wait(450);
   const figures = [...host.querySelectorAll('tr[data-detail-key="p:2330"] .paper-ledger-figure')].map((f) => [...f.children].map((c) => c.textContent).join("|"));
-  if (figures.join(";") !== "均價|1,030.58;市價|1,040;成本|1,030,580;現值|1,036,465") fail(`the opened holding: ${figures.join(";")}`);
+  if (getComputedStyle(tsmc.cells[0]).backgroundColor !== "rgb(18, 53, 87)") fail(`the opened row's colour, --row-expanded-bg on every table: ${getComputedStyle(tsmc.cells[0]).backgroundColor}`);
+  if (figures.join(";") !== "均價|1,030.58;市價|1,040.00;成本|1,030,580;現值|1,036,465") fail(`the opened holding: ${figures.join(";")}`);
   const [avgBox, markBox, costBox] = [...host.querySelectorAll('tr[data-detail-key="p:2330"] .paper-ledger-figure')].map((f) => f.getBoundingClientRect());
   if (!(Math.abs(avgBox.top - markBox.top) < 1 && markBox.left > avgBox.left && costBox.top > avgBox.top && Math.abs(costBox.left - avgBox.left) < 1)) fail("均價 市價 on the first line, 成本 現值 under them");
   if (!tsmc.classList.contains("expanded")) fail("the opened holding is marked");
@@ -272,7 +283,7 @@ async function scenario(base, pricePolicy) {
   await wait(30);
   $('[data-ledger-mode="price"]').click();
   if (amount.value !== "212.5" || $('[data-ledger-action="confirm"]').textContent !== "確認改價") fail(`改價 starts at the order's price: ${amount.value}`);
-  if (text('[data-role="ledger-amount-label"]') !== "價格" || text('[data-role="ledger-amount-note"]') !== "原 212.5") fail(`改價's row: ${text('[data-role="ledger-amount-label"]')} ${text('[data-role="ledger-amount-note"]')}`);
+  if (text('[data-role="ledger-amount-label"]') !== "價格" || text('[data-role="ledger-amount-note"]') !== "原 212.50") fail(`改價's row: ${text('[data-role="ledger-amount-label"]')} ${text('[data-role="ledger-amount-note"]')}`);
   if (getComputedStyle(amount).color !== green) fail("212.5 under 昨收 213 is green");
   amount.value = "233.5"; amount.dispatchEvent(new Event("input", { bubbles: true }));
   plus.click();

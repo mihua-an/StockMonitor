@@ -42,6 +42,15 @@ class FutuDaemonClient(Protocol):
 
 
 @runtime_checkable
+class ProviderHttp(Protocol):
+    """A provider process's HTTP surface (api/provider_http_client.py ProviderHttpClient, or a disabled source)."""
+
+    def get_json(self, path: str, *, params: Document | None = None, timeout: float = 3.0) -> Document: ...
+
+    def post_json(self, path: str, body: Document | None = None, *, params: Document | None = None, timeout: float = 8.0) -> Document: ...
+
+
+@runtime_checkable
 class EventArchive(Protocol):
     """Past trading days' analysis events (service/market/projection/analysis_event_archive.py)."""
 
@@ -64,10 +73,30 @@ class ReplayService(Protocol):
 
 
 @runtime_checkable
+class SimulatorDays(Protocol):
+    """交易模擬's recorded days (service/trade_simulator/reads.py)."""
+
+    def days(self) -> Document: ...
+
+    def session(self, day: str) -> Document | None: ...
+
+    def file(self, day: str, name: str) -> Any: ...
+
+
+@runtime_checkable
+class PracticeRecord(Protocol):
+    """交易模擬's finished rounds (service/trade_simulator/rounds.py)."""
+
+    def read(self) -> list[Document]: ...
+
+    def add(self, raw: Any) -> list[Document]: ...
+
+
+@runtime_checkable
 class DayTradeLedger(Protocol):
     """The actual-account ledger's day-trade reads that the replay page lists (交易明細)."""
 
-    def get_daytrade_history(self, *args: Any, **kwargs: Any) -> Any: ...
+    def get_realized(self, *args: Any, **kwargs: Any) -> Any: ...
 
 
 @runtime_checkable

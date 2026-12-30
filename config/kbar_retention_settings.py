@@ -9,8 +9,8 @@ along the chain. Daily bars are kept forever and are no field here.
 """
 from __future__ import annotations
 
-from datetime import date
 from calendar import monthrange
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
@@ -61,9 +61,14 @@ def active_months(config_root: Path | None = None) -> dict[str, int]:
     return dict(((document or {}).get("values") or defaults()).get("months") or defaults()["months"])
 
 
-def horizons(today: date, config_root: Path | None = None) -> dict[str, str]:
-    """The oldest date each intraday timeframe a chart shows can reach: its own retention. 3 minutes is read from the
-    1-minute rows, so it lasts as long as they do."""
+def _taipei_today() -> date:
+    """The clock retention ages every market's dates against (kbar_store.rs today)."""
+    return datetime.now(timezone(timedelta(hours=8))).date()
+
+
+def horizons(config_root: Path | None = None, *, today: date | None = None) -> dict[str, str]:
+    """The oldest date each intraday timeframe a chart shows can reach today: its own retention, whatever the market. 3
+    minutes is read from the 1-minute rows, so it lasts as long as they do."""
     months = active_months(config_root)
-    reach = {timeframe: months_before(today, count).isoformat() for timeframe, count in months.items()}
+    reach = {timeframe: months_before(today or _taipei_today(), count).isoformat() for timeframe, count in months.items()}
     return {**reach, "3": reach["1"]}

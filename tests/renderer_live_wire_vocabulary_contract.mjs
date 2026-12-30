@@ -31,7 +31,8 @@ const RENDERER_SOURCE = readFileSync(
 
 // What Market Runtime can actually put on the wire.
 const emitted = new Set(
-  [...RUNTIME_SOURCE.matchAll(/"type"\s*:\s*"([a-z][a-z0-9._]*)"/g)].map((match) => match[1]),
+  // As a json! literal, as bytes written straight into a frame, or as a wire::Message's kind.
+  [...RUNTIME_SOURCE.matchAll(/(?:\\?"type\\?"|\bkind)\s*:\s*\\?"([a-z][a-z0-9._]*)\\?"/g)].map((match) => match[1]),
 );
 assert.ok(
   emitted.size >= 10 && emitted.has('view.delta') && emitted.has('view.snapshot'),

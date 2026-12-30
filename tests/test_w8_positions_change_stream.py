@@ -97,8 +97,8 @@ def served_ledger(tmp_path, monkeypatch):
 
     ledger = _ledger(tmp_path, monkeypatch)
     app = FastAPI()
-    app.include_router(create_actual_account_router(ledger, object(), ledger.sync_service, ledger.report_publisher))
-    app.include_router(create_paper_wallet_router(ledger))
+    app.include_router(create_actual_account_router(ledger, object(), ledger.sync_service, ledger.report_publisher, object()))
+    app.include_router(create_paper_wallet_router(ledger, object()))
     with socket.socket() as probe:
         probe.bind(("127.0.0.1", 0))
         port = probe.getsockname()[1]

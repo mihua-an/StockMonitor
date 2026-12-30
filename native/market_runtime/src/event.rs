@@ -132,6 +132,11 @@ pub enum Payload {
         /// futures reference whose source it recognises.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         reference_source: Option<String>,
+        /// A futures contract's last trading day (YYYY-MM-DD, the contract table's delivery date), stated by the
+        /// provider for the contract a partition carries: on that date its DAY session closes early
+        /// (crate::calendar `last_trading_day_intervals`, TAIFEX 13:30 instead of 13:45).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        last_trading_day: Option<String>,
     },
     /// Source connectivity/coverage transitions (connected, disconnected, resubscribed, gap). Persisted so a replay
     /// reproduces exactly which minutes were unobserved rather than traded-with-zero-volume.
@@ -431,6 +436,13 @@ impl MarketEvent {
     pub fn is_clock(&self) -> bool {
         matches!(self.payload, Payload::Clock { .. })
     }
+    /// Whether Market Runtime judges this event's print at ingest (Engine::classify_print) and stores `auction` and
+    /// `after_hours` with it: a Taiwan stock's (Shioaji STK, its day session). A reader takes those flags as they are;
+    /// of any other market they say nothing.
+    pub fn has_print_flags(&self) -> bool {
+        self.provider.eq_ignore_ascii_case("shioaji") && self.market == "STK" && self.session == "DAY"
+    }
+
     /// 試撮 (call-auction indicative) data -- a simtrade print or a futures quote marked simulated.
     pub fn is_indicative(&self) -> bool {
         match &self.payload {
@@ -475,7 +487,7 @@ pub fn preopen_at(market: &str, ts_ns: i64) -> bool {
         return false;
     }
     let Some((_, minute)) = market_local_minute(market, ts_ns) else { return false };
-    let key = crate::calendar::CalKey { source: "shioaji", market, session: None, date: None };
+    let key = crate::calendar::CalKey { source: "shioaji", market, session: None, date: None, last_trading_day: false };
     let segments = crate::calendar::Calendar::bundled().segments(key);
     segments.iter().enumerate().any(|(i, segment)| {
         // The session before the first one of a day is the day before's last (its end a day earlier).
@@ -498,8 +510,6 @@ pub fn preopen_at(market: &str, ts_ns: i64) -> bool {
 /// the first that belongs to the night that opens that day (14:30). Both lie in gaps between sessions.
 const FUT_DAY_FROM: i32 = 6 * 60;
 const FUT_NIGHT_FROM: i32 = 14 * 60 + 30;
-/// A NIGHT minute below this is past midnight (the night opens at 15:00).
-pub const NIGHT_OPEN_MINUTE: i32 = 15 * 60;
 
 /// The source a market's events come from, for a request that names none.
 pub fn source_for_market(market: &str) -> &'static str {

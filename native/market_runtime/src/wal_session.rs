@@ -17,6 +17,7 @@
 //!   may be missing.
 
 use crate::event::{days_from_civil, parse_calendar_date, MarketEvent, Payload, CLOCK_CODE};
+use crate::rollover::TradingCalendar;
 use crate::state::Engine;
 use crate::voided::Voided;
 use crate::wal::{read_record_bytes, segment_ids, segment_path, taipei_day, RawRecord, WAL_MAGIC};
@@ -45,7 +46,8 @@ pub struct Ledger {
     pub out_of_order: u64,
     /// Events the producer said it dropped before this one (sum of flags.gap_before): loss.
     pub producer_dropped: u64,
-    /// Prints the broker re-sent (the 14:30 copy of the close) in a WAL written before the ingest dropped them.
+    /// Prints the source re-sent (the 14:30 copy of the close, OpenD's old prints) in events recorded before the ingest
+    /// dropped them.
     pub resent_prints: u64,
 }
 
@@ -132,12 +134,11 @@ fn read_segment(dir: &Path, segment: u64, patterns: &[Vec<u8>], symbols: &[Strin
     read
 }
 
-/// The WAL's segments that may hold `trading_date`: every one last written on or after the day before it.
-fn candidate_segments(dir: &Path, trading_date: &str) -> std::io::Result<Vec<u64>> {
-    let floor = match parse_calendar_date(trading_date) {
-        Some((y, m, d)) => days_from_civil(y, m, d) - 1,
-        None => i64::MIN,
-    };
+/// The WAL's segments that may hold `trading_date`: every one last written on or after the trading day before it. A day's
+/// first events -- its official references -- come once that one has ended, which before a holiday is days earlier.
+fn candidate_segments(dir: &Path, trading_date: &str, calendar: &TradingCalendar) -> std::io::Result<Vec<u64>> {
+    let day = |date: &str| parse_calendar_date(date).map(|(y, m, d)| days_from_civil(y, m, d));
+    let floor = calendar.previous_trading_day(trading_date).and_then(|before| day(&before)).unwrap_or(i64::MIN);
     let ids = segment_ids(dir)?;
     let newest = ids.last().copied();
     Ok(ids.into_iter().filter(|&id| {
@@ -149,9 +150,9 @@ fn candidate_segments(dir: &Path, trading_date: &str) -> std::io::Result<Vec<u64
 
 /// The cleaned events of each of `symbols` in (trading_date, session), the void ones left out (crate::voided), and how
 /// each segment read ended.
-pub fn session_events(dir: &Path, symbols: &[String], trading_date: &str, session: &str, voided: &Voided)
+pub fn session_events(dir: &Path, symbols: &[String], trading_date: &str, session: &str, voided: &Voided, calendar: &TradingCalendar)
     -> std::io::Result<(BTreeMap<String, Vec<MarketEvent>>, Vec<(u64, u64, String)>)> {
-    let segments = candidate_segments(dir, trading_date)?;
+    let segments = candidate_segments(dir, trading_date, calendar)?;
     let patterns: Vec<Vec<u8>> = symbols.iter().map(|symbol| format!("\"symbol\":\"{symbol}\"").into_bytes()).collect();
     let next = AtomicUsize::new(0);
     let workers = thread::available_parallelism().map(|n| n.get()).unwrap_or(4).clamp(1, 8).min(segments.len().max(1));
@@ -226,7 +227,7 @@ mod tests {
         std::fs::write(segment_path(&dir, 2), &second).unwrap();
 
         let symbols = vec!["shioaji:STK:4958".to_string(), "shioaji:STK:2330".to_string()];
-        let (events, states) = session_events(&dir, &symbols, date, "DAY", &Voided::default()).unwrap();
+        let (events, states) = session_events(&dir, &symbols, date, "DAY", &Voided::default(), &TradingCalendar::default()).unwrap();
         let sequences = |symbol: &str| events.get(symbol).map(|e| e.iter().map(|e| e.durable_sequence).collect::<Vec<_>>());
         assert_eq!(sequences("shioaji:STK:4958"), Some(vec![3, 5]), "the day's events, once each, in durable order");
         assert_eq!(sequences("shioaji:STK:2330"), Some(vec![6]));
@@ -234,10 +235,25 @@ mod tests {
         assert_eq!(states, vec![(1, first.len() as u64, "whole".to_string()), (2, whole, "appending".to_string())]);
         let voided = Voided::parse(format!(r#"[{{"source": "shioaji", "market": "STK", "trading_date": "{date}", "session": "DAY",
             "durable": "5-6", "reason": "test"}}]"#).as_bytes()).unwrap();
-        let (events, _) = session_events(&dir, &symbols, date, "DAY", &voided).unwrap();
+        let (events, _) = session_events(&dir, &symbols, date, "DAY", &voided, &TradingCalendar::default()).unwrap();
         let sequences = |symbol: &str| events.get(symbol).map(|e| e.iter().map(|e| e.durable_sequence).collect::<Vec<_>>());
         assert_eq!((sequences("shioaji:STK:4958"), sequences("shioaji:STK:2330")), (Some(vec![3]), None), "void events are not the session's");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 12-28's references were sent on 12-26, two days after the last trading day: the segment that holds them is read.
+    #[test]
+    fn a_day_after_a_holiday_starts_in_the_segments_of_the_trading_day_before_it() {
+        let dir = std::env::temp_dir().join(format!("wal_session_holiday_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(segment_path(&dir, 1).parent().unwrap()).unwrap();
+        for (id, day) in [(1, 23), (2, 24), (3, 26), (4, 28)] {
+            let file = std::fs::File::create(segment_path(&dir, id)).unwrap();
+            file.set_modified(UNIX_EPOCH + std::time::Duration::from_secs((days_from_civil(2026, 12, day) * 86_400 + 4 * 3_600) as u64)).unwrap();
+        }
+        let calendar = TradingCalendar::load(None).unwrap(); // 12-25 is closed
+        assert_eq!(candidate_segments(&dir, "2026-12-28", &calendar).unwrap(), vec![2, 3, 4]);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

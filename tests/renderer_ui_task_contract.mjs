@@ -10,7 +10,7 @@ const shown = [];
 assert.equal(await runUiTask("T_REJECT", async () => { throw new Error("boom"); }, { fallback: "失敗", show: (text) => shown.push(text) }), undefined);
 assert.equal(await runUiTask("T_THROW", () => { throw Object.assign(new Error("x"), { userMessage: "說明" }); }, { show: (text) => shown.push(text) }), undefined);
 await runUiTask("T_STALE", Promise.reject(new Error("late")), { show: (text) => shown.push(text), isCurrent: () => false });
-assert.deepEqual(shown, ["失敗", "說明"]);
+assert.deepEqual(shown, ["失敗（原因：boom）", "說明"]);
 assert.deepEqual(logged.map((line) => line.split("]")[0]), ["[T_REJECT", "[T_THROW", "[T_STALE"]);
 assert.equal(await runUiTask("T_OK", async () => 7), 7);
 console.log("renderer ui task contract passed");

@@ -56,12 +56,12 @@ pub(crate) struct Shown {
 
 impl View {
     /// Whether a delta carrying these channels is for this view. No channels subscribed = everything.
-    pub(crate) fn wants(&self, delta_channels: &[Value]) -> bool {
+    pub(crate) fn wants(&self, delta_channels: &[&str]) -> bool {
         if self.channels.is_empty() {
             return true;
         }
         let has = |name: &str| self.channels.iter().any(|c| c == name);
-        delta_channels.iter().filter_map(Value::as_str).any(|channel| match channel {
+        delta_channels.iter().any(|channel| match *channel {
             // Source state: every view shows whether its source is connected.
             "meta" => true,
             // Rolling windows feed the summary's window fields and the big-order flow.
@@ -130,7 +130,8 @@ pub(crate) struct Session {
     /// `durable` is Live: only then are the committed batches queued for this connection. A consumer reading the WAL
     /// from its cursor would drop them unread, and a slow one would see its queue overflow on batches it never needed.
     pub(crate) durable_live: Arc<AtomicBool>,
-    pub(crate) pending: Vec<Value>,
+    /// The deltas of this turn's views (wire::view_delta), sent together (flush_pending).
+    pub(crate) pending: Vec<Vec<u8>>,
     pub(crate) adapter_source: Option<String>,
     /// The source whose ingest this connection carries, once it said which process it is (`ingest.hello`).
     pub(crate) ingest_source: Option<String>,
@@ -405,10 +406,8 @@ pub(crate) fn push_durable(stream: &mut FrameWriter, hub: &Hub, session: &mut Se
 
 pub(crate) fn deliver(stream: &mut FrameWriter, hub: &Hub, session: &mut Session, msg: Outgoing) -> io::Result<()> {
     match &msg.kind {
-        OutKind::Delta { key, sequence, replay } => {
+        OutKind::Delta { key, sequence, channels, replay } => {
             let replay = replay.as_deref();
-            let value: Value = serde_json::from_slice(&msg.bytes).unwrap_or(Value::Null);
-            let delta_channels = value["payload"]["channels"].as_array().cloned().unwrap_or_default();
             // Only the views that subscribed to one of the delta's channels (never every channel to every view),
             // every channel), each numbered in its own sequence.
             // A delta of another partition than the one a view shows is either the partition the view now resolves to
@@ -417,7 +416,7 @@ pub(crate) fn deliver(stream: &mut FrameWriter, hub: &Hub, session: &mut Session
             let mut targets: Vec<(String, u64)> = Vec::new();
             let mut rebind: Vec<usize> = Vec::new();
             for (index, view) in session.views.iter_mut().enumerate() {
-                if !view.matches(key, replay) || !view.wants(&delta_channels) {
+                if !view.matches(key, replay) || !view.wants(channels) {
                     continue;
                 }
                 if view.bound.as_ref() != Some(key) {
@@ -450,17 +449,9 @@ pub(crate) fn deliver(stream: &mut FrameWriter, hub: &Hub, session: &mut Session
             if let Some((symbol, version, backend_us, a_us, exchange_us)) = &msg.trace {
                 lock(&hub.latency).on_sent(symbol, *version, *backend_us, *a_us, *exchange_us, sent_us);
             }
+            let trace = msg.trace.as_ref().map(|(_, version, backend_us, a_us, _)| (*version, *backend_us, *a_us, sent_us));
             for (id, view_sequence) in targets {
-                let mut item = value.get("payload").cloned().unwrap_or(Value::Null);
-                if let Some(obj) = item.as_object_mut() {
-                    obj.insert("subscription_id".into(), json!(id));
-                    obj.insert("sequence".into(), json!(view_sequence));
-                    obj.insert("watermark".into(), json!(view_sequence));
-                    if let Some(trace) = obj.get_mut("trace").and_then(Value::as_object_mut) {
-                        trace.insert("a_sent_us".into(), json!(sent_us));
-                    }
-                }
-                session.pending.push(item);
+                session.pending.push(wire::view_delta(&id, view_sequence, trace, &msg.bytes));
                 hub.counters.deltas_sent.fetch_add(1, Ordering::Relaxed);
             }
             if !session.batch_deltas || session.pending.len() >= DELTA_BATCH_MAX {
@@ -534,24 +525,14 @@ pub(crate) fn deliver(stream: &mut FrameWriter, hub: &Hub, session: &mut Session
 }
 
 pub(crate) fn flush_pending(stream: &mut FrameWriter, session: &mut Session) -> io::Result<()> {
-    match session.pending.len() {
-        0 => Ok(()),
-        1 => {
-            let item = session.pending.pop().unwrap_or(Value::Null);
-            ws::write_frame(stream, 2, &serde_json::to_vec(&json!({"type": "view.delta", "payload": item})).unwrap_or_default())
-        }
-        _ => {
-            let items = std::mem::take(&mut session.pending);
-            if session.batch_deltas {
-                ws::write_frame(stream, 2, &serde_json::to_vec(&json!({"type": "view.delta.batch", "payload": {"items": items}})).unwrap_or_default())
-            } else {
-                for item in items {
-                    ws::write_frame(stream, 2, &serde_json::to_vec(&json!({"type": "view.delta", "payload": item})).unwrap_or_default())?;
-                }
-                Ok(())
-            }
-        }
+    let items = std::mem::take(&mut session.pending);
+    if items.is_empty() {
+        return Ok(());
     }
+    if session.batch_deltas {
+        return ws::write_frame(stream, 2, &wire::delta_message(&items));
+    }
+    items.iter().try_for_each(|item| ws::write_frame(stream, 2, &wire::delta_message(std::slice::from_ref(item))))
 }
 
 /// Slow consumer: queued deltas are dropped and every view is re-snapshotted with an explicit reason; a durable
@@ -600,8 +581,16 @@ pub(crate) fn recover_overflow(stream: &mut FrameWriter, hub: &Arc<Hub>, rx: &Re
         if !session.views.is_empty() {
             let ids: Vec<String> = session.views.iter().map(|v| v.id.clone()).collect();
             write_json(stream, &json!({"type": "view.resync_required", "payload": {"reason": "SLOW_CONSUMER", "subscription_ids": ids}}))?;
+            // The snapshots of a hundred views take seconds in a busy market, and the deltas of those seconds are
+            // more than the queue holds: left until the last snapshot, they overflowed it again and the recovery
+            // started over. So they are delivered between the snapshots; a view still waiting for its own takes none
+            // (its snapshot holds them: bind_view sets where its deltas go on from).
+            session.views.iter_mut().for_each(|view| view.baseline = u64::MAX);
             for i in 0..session.views.len() {
                 send_view_snapshot(stream, hub, session, i, json!(null), "SLOW_CONSUMER")?;
+                while let Ok(msg) = rx.try_recv() {
+                    deliver(stream, hub, session, msg)?;
+                }
             }
         }
         Ok(())
@@ -812,6 +801,8 @@ pub(crate) fn send_view_snapshot(stream: &mut FrameWriter, hub: &Hub, session: &
         return send_replay_snapshot(stream, hub, session, index, &replay_id, request_id, reason);
     }
     let started = Instant::now();
+    // Read before the engine is locked: the whole demand status is made for it, and every event waits for that lock.
+    let demand_state = demand_state_for(hub, &session.views[index].instrument);
     let (payload, key, seq) = {
         let core = lock(&hub.core);
         let locked = started.elapsed();
@@ -825,11 +816,9 @@ pub(crate) fn send_view_snapshot(stream: &mut FrameWriter, hub: &Hub, session: &
         let entry = core.projection.entry(&key);
         let seq = core.view_seq.get(&key).copied().unwrap_or(0);
         let breadth = core.breadth.wire();
-        let demand_state = demand_state_for(hub, &key.instrument);
         let view_sequence = view.sent_sequence + 1;
         let mut payload = wire::snapshot(&hub.identity(), &key.instrument, &key.session.trading_date, &key.session.session, state, entry,
-            Some(&breadth), view_sequence, hub.committed(), demand_state, json!(view.id));
-        wire::trim_to_channels(&mut payload, &view.channels);
+            Some(&breadth), view_sequence, hub.committed(), demand_state, json!(view.id), &view.channels);
         if let Some(obj) = payload.as_object_mut() {
             obj.insert("request_id".into(), request_id.clone());
             if !reason.is_empty() {
@@ -847,7 +836,7 @@ pub(crate) fn send_view_snapshot(stream: &mut FrameWriter, hub: &Hub, session: &
     };
     bind_view(&mut session.views[index], key, seq);
     hub.counters.snapshots_sent.fetch_add(1, Ordering::Relaxed);
-    ws::write_frame(stream, 2, &serde_json::to_vec(&json!({"type": "view.snapshot", "request_id": request_id, "payload": payload})).unwrap_or_default())
+    ws::write_frame(stream, 2, &wire::Message { kind: "view.snapshot", request_id: Some(&request_id), payload: &payload }.bytes())
 }
 
 pub(crate) fn demand_state_for(hub: &Hub, instrument: &InstrumentKey) -> Value {

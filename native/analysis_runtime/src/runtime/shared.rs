@@ -9,7 +9,7 @@ use serde_json::Value;
 use crate::contract::{Direction, ModelState, SpecIdentity, WorkerConfig};
 use crate::features::KeyId;
 use crate::queue::TaskQueue;
-use crate::{archive, baseline, contract, model};
+use crate::{archive, baseline, contract, model, prediction_log};
 
 pub(crate) const SERVICE_ID: &str = "analysis_runtime";
 
@@ -191,6 +191,8 @@ pub(crate) struct Shared {
     /// AnalysisEventArchive for the event feed after a restart). See archive.rs for the reliability rules (no duplicate
     /// revisions, failed writes retried, gaps reconciled against what B holds, periodic fsync).
     pub(crate) archive: Mutex<archive::Archive>,
+    /// What the model said of every stock, once a minute (<data-dir>/events/predictions/<trading_date>.jsonl).
+    pub(crate) predictions: Mutex<prediction_log::PredictionLog>,
     /// 量變's baseline files (written by the Python rollover): the reader every engine of this process shares.
     pub(crate) baselines: Arc<baseline::Store>,
 }

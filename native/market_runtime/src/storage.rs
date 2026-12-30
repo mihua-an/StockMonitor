@@ -10,7 +10,8 @@
 //! * kept N trading dates: the newest N dates before the cutoff stay, older ones go.
 //! * kept forever: nothing is removed.
 //!
-//! Defaults when no revision exists: Shioaji kept 3 trading dates, Futu not kept.
+//! Defaults when no revision exists: both sources kept forever -- the prints and books as they came are the one thing
+//! that cannot be computed again or asked for later, and they are stored packed (partition_events.rs).
 //!
 //! The codes an account ledger has traded are kept forever, whatever the retention (user 10-22): each ledger
 //! publishes them in `<data>/accounts/traded_codes/<ledger>.json` (service/account/account_ledger_service.py
@@ -98,13 +99,8 @@ fn txf_month(code: &str) -> Option<u32> {
     if month.len() == 6 && month.bytes().all(|b| b.is_ascii_digit()) { month.parse().ok() } else { None }
 }
 
-pub fn default_retention(source: &str) -> Retention {
-    if source.eq_ignore_ascii_case("shioaji") {
-        Retention { persist: true, days: Some(3), keep: Categories::ALL }
-    } else {
-        Retention { persist: false, days: None, keep: Categories::ALL }
-    }
-}
+/// What a source keeps while there is no revision (config/storage_settings.py DEFAULT_RETENTION).
+pub const DEFAULT_RETENTION: Retention = Retention { persist: true, days: None, keep: Categories::ALL };
 
 /// The sources whose raw history is stored, and so pruned by this policy (config/storage_settings.py SOURCES).
 pub const SOURCES: [&str; 2] = ["shioaji", "futu"];
@@ -115,7 +111,7 @@ pub const SOURCES: [&str; 2] = ["shioaji", "futu"];
 /// quietly replaced by its default.
 pub fn retention_policy(doc: Option<&Value>) -> Result<BTreeMap<String, Retention>, String> {
     let Some(doc) = doc else {
-        return Ok(SOURCES.iter().map(|s| (s.to_string(), default_retention(s))).collect());
+        return Ok(SOURCES.iter().map(|s| (s.to_string(), DEFAULT_RETENTION)).collect());
     };
     let sources = doc.get("values").and_then(|v| v.get("sources")).and_then(Value::as_object)
         .ok_or("values.sources is not an object")?;
@@ -266,9 +262,8 @@ mod tests {
         let policy = retention_policy(Some(&doc)).unwrap();
         assert_eq!(policy["shioaji"], Retention { persist: true, days: None, keep: Categories::ALL });
         assert_eq!(policy["futu"], Retention { persist: true, days: Some(5), keep: Categories::ALL });
-        let defaults = retention_policy(None).unwrap();
-        assert_eq!(defaults["shioaji"], Retention { persist: true, days: Some(3), keep: Categories::ALL });
-        assert_eq!(defaults["futu"], Retention { persist: false, days: None, keep: Categories::ALL });
+        let forever = Retention { persist: true, days: None, keep: Categories::ALL };
+        assert_eq!(retention_policy(None).unwrap(), [("futu".to_string(), forever), ("shioaji".to_string(), forever)].into());
     }
 
     #[test]
@@ -301,7 +296,7 @@ mod tests {
 
     #[test]
     fn an_invalid_revision_is_an_error_never_a_field_default() {
-        // A persist that is not a boolean must not become the futu default (persist: false = remove everything).
+        // A field that does not validate is never read as another value: what is removed is gone for good.
         for doc in [
             json!({"values": {}}),
             json!({"values": {"sources": {"shioaji": {"persist": true}}}}),

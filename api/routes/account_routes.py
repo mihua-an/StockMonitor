@@ -5,7 +5,7 @@ import json
 import logging
 from typing import Any
 
-from fastapi import APIRouter
+from fastapi import APIRouter, Request
 from fastapi.responses import StreamingResponse
 
 from api.models import (
@@ -21,6 +21,7 @@ from service.platform.http.safe_json_response import SafeJSONResponse
 from service.account.actual_account_service import ActualAccountService
 from service.account.actual_account_sync import SYNC_DEADLINE_S, ActualAccountSync
 from service.account import mobile_api
+from service.account.daytrade_review_service import DaytradeReview
 from service.account.account_report_publisher import AccountReportPublisher
 from service.platform.failure_record import record_failure
 
@@ -77,40 +78,131 @@ def _add_capital_routes(router: APIRouter, prefix: str, service: ActualAccountSe
 
 
 def _add_ledger_read_routes(router: APIRouter, prefix: str, service: ActualAccountService) -> None:
-    """What the account page reads on demand instead of carrying it in the dashboard: one day of one market
-    (`<prefix>/day`, 每日明細 / 配對明細), every trade of one market (`<prefix>/trades`, 交易資料) and one stock's or
-    one trade type's realized pairs (`<prefix>/pairs`, 個股數據 / 當沖分析)."""
+    """What each 帳務中心 page reads when it shows, instead of the dashboard carrying it (service/account/
+    account_views_service.py, account_analytics_service.py), and `<prefix>/day`, one day of one market."""
 
-    def bad_request(exc: ValueError):
-        return SafeJSONResponse(status_code=400, content={"ok": False, "error": str(exc)})
+    def answer(read, *args: Any, **filters: Any):
+        try:
+            return read(*args, **filters)
+        except ValueError as exc:  # not an error: a malformed market, date or choice is the caller's 400
+            return SafeJSONResponse(status_code=400, content={"ok": False, "error": str(exc)})
 
     @router.get(f"{prefix}/day")
     def get_day(market: str = "", date: str = ""):
-        try:
-            return service.get_day(market, date)
-        except ValueError as exc:  # not an error: a malformed market or date is the caller's 400
-            return bad_request(exc)
+        return answer(service.get_day, market, date)
+
+    @router.get(f"{prefix}/overview")
+    def get_overview(market: str = "", period: str = "all"):
+        return answer(service.get_overview, market, period)
+
+    @router.get(f"{prefix}/days")
+    def get_days(market: str = ""):
+        return answer(service.get_days, market)
 
     @router.get(f"{prefix}/trades")
-    def get_market_trades(market: str = ""):
-        try:
-            return service.get_market_trades(market)
-        except ValueError as exc:  # not an error: a malformed market is the caller's 400
-            return bad_request(exc)
+    def get_trades(market: str = "", query: str = "", period: str = "all", start: str = "", end: str = "", kind: str = "all", side: str = "all"):
+        return answer(service.get_trades, market, query=query, period=period, start=start, end=end, kind=kind, side=side)
 
-    @router.get(f"{prefix}/daytrade-analysis")
-    def get_daytrade_analysis(market: str = "", mode: str = "overview"):
-        try:
-            return service.get_daytrade_analysis(market, mode)
-        except ValueError as exc:  # not an error: a malformed market or mode is the caller's 400
-            return bad_request(exc)
+    @router.get(f"{prefix}/reconciliation")
+    def get_reconciliation(market: str = "", code: str = "", broker_qty: str = ""):
+        return answer(service.get_reconciliation, market, code, broker_qty)
 
     @router.get(f"{prefix}/pairs")
-    def get_pairs(market: str = "", code: str = ""):
+    def get_pairs(market: str = "", query: str = "", period: str = "all", start: str = "", end: str = "", kind: str = "all", result: str = "all"):
+        return answer(service.get_pairs, market, query=query, period=period, start=start, end=end, kind=kind, result=result)
+
+    @router.get(f"{prefix}/stocks")
+    def get_stocks(market: str = "", kind: str = "all", query: str = ""):
+        return answer(service.get_stocks, market, kind, query)
+
+    @router.get(f"{prefix}/stock")
+    def get_stock(market: str = "", code: str = "", kind: str = "all"):
+        return answer(service.get_stock, market, code, kind)
+
+    @router.get(f"{prefix}/checks")
+    def get_checks(market: str = ""):
+        return answer(service.get_checks, market)
+
+    @router.get(f"{prefix}/daytrade-analysis")
+    def get_daytrade_analysis(request: Request):
+        asked = dict(request.query_params)
+        return answer(service.get_daytrade_analysis, asked.pop("market", ""), asked)
+
+
+def _add_daytrade_review_routes(router: APIRouter, prefix: str, review: DaytradeReview) -> None:
+    """`<prefix>/daytrade-review`: the page 當沖 over the pairs asked for, 我的規則, and 補齊走勢 (the traded days' minute bars, asked for by the user)."""
+    @router.get(f"{prefix}/daytrade-review")
+    def get_daytrade_review(request: Request):
+        return asked_of(review.get, request)
+
+    def asked_of(answer_of, request: Request):
+        asked = dict(request.query_params)
         try:
-            return service.get_pairs(market, code)
-        except ValueError as exc:  # not an error: a malformed market or code is the caller's 400
-            return bad_request(exc)
+            return answer_of(asked.pop("market", ""), asked)
+        except ValueError as exc:  # not an error: a choice the page does not offer is the caller's 400
+            return SafeJSONResponse(status_code=400, content={"ok": False, "error": str(exc)})
+
+    @router.get(f"{prefix}/daytrade-review/plan")
+    def get_daytrade_plan(request: Request):
+        return asked_of(review.plan, request)
+
+    @router.get(f"{prefix}/daytrade-review/boards")
+    def get_daytrade_boards(request: Request):
+        return asked_of(review.boards, request)
+
+    @router.get(f"{prefix}/daytrade-review/order")
+    def get_daytrade_order(request: Request):
+        return asked_of(review.order, request)
+
+    @router.get(f"{prefix}/daytrade-review/every")
+    def get_daytrade_every(request: Request):
+        return asked_of(review.every, request)
+
+    @router.get(f"{prefix}/daytrade-review/progress")
+    def get_daytrade_progress(request: Request):
+        return asked_of(review.progress, request)
+
+    @router.get(f"{prefix}/daytrade-review/after")
+    def get_daytrade_after(request: Request):
+        return asked_of(review.after, request)
+
+    @router.get(f"{prefix}/daytrade-review/big")
+    def get_daytrade_big(request: Request):
+        return asked_of(review.big, request)
+
+    @router.get(f"{prefix}/daytrade-review/markets")
+    def get_daytrade_markets(request: Request):
+        return asked_of(review.markets, request)
+
+    @router.get(f"{prefix}/daytrade-review/rules")
+    def get_daytrade_rules(request: Request):
+        return asked_of(review.rules, request)
+
+    @router.post(f"{prefix}/daytrade-review/rules")
+    def keep_daytrade_rules(asked: dict[str, str]):
+        try:
+            return review.keep_rules(asked)
+        except ValueError as exc:  # not an error: a change the page does not offer is the caller's 400
+            return SafeJSONResponse(status_code=400, content={"ok": False, "error": str(exc)})
+
+    @router.delete(f"{prefix}/daytrade-review/rules")
+    def end_daytrade_rules():
+        return review.keep_rules(None)
+
+    @router.get(f"{prefix}/daytrade-review/day")
+    def get_daytrade_review_day(market: str = "", date: str = "", code: str = ""):
+        try:
+            return review.day(market, date, code)
+        except ValueError as exc:  # not an error: a day the ledger has no 當沖 of is the caller's 400
+            return SafeJSONResponse(status_code=400, content={"ok": False, "error": str(exc)})
+
+    @router.post(f"{prefix}/daytrade-review/paths")
+    def fill_daytrade_paths():
+        return review.fill()
+
+    @router.get(f"{prefix}/daytrade-review/paths")
+    def daytrade_paths_status():
+        return review.fill_status()
 
 
 def _add_positions_routes(router: APIRouter, prefix: str, service: ActualAccountService) -> None:
@@ -162,6 +254,7 @@ def create_actual_account_router(
     gas_bridge_scheduler: GasBridgeScheduler,
     account_sync: ActualAccountSync,
     report_publisher: AccountReportPublisher,
+    daytrade_review: DaytradeReview,
 ) -> APIRouter:
     """actual_account_api's routes around its long-lived services: /api/actual-account/* and its SQLite diagnostics.
 
@@ -327,10 +420,11 @@ def create_actual_account_router(
     _add_positions_routes(router, "/api/actual-account", actual_account_service)
     _add_capital_routes(router, "/api/actual-account", actual_account_service)
     _add_ledger_read_routes(router, "/api/actual-account", actual_account_service)
+    _add_daytrade_review_routes(router, "/api/actual-account", daytrade_review)
     return router
 
 
-def create_paper_wallet_router(paper_wallet_service: ActualAccountService) -> APIRouter:
+def create_paper_wallet_router(paper_wallet_service: ActualAccountService, daytrade_review: DaytradeReview) -> APIRouter:
     """paper_account_api's ledger routes: /api/paper-wallet/* (its order desk has its own router)."""
     router = APIRouter()
 
@@ -398,4 +492,5 @@ def create_paper_wallet_router(paper_wallet_service: ActualAccountService) -> AP
     _add_positions_routes(router, "/api/paper-wallet", paper_wallet_service)
     _add_capital_routes(router, "/api/paper-wallet", paper_wallet_service)
     _add_ledger_read_routes(router, "/api/paper-wallet", paper_wallet_service)
+    _add_daytrade_review_routes(router, "/api/paper-wallet", daytrade_review)
     return router

@@ -1,5 +1,7 @@
 import { escapeHtml } from "../utility.js";
 import { signedValueClass } from "../market_color_policy.js";
+import { viewErrorOf } from "../market_read_model.js";
+import { failureReason } from "../user_action.js";
 import { viewLifecycleState } from "../view_lifecycle.js";
 import { bindProductQuoteHeaders, productQuoteSearchHtml } from "./product_quote_search.js";
 
@@ -107,7 +109,7 @@ export function syncProductQuoteFailure(element, vm = {}) {
   }
   setProductQuoteCenter(element, {
     active: true,
-    text: "載入失敗",
+    text: `載入失敗：${failureReason(viewErrorOf(vm))}`,
     className: "product-quote-status-error",
   });
   return true;

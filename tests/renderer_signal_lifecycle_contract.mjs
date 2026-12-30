@@ -11,7 +11,7 @@ import { realtimeModuleSource, realtimePageSource } from './lib/realtime_sources
 // earlier version of this file missed it because its DOM stub answered for any id it was asked
 // about. Those lookups are gone. Nothing here invents an element: the assertions go through the
 // REAL row projection (mergeStockMarketSummary) and the REAL cell renderer
-// (renderMinuteChangeCell), which is what the user actually reads.
+// (renderSignedPercentCell), which is what the user actually reads.
 //
 // What still has to hold is the removal semantics, because a row that is no longer true must stop
 // being displayed:
@@ -26,7 +26,7 @@ import { realtimeModuleSource, realtimePageSource } from './lib/realtime_sources
 
 const { mergeStockMarketSummary } = await import(
   '../ui/renderer/js/market_data/stock_market_summary.js');
-const { renderMinuteChangeCell } = await import(
+const { renderSignedPercentCell } = await import(
   '../ui/renderer/js/features/realtime/components/realtime_quote_table.js');
 const { signalRowFields } = await import('../ui/renderer/js/features/realtime/signal_row.js');
 
@@ -84,7 +84,7 @@ function minuteCells({ watchItem = {}, productSummary = {}, liveSignal = {} } = 
     row,
     display: Object.fromEntries([1, 3, 5].map((minutes) => {
       const key = `chg_${minutes}m`;
-      return [key, cell(renderMinuteChangeCell(row[key] ?? row[`price_change_${minutes}m`]))];
+      return [key, cell(renderSignedPercentCell(row[key] ?? row[`price_change_${minutes}m`]))];
     })),
   };
 }
@@ -119,7 +119,7 @@ function minuteCells({ watchItem = {}, productSummary = {}, liveSignal = {} } = 
     watchItem: { code: '2330' },
     liveSignal: { code: '2330', current: 100, chg_1m: 0, chg_3m: 0, chg_5m: 0 },
   });
-  assert.equal(display.chg_1m.shown, 'price-flat 0%',
+  assert.equal(display.chg_1m.shown, 'price-flat 0.00%',
     'flat and unknown are different facts and must not share a rendering');
 }
 

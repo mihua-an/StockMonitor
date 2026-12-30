@@ -1,4 +1,6 @@
 import { ComponentHost } from "./component_host.js";
+import { bindDateMenu, menuOptionsHtml } from "./components/date_menu.js";
+import { morphInto } from "./dom_morph.js";
 import { renderPanelTabs } from "./panel_tabs.js";
 import { escapeHtml } from "./utility.js";
 import { tabDragSession } from "./tab_drag_session.js";
@@ -36,6 +38,9 @@ export class TabbedComponentHost {
       : this.componentIds[0] || "";
     this.blankOpen = this.componentIds.length === 0;
     this.destroyed = false;
+    // The active component's menu on its tab (setTabMenu), and its bound nodes while the tab strip shows it.
+    this.tabMenu = null;
+    this.tabMenuView = null;
 
     const originalNodes = [...host.childNodes];
     this.header = document.createElement("div");
@@ -55,6 +60,7 @@ export class TabbedComponentHost {
     this.componentHost = new ComponentHost({
       host: this.content,
       actionsHost: this.header.querySelector('[data-role="slot-actions"]'),
+      setTabMenu: (menu) => this._setTabMenu(menu),
       hostId: `${hostId}:content`,
       hostType: "inline",
       pageId,
@@ -94,15 +100,59 @@ export class TabbedComponentHost {
     return items;
   }
 
+  /**
+   * The mounted component turns its own tab into a dropdown of its pages, in place of its title (a product list drawn
+   * as cards: its page tabs have no room). That tab is then the only one in the strip; the slot's other tabs are back
+   * with the plain title. { label, current, options: [{ key, label, count }], ariaLabel, notice,
+   * onSelect(key) }; null: the plain title again. A menu already shown takes the new label and options in place.
+   */
+  _setTabMenu(menu) {
+    if (!menu && !this.tabMenu) return;
+    this.tabMenu = menu || null;
+    if (this.tabMenu && this.tabMenuView) this._drawTabMenu();
+    else this._renderTabs();
+  }
+
+  _drawTabMenu() {
+    const { label, list, bound } = this.tabMenuView;
+    const { options, current, notice = "" } = this.tabMenu;
+    if (label.textContent !== this.tabMenu.label) label.textContent = this.tabMenu.label;
+    morphInto(list, menuOptionsHtml(options, current, "tab-menu-key")
+      + (notice ? `<div class="product-list-pages-error">${escapeHtml(notice)}</div>` : ""));
+    bound.reposition();
+  }
+
+  // The strip's tabs are new nodes after each render: the menu is bound to the active one again.
+  _bindTabMenu() {
+    const button = this.header.querySelector('.panel-tab-main[aria-haspopup="listbox"]');
+    if (!button) return;
+    const picker = button.closest(".panel-tab");
+    const menu = document.createElement("div");
+    menu.className = "event-feed-date-menu";
+    menu.hidden = true;
+    menu.innerHTML = `<div class="event-feed-date-list" role="listbox" aria-label="${escapeHtml(this.tabMenu.ariaLabel || "")}"></div>`;
+    picker.appendChild(menu);
+    const list = menu.firstElementChild;
+    // The strip clips what it holds, so the open menu goes to <body>.
+    const bound = bindDateMenu({ picker, button, menu, list, attribute: "tab-menu-key", portal: true, align: "start",
+      onSelect: (key) => this.tabMenu?.onSelect?.(key) });
+    this.tabMenuView = { label: button.querySelector('[data-role="panel-tab-menu-label"]'), list, bound };
+    this._drawTabMenu();
+  }
+
   _renderTabs() {
+    this.tabMenuView?.bound.destroy();
+    this.tabMenuView = null;
+    const menuTabId = this.tabMenu && !this.blankOpen ? this.activeComponentId : "";
     const tabsHost = this.header.querySelector('[data-role="panel-tabs-slot"]');
     renderPanelTabs(tabsHost, {
-      tabs: this._tabItems(),
+      tabs: this._tabItems().filter((definition) => !menuTabId || definition.id === menuTabId),
       activeKey: this.blankOpen ? BLANK_TAB_ID : this.activeComponentId,
       keyOf: (definition) => definition.id,
       labelOf: (definition) => definition.id === BLANK_TAB_ID
         ? "空白分頁"
-        : this.registry.tabTitleFor(definition.id, this.context?.mode),
+        : definition.id === menuTabId ? this.tabMenu.label : this.registry.tabTitleFor(definition.id, this.context?.mode),
+      hasMenuOf: (definition) => definition.id === menuTabId,
       closableOf: () => !this.fixedTabs,
       draggableOf: (definition) => definition.id !== BLANK_TAB_ID,
       onSelect: (componentId) => {
@@ -126,6 +176,7 @@ export class TabbedComponentHost {
         this.onExternalTabDrop(drag.componentId, Math.max(0, at));
       },
     });
+    this._bindTabMenu();
   }
 
   /** The workspace changed this pane's tabs (a tab moved in or out): show them, switching content only if needed. */

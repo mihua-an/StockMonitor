@@ -26,42 +26,39 @@ import { PAPER_LEDGER_ORDER_COLUMNS, PAPER_LEDGER_POSITION_COLUMNS, PAPER_LEDGER
 import { ledgerPairRowHtml, ledgerStockName as stockName, ledgerTableHtml as tableHtml, ledgerTinted as tinted } from "../../../core/components/ledger_list.js";
 import { destroyStandardDataGrid, upgradeStandardDataGrid } from "../../../core/data_grid.js";
 import { createExpandableRecords } from "../../../core/components/expandable_records.js";
-import { syncSegmented } from "../../../core/settings_ui.js";
+import { chooseSegment, segmentedHtml, syncSegmented } from "../../../core/settings_ui.js";
 import { bindProductQuoteHeaders, productQuoteSearchHtml, registerProductQuoteSearchProvider } from "../../../core/components/product_quote_search.js";
 import { orderBookReadView } from "../../../core/market_read_model.js";
 import { OrderBookComponent } from "../../../core/components/orderbook_component.js";
-import { createPositionMarkTracker, positionUnrealizedPnl } from "../../account/live_position_marks.js";
+import { createPositionMarkTracker, positionUnrealizedPnl, unrealizedTotals } from "../../account/live_position_marks.js";
 import { stepPrice, tickTable } from "../../../market_data/tw_stock_rules.js";
 import { lookupInstrumentKind } from "../../../market_data/instrument_kind.js";
 import { OrderTicket, orderTicketHtml } from "./order_ticket.js";
 import { signedValueClass as signClass } from "../../../core/market_color_policy.js";
 import { numberOrNull as num } from "../../../core/numbers.js";
-import { PAPER_LOT_SHARES as LOT, paperOrderUnitCount, paperSideClass as sideClass } from "../../account/read_views.js";
-import { ledgerMoney as money, ledgerSignedMoney as signed } from "../../../core/ledger_money.js";
+import { PAPER_LOT_SHARES as LOT, paperOrderUnitCount, paperSideClass as sideClass } from "../../account/paper_order_units.js";
+import { balanceText, moneyText, percentText, priceText, qtyText } from "../../../core/ledger_money.js";
 
 let searchSeq = 0;
 
 const stockText = (code, name) => `${code}${name && name !== code ? ` ${name}` : ""}`;
+/** An order's 委託價; a market order has none. */
+const orderPrice = (price) => (price == null ? "市價" : priceText(price));
 const toMinute = (time) => String(time || "").slice(0, 5);
 
 /** The 未實現 rows and their totals: each holding's net P&L is the 庫存 page's (live_position_marks.js, at the live
- * price). 成本 is cost_amount (a long's paid with the buy fee, a short's brought in after fee and tax); the totals add
- * 成本 as money put in either way; 現值 = 成本 + 損益. A holding without a live price is "-" and leaves the totals "-"
- * (never 0). */
+ * price) and so are the totals. 成本 is cost_amount (a long's paid with the buy fee, a short's brought in after fee and
+ * tax); 現值 = 成本 + 損益. A holding without a live price is "--" and leaves the totals "--" (never 0). */
 export function unrealizedRows(positions, markOf) {
   const rows = positions.map((p) => {
     const qty = Number(p.position_qty) || 0;
     const cost = Number(p.cost_amount) || 0;
     const mark = markOf(p.code);
     const pnl = positionUnrealizedPnl(p, mark).unrealized_pnl;
-    return { code: p.code, name: p.name, qty, avgCost: num(p.avg_cost), mark: mark > 0 ? mark : null, cost,
-      value: pnl === null ? null : cost + pnl, pnl, priced: mark > 0 };
+    return { code: p.code, name: p.name, qty, avgCost: num(p.avg_cost), mark: mark > 0 ? mark : null, cost_amount: cost,
+      value: pnl === null ? null : cost + pnl, unrealized_pnl: pnl };
   });
-  const missing = rows.filter((r) => !r.priced).map((r) => r.code);
-  const cost = rows.reduce((sum, r) => sum + r.cost, 0);
-  const pnl = rows.some((r) => r.pnl === null) ? null : rows.reduce((sum, r) => sum + r.pnl, 0);
-  const value = pnl === null ? null : cost + pnl;
-  return { rows, missing, totals: { cost, value, pnl, roi: pnl === null || !(cost > 0) ? null : (pnl / cost) * 100 } };
+  return { rows, totals: unrealizedTotals(rows) };
 }
 
 /** 委託・成交's rows: the day's orders and the trades typed in by hand (no order of their own). A working or cancelled
@@ -90,9 +87,7 @@ function shell(search) {
     <div class="paper-ledger-grid">
       <div class="paper-ledger-left">
         <div class="ledger-head">
-          <div class="settings-seg is-row ledger-tabs" data-role="ledger-tabs" role="tablist">
-            <button class="settings-seg-btn is-active" type="button" data-ledger-tab="orders">委託・成交</button><button class="settings-seg-btn" type="button" data-ledger-tab="realized">已實現</button>
-          </div>
+          ${segmentedHtml([["orders", "委託・成交"], ["realized", "已實現"]], "orders", (tab) => `data-ledger-tab="${tab}"`, { state: "is-row ledger-tabs", group: 'data-role="ledger-tabs" aria-label="今天的委託或已實現"' })}
           <div class="ledger-head-end ledger-search-slot">${search}</div>
         </div>
         <div class="ledger-card settings-group" data-role="ledger-orders-view">${tableHtml({ role: "ledger-orders", wrapRole: "ledger-orders-wrap", columns: PAPER_LEDGER_ORDER_COLUMNS })}</div>
@@ -108,9 +103,7 @@ function shell(search) {
           <div class="ledger-card paper-ledger-order-card">
             <div class="paper-ledger-book paper-ledger-order-book" data-role="ledger-book" data-component-title="hidden"></div>
             <div class="paper-ledger-edit">
-              <div class="settings-seg is-row is-fill paper-ledger-modes" role="group" aria-label="刪改">
-                <button class="settings-seg-btn" type="button" data-ledger-mode="cancel">刪單</button><button class="settings-seg-btn" type="button" data-ledger-mode="price">改價</button>
-              </div>
+              ${segmentedHtml([["cancel", "刪單"], ["price", "改價"]], null, (mode) => `data-ledger-mode="${mode}"`, { state: "is-row is-fill paper-ledger-modes", group: 'aria-label="刪改"' })}
               <div class="order-ticket-field">
                 <div class="order-ticket-field-head"><span data-role="ledger-amount-label"></span><span class="order-ticket-field-note" data-role="ledger-amount-note"></span></div>
                 <div class="order-ticket-stepper">
@@ -200,7 +193,7 @@ export class PaperLedgerComponent {
     if (this.searchName) {
       this.cleanup.push(registerProductQuoteSearchProvider(this.searchName, {
         suggest: (text, options) => services.productSearch.suggest(text, options),
-        // The page selects the stock (its 買賣報價 then comes through the order book feed), then the panel opens.
+        // The page selects the stock, then the panel opens.
         submit: async (item) => {
           const result = await services.productSearch.submit(item);
           if (result?.ok !== false) {
@@ -212,7 +205,7 @@ export class PaperLedgerComponent {
         },
       }));
     }
-    this.cleanup.push(context?.dataSource?.subscribe?.("orderbook", (vm) => this.#onBook(vm)) || (() => {}));
+    this.cleanup.push(() => this.#followBook(""));
     if (services.positionMarks) {
       this.marks = createPositionMarkTracker({ ...services.positionMarks, onChange: () => this.#renderHoldings() });
       this.cleanup.push(() => this.marks?.dispose());
@@ -266,8 +259,7 @@ export class PaperLedgerComponent {
   #setTab(tab) {
     if (tab === this.tab) return;
     this.tab = tab;
-    this.root.querySelectorAll("[data-ledger-tab]").forEach((b) => b.classList.toggle("is-active", b.dataset.ledgerTab === tab));
-    syncSegmented(this.$("ledger-tabs"));
+    chooseSegment(this.$("ledger-tabs"), (button) => button.dataset.ledgerTab === tab);
     this.$("ledger-orders-view").hidden = tab !== "orders";
     this.$("ledger-realized-view").hidden = tab !== "realized";
   }
@@ -323,6 +315,12 @@ export class PaperLedgerComponent {
     if (this.loads.again) { this.loads.again = false; void this.#load(); }
   }
 
+  /** 下單's and 刪改's 買賣報價: their stock's own, whatever the page selects; "" when neither is open. */
+  #followBook(code) {
+    this.stopBook?.();
+    this.stopBook = code ? this.context?.services?.stockBooks?.follow(code, (vm) => this.#onBook(vm)) || null : null;
+  }
+
   #onBook(raw) {
     const vm = orderBookReadView(raw);
     if (!vm) return;
@@ -349,10 +347,10 @@ export class PaperLedgerComponent {
       if (node.className !== want) node.className = want;
       if (label !== null && card.querySelector("[data-card-label]").textContent !== label) card.querySelector("[data-card-label]").textContent = label;
     };
-    setCard("limit", c.remaining_with_orders == null ? (this.funds ? "未設定" : "--") : money(c.remaining_with_orders), c.remaining_with_orders < 0 ? "price-down" : "");
-    setCard("principal", money(c.principal));
+    setCard("limit", c.remaining_with_orders == null ? (this.funds ? "未設定" : "--") : balanceText(c.remaining_with_orders), c.remaining_with_orders < 0 ? "price-down" : "");
+    setCard("principal", balanceText(c.principal));
     const due = (c.pending || [])[0];
-    setCard("due", due ? signed(due.amount) : "--", due ? signClass(due.amount) : "", due ? `${due.settlement_date.slice(5).replace("-", "/")} 淨收付` : "淨收付");
+    setCard("due", moneyText(due?.amount), due ? signClass(due.amount) : "", due ? `${due.settlement_date.slice(5).replace("-", "/")} 淨收付` : "淨收付");
   }
 
   #renderOrders() {
@@ -370,22 +368,21 @@ export class PaperLedgerComponent {
     if (row.trade) {
       // A trade typed in by hand: filled, no order behind it.
       const f = row.trade;
-      const lines = [[escapeHtml(toMinute(f.time)), money(f.avg_price), `${money(f.qty)} 股`, "", "成交"]];
+      const lines = [[escapeHtml(toMinute(f.time)), priceText(f.avg_price), `${qtyText(f.qty)} 股`, "", "成交"]];
       return this.records.rowHtml(row.key, `
-          <td class="ledger-name">${tinted(stockName(f.code, f.name), "")}</td><td>${money(f.avg_price)}</td><td>${money(f.qty)} 股</td>
+          <td class="ledger-name">${tinted(stockName(f.code, f.name), "")}</td><td>${priceText(f.avg_price)}</td><td>${qtyText(f.qty)} 股</td>
           <td>${escapeHtml(f.time || "")}</td><td>${tinted(f.action, sideClass(f.action))}</td>`, { rowClass: "ledger-row", className: "paper-ledger-done" })
         + detail(lines);
     }
     const o = row.order;
-    const units = (shares) => money(paperOrderUnitCount(o.lot, shares));
+    const units = (shares) => qtyText(paperOrderUnitCount(o.lot, shares));
     const unit = o.lot === "odd" ? "股" : "張";
-    const priceText = o.price == null ? "市價" : money(o.price);
     const working = !o.final;
     const lastFill = (o.fills || []).at(-1);
     // A working or cancelled order keeps its state; a filled one shows what it did.
     const cells = row.filled
-      ? [money(o.avg_price), `${money(o.filled)} 股`, escapeHtml(lastFill?.time || "")]
-      : [priceText, `${units(o.filled)}／${units(o.qty)} ${unit}`,
+      ? [priceText(o.avg_price), `${qtyText(o.filled)} 股`, escapeHtml(lastFill?.time || "")]
+      : [orderPrice(o.price), `${units(o.filled)}／${units(o.qty)} ${unit}`,
         working ? `<span class="settings-badge">${escapeHtml(o.state_label)}</span>${(o.messages || []).length ? `<span class="paper-ledger-notice">${escapeHtml(o.messages.at(-1))}</span>` : ""}` : escapeHtml(o.state_label)];
     const op = working
       ? `<button class="settings-row-btn" type="button" data-ledger-edit="${escapeHtml(o.order_id)}">刪改</button>`
@@ -393,10 +390,10 @@ export class PaperLedgerComponent {
     // 委託 at the price it was placed at, then each 改價 (the same order at its new price) and 成交 in time order.
     const changes = o.price_changes;
     const placedAt = changes.length ? changes[0].from : o.price;
-    const later = [...changes.map((c) => ({ time: c.time, cells: [money(c.to), "", "", "改價"] })),
-      ...(o.fills || []).map((f) => ({ time: f.time, cells: [money(f.price), `${money(f.qty)} 股`, "", "成交"] }))]
+    const later = [...changes.map((c) => ({ time: c.time, cells: [priceText(c.to), "", "", "改價"] })),
+      ...(o.fills || []).map((f) => ({ time: f.time, cells: [priceText(f.price), `${qtyText(f.qty)} 股`, "", "成交"] }))]
       .sort((a, b) => String(a.time).localeCompare(String(b.time)));
-    const lines = [[escapeHtml(toMinute(o.created_at)), placedAt == null ? "市價" : money(placedAt), `${money(o.qty)} 股`, "", "委託"],
+    const lines = [[escapeHtml(toMinute(o.created_at)), orderPrice(placedAt), `${qtyText(o.qty)} 股`, "", "委託"],
       ...later.map((line) => [escapeHtml(toMinute(line.time)), ...line.cells])];
     const selected = this.edit?.orderId === o.order_id;
     return this.records.rowHtml(row.key, `
@@ -417,28 +414,28 @@ export class PaperLedgerComponent {
     if (!this.root) return;
     const { rows, totals } = unrealizedRows(this.positions, (code) => this.marks?.mark(code) ?? null);
     // 股數 and 總損益 carry no sign (使用者 11-04): the colour says which way it went. A row opens to 均價 / 市價 over
-    // 成本 / 現值 (使用者 11-11), 市價 and 現值 "-" until the stock has a live price.
+    // 成本 / 現值 (使用者 11-11), 市價 and 現值 "--" until the stock has a live price.
     const figure = (label, value) => `<div class="paper-ledger-figure"><span>${label}</span><b>${value}</b></div>`;
     this.records.render(this.$("ledger-positions"), rows.length ? rows.map((r) => {
       const key = `p:${r.code}`;
-      const detail = `<div class="paper-ledger-figures">${figure("均價", r.avgCost === null ? "-" : money(Math.round(r.avgCost * 100) / 100))}${figure("市價", r.mark === null ? "-" : money(r.mark))}
-        ${figure("成本", money(Math.round(r.cost)))}${figure("現值", r.value === null ? "-" : money(Math.round(r.value)))}</div>`;
+      const detail = `<div class="paper-ledger-figures">${figure("均價", priceText(r.avgCost))}${figure("市價", priceText(r.mark))}
+        ${figure("成本", balanceText(r.cost_amount))}${figure("現值", balanceText(r.value))}</div>`;
       return this.records.rowHtml(key, `
-      <td class="ledger-name">${escapeHtml(stockName(r.code, r.name))}</td><td>${money(Math.abs(r.qty))}</td>
-      <td>${r.pnl === null ? "-" : tinted(money(Math.abs(Math.round(r.pnl))), signClass(r.pnl))}</td>`, { rowClass: "ledger-row" })
+      <td class="ledger-name">${escapeHtml(stockName(r.code, r.name))}</td><td>${qtyText(Math.abs(r.qty))}</td>
+      <td>${tinted(moneyText(r.unrealized_pnl), r.unrealized_pnl === null ? "" : signClass(r.unrealized_pnl))}</td>`, { rowClass: "ledger-row" })
         + this.records.detailHtml(key, 3, detail);
     }).join("") : emptyStateRowHtml(3, "沒有模擬庫存"));
     const set = (node, text, cls = "") => {
       if (node.textContent !== text) node.textContent = text;
       if (node.className !== cls) node.className = cls;
     };
-    const pnl = totals.pnl === null ? "-" : signed(Math.round(totals.pnl));
+    const pnl = moneyText(totals.pnl);
     const pnlClass = totals.pnl === null ? "" : signClass(totals.pnl);
     const sum = (key) => this.root.querySelector(`[data-sum="${key}"]`);
     set(sum("pnl"), pnl, pnlClass);
-    set(sum("roi"), totals.roi === null ? "-" : `${Math.abs(totals.roi).toFixed(2)}%`, totals.roi === null ? "" : signClass(totals.roi));
-    set(sum("value"), totals.value === null ? "-" : money(Math.round(totals.value)));
-    set(sum("cost"), money(Math.round(totals.cost)));
+    set(sum("roi"), percentText(totals.rate, 2), totals.rate === null ? "" : signClass(totals.rate));
+    set(sum("value"), balanceText(totals.value));
+    set(sum("cost"), balanceText(totals.cost));
     set(this.$("unrealized-total"), pnl, `ledger-head-end ${pnlClass}`.trim());
     set(this.root.querySelector('[data-card="pnl"] [data-card-value]'), pnl, `settings-tile-value is-mid ${pnlClass}`.trim());
   }
@@ -477,17 +474,18 @@ export class PaperLedgerComponent {
     this.#renderEditTitle();
     this.#setMode("cancel");
     this.#renderOrders();
-    // The 買賣報價 follows the page's selected stock: 刪改 selects the order's stock. Pressing 刪改 is the user's click;
+    // The page shows the stock being changed: 刪改 selects it. Pressing 刪改 is the user's click;
     // the market panel accepts only its own reasons (market_panel_ui_state.js), the source says where it came from.
     const selected = String(this.context?.symbolStore?.getSelectedSymbol?.() || "").toUpperCase();
     if (selected !== this.edit.code) {
       this.context?.services?.selection?.select?.(this.edit.code, { reason: "USER_CLICK", source: "paper_ledger", trigger: "ledger_edit" });
     }
-    this.context?.dataSource?.invalidate?.("orderbook", { symbol: this.edit.code });
+    this.#followBook(this.edit.code);
   }
 
   #closeEdit() {
     this.edit = null;
+    this.#followBook("");
     this.bookVm = null;
     if (!this.root) return;
     this.$("ledger-edit").hidden = true;
@@ -498,7 +496,7 @@ export class PaperLedgerComponent {
   #renderEditTitle() {
     const o = this.#order();
     if (!o) return;
-    const html = `刪改 ${escapeHtml(stockText(o.code, o.name))} ${tinted(o.side, sideClass(o.side))} ${o.price == null ? "市價" : money(o.price)}`;
+    const html = `刪改 ${escapeHtml(stockText(o.code, o.name))} ${tinted(o.side, sideClass(o.side))} ${orderPrice(o.price)}`;
     const node = this.$("ledger-edit-title");
     if (node.innerHTML !== html) node.innerHTML = html;
     if (this.edit?.mode) this.#renderAmountHead(o);
@@ -509,7 +507,7 @@ export class PaperLedgerComponent {
     const cancel = this.edit.mode === "cancel";
     const unit = order.lot === "odd" ? "股" : "張";
     const label = cancel ? (order.lot === "odd" ? "股數" : "張數") : "價格";
-    const note = cancel ? `剩 ${money(this.#units(order))} ${unit}` : `原 ${order.price == null ? "市價" : money(order.price)}`;
+    const note = cancel ? `剩 ${qtyText(this.#units(order))} ${unit}` : `原 ${orderPrice(order.price)}`;
     const labelNode = this.$("ledger-amount-label"), noteNode = this.$("ledger-amount-note");
     if (labelNode.textContent !== label) labelNode.textContent = label;
     if (noteNode.textContent !== note) noteNode.textContent = note;
@@ -519,8 +517,7 @@ export class PaperLedgerComponent {
     const order = this.#order();
     if (!order) return;
     this.edit.mode = mode;
-    this.root.querySelectorAll("[data-ledger-mode]").forEach((b) => b.classList.toggle("is-active", b.dataset.ledgerMode === mode));
-    syncSegmented(this.root.querySelector(".paper-ledger-modes"));
+    chooseSegment(this.root.querySelector(".paper-ledger-modes"), (button) => button.dataset.ledgerMode === mode);
     this.$("ledger-amount").value = mode === "cancel" ? String(this.#units(order)) : String(order.price ?? "");
     this.#renderAmountHead(order);
     const confirm = this.root.querySelector('[data-ledger-action="confirm"]');
@@ -595,7 +592,7 @@ export class PaperLedgerComponent {
       } else {
         const limits = this.#limits();
         if (!(value > 0)) throw new Error("請輸入價格");
-        if (limits && (value > limits.up || value < limits.down)) throw new Error(`價格要在跌停 ${money(limits.down)}～漲停 ${money(limits.up)} 之間`);
+        if (limits && (value > limits.up || value < limits.down)) throw new Error(`價格要在跌停 ${priceText(limits.down)}～漲停 ${priceText(limits.up)} 之間`);
         await this.store.replace(order.order_id, value);
       }
       this.#message("");
@@ -625,12 +622,13 @@ export class PaperLedgerComponent {
     this.#renderOrderTitle();
     this.$("ledger-order").hidden = false;
     this.#showUnrealized();
-    this.context?.dataSource?.invalidate?.("orderbook", { symbol: code });
+    this.#followBook(code);
   }
 
   #closeOrder() {
     if (!this.ordering) return;
     this.ordering = false;
+    this.#followBook("");
     this.ticket.close();
     if (!this.root) return;
     this.#hideConfirm();

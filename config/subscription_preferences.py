@@ -18,8 +18,8 @@ One setting per instrument, shared by every product page it is on (decisions.md 
   into the streams every other demand leaves (background_demand.py owner ``odd_lots``, spare).
 * ``batches``: the ids of the last applied batches, so a batch sent twice is applied once.
 
-An instrument without an entry takes its owner's default (background_demand.py): 明細 and 五檔 on for a Shioaji stock;
-a Futu product page's product 明細 only, a Futu holding both.
+An instrument without an entry takes its owner's default (background_demand.py): 明細 and 五檔 on,
+for a Shioaji stock and a Futu product alike (user 12-24).
 """
 from __future__ import annotations
 

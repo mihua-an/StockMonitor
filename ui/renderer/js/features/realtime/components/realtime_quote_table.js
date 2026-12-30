@@ -9,6 +9,7 @@ import { productReadView } from "../../../core/market_read_model.js";
 import { renderProductListRows } from "../product_list.js";
 import { MarketPriceColorPolicy, signedValueClass } from "../../../core/market_color_policy.js";
 import { displayQuote, priceText } from "../../../core/auction_price.js";
+import { moneyText, priceText as costPriceText } from "../../../core/ledger_money.js";
 import { numberOrNull } from "../../../core/numbers.js";
 import { markPriceFromSummary, positionUnrealizedPnl } from "../../account/live_position_marks.js";
 
@@ -50,51 +51,27 @@ function holdingOf(item, holdings) {
   const position = holdings?.get(String(item?.code || "").trim().toUpperCase());
   if (!position) return null;
   const qty = finiteOrNull(position.position_qty ?? position.qty);
-  return { qty, avgCost: position.avg_cost, costAmount: finiteOrNull(position.cost_amount),
+  return { market: position.market === "us" ? "美股" : "台股", qty, avgCost: position.avg_cost, costAmount: finiteOrNull(position.cost_amount),
     ...positionUnrealizedPnl(position, markPriceFromSummary(item)) };
-}
-
-// Money in whole NT dollars for a Taiwan stock; a US holding (USD, few shares) keeps cents.
-function moneyDigits(item) {
-  return /^[0-9]{4,6}[A-Z]?$/.test(String(item?.code || "").trim().toUpperCase()) ? 0 : 2;
-}
-
-// One formatter per digit count, built once: toLocaleString with options builds a new one on every call.
-const moneyFormatters = new Map();
-function moneyFormatter(fractionDigits) {
-  if (!moneyFormatters.has(fractionDigits)) {
-    moneyFormatters.set(fractionDigits, new Intl.NumberFormat("en-US", { minimumFractionDigits: fractionDigits, maximumFractionDigits: fractionDigits }));
-  }
-  return moneyFormatters.get(fractionDigits);
-}
-
-function formatMoney(value, fractionDigits) {
-  const scale = 10 ** fractionDigits;
-  const number = Math.round(Number(value) * scale) / scale;
-  return { number, text: moneyFormatter(fractionDigits).format(number) };
 }
 
 const EMPTY_CELL = cell("--");
 
-function renderSignedMoneyCell(value, fractionDigits = 0) {
-  if (finiteOrNull(value) === null) return EMPTY_CELL;
-  const { number, text } = formatMoney(value, fractionDigits);
-  return cell(text, signedValueClass(number));
-}
-
+// A holding's figures read as the ledger pages write them (core/ledger_money.js), by the market the ledger holds it in.
 function holdingColumnCell(item, key, holdings) {
   const holding = holdingOf(item, holdings);
   if (!holding) return EMPTY_CELL;
   if (key === "position_qty") return cell(formatQuantity(holding.qty));
-  if (key === "position_avg_cost") return cell(priceText(holding.avgCost));
-  if (key === "position_cost_amount") {
-    return holding.costAmount === null ? EMPTY_CELL : cell(formatMoney(holding.costAmount, moneyDigits(item)).text);
+  if (key === "position_avg_cost") return cell(costPriceText(holding.avgCost, holding.market));
+  if (key === "position_cost_amount") return cell(moneyText(holding.costAmount, holding.market));
+  if (key === "position_pnl") {
+    // The size only, like 損益%: the direction is the colour (decisions.md 漲跌只用顏色表達).
+    return finiteOrNull(holding.unrealized_pnl) === null ? EMPTY_CELL : cell(moneyText(holding.unrealized_pnl, holding.market), signedValueClass(holding.unrealized_pnl));
   }
-  if (key === "position_pnl") return renderSignedMoneyCell(holding.unrealized_pnl, moneyDigits(item));
   return renderSignedPercentCell(holding.unrealized_pnl_pct);
 }
 
-// 損益%: the size only, the direction is the colour, as everywhere else.
+// 漲跌幅, 1／3／5 分漲幅, 損益%: the size only, the direction is the colour, as everywhere else.
 function renderSignedPercentCell(value) {
   const number = finiteOrNull(value);
   if (number === null) return EMPTY_CELL;
@@ -140,25 +117,6 @@ function sortStateOf(body) {
 
 function renderRealtimeOpenPriceCell(value, prevClose) {
   return cell(priceText(value), MarketPriceColorPolicy.cssClass(value, prevClose));
-}
-
-function renderMinuteChangeCell(value) {
-  if (value === null || value === undefined || value === "") {
-    return EMPTY_CELL;
-  }
-
-  const numberValue = Number(value);
-  if (!Number.isFinite(numberValue)) {
-    return EMPTY_CELL;
-  }
-
-  const className = signedValueClass(numberValue);
-
-  const displayValue = numberValue === 0
-    ? "0%"
-    : `${Math.abs(numberValue).toFixed(2)}%`;
-
-  return cell(displayValue, className);
 }
 
 function renderRealtimePriceCell(value, prevClose, limitUp, limitDown, { indicative = false } = {}) {
@@ -300,10 +258,10 @@ const QUOTE_COLUMN_MODEL = Object.freeze({
   best_ask_price: { value: numberValue((item) => item.best_ask_price), cell: (item) => renderRealtimePriceCell(item.best_ask_price, prevCloseOf(item)) },
   // 1m..1h: Rust B's recent windows; 1mK..5mK: the adapter's k_* figures. One field name each.
   ...Object.fromEntries(["chg_1m", "chg_3m", "chg_5m", "chg_15m", "chg_30m", "chg_1h", "k_1m", "k_3m", "k_5m"].map((key) => [key, {
-    value: numberValue((item) => item[key]), cell: (item) => renderMinuteChangeCell(item[key]),
+    value: numberValue((item) => item[key]), cell: (item) => renderSignedPercentCell(item[key]),
   }])),
   amplitude: { value: realtimeAmplitude, cell: (item) => renderNeutralPercentCell(realtimeAmplitude(item)) },
-  day_change_pct: { value: realtimeDayChangePct, cell: (item) => renderMinuteChangeCell(realtimeDayChangePct(item)) },
+  day_change_pct: { value: realtimeDayChangePct, cell: (item) => renderSignedPercentCell(realtimeDayChangePct(item)) },
   total_volume: {
     value: numberValue(totalVolumeOf),
     cell: (item) => cell(formatQuantity(totalVolumeOf(item), { quantityScale: item.marketRead?.encoding.quantityScale })),
@@ -466,4 +424,4 @@ export function renderExternalRealtimeQuoteTable(input = {}) {
   }
 }
 
-export { renderRealtimeOpenPriceCell, renderRealtimePriceCell, renderMinuteChangeCell, sortedRealtimeQuoteRows, applyRealtimeQuoteSort, realtimeRowCells };
+export { renderRealtimeOpenPriceCell, renderRealtimePriceCell, renderSignedPercentCell, sortedRealtimeQuoteRows, applyRealtimeQuoteSort, realtimeRowCells };

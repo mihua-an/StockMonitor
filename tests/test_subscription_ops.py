@@ -115,7 +115,8 @@ def test_the_detail_and_book_switches_set_each_instruments_kinds(state):
     state.state.apply(ops("1", {"op": "instrument.set", "source": "shioaji", "market": "STK", "code": "2330", "field": "orderbook", "value": False},
                           {"op": "instrument.set", "source": "shioaji", "market": "STK", "code": "2317", "field": "trade", "value": False},
                           {"op": "instrument.set", "source": "shioaji", "market": "STK", "code": "2317", "field": "orderbook", "value": False},
-                          {"op": "instrument.set", "source": "futu", "market": "US", "code": "US.AAPL", "field": "trade", "value": False}))
+                          {"op": "instrument.set", "source": "futu", "market": "US", "code": "US.AAPL", "field": "trade", "value": False},
+                          {"op": "instrument.set", "source": "futu", "market": "US", "code": "US.AAPL", "field": "orderbook", "value": False}))
     items = items_of(state)
     assert items["2330"]["kinds"] == ["trade"]
     assert "2317" not in items, "both off: on its page, not subscribed (未訂閱)"
@@ -257,28 +258,29 @@ def _futu_state(state, opend):
 
 
 def test_futu_is_checked_against_the_background_share_of_opend_quota_by_type(state):
-    # OpenD says 10 for this connection: the list may take 8. US.AAPL (報價＋分時＋明細) takes 3 now.
+    # OpenD says 10 for this connection: the list may take 8. US.AAPL (報價＋分時＋明細＋五檔: a Futu product is
+    # subscribed whole) takes 4 now.
     opend = {"ok": True, "known": True, "streams": 10, "total": 12, "used_by_others": 2, "held": 3,
              "draining": [{"code": "US.TSLA", "lane": "QUOTE"}, {"code": "US.TSLA", "lane": "RT_DATA"}], "waiting": []}
     s = _futu_state(state, opend)
     assert s.apply(ops("list", {"op": "page.rename", "page_id": "p2", "name": "美股"}))["ok"]
     futu = s.snapshot()["quota"]["futu"]
-    assert (futu["base"], futu["trade"], futu["orderbook"], futu["used"]) == (2, 1, 0, 3)
+    assert (futu["base"], futu["trade"], futu["orderbook"], futu["used"]) == (2, 1, 1, 4)
     assert (futu["known"], futu["limit"], futu["streams"], futu["used_by_others"], futu["draining"]) == (True, 8, 10, 2, 2)
     adds = [{"op": "item.add", "page_id": "p2", "code": code} for code in ("US.NVDA", "US.TSM")]
     preview = s.apply({"ops": adds}, preview=True)
-    assert preview["quota_exceeded"] and preview["quota_over"]["futu"]["used"] == 9 and preview["quota"]["futu"]["used"] == 9
+    assert preview["quota_exceeded"] and preview["quota_over"]["futu"]["used"] == 12 and preview["quota"]["futu"]["used"] == 12
     refused = s.apply(ops("futu-big", *adds))
-    assert refused["error"] == "QUOTA_EXCEEDED" and "富途訂閱會用到 9 個" in refused["message"] and "找富途調高額度" in refused["message"]
+    assert refused["error"] == "QUOTA_EXCEEDED" and "富途訂閱會用到 12 個" in refused["message"] and "找富途調高額度" in refused["message"]
     assert page_codes(s.snapshot(), "p2") == ["US.AAPL"], "nothing written"
-    assert s.apply(ops("futu-fit", adds[0]))["ok"], "US.NVDA fits: 6 of 8"
+    assert s.apply(ops("futu-fit", adds[0]))["ok"], "US.NVDA fits: 8 of 8"
 
 
 def test_futu_is_not_checked_while_opend_has_not_said_its_quota(state):
     s = _futu_state(state, {"ok": False, "error": "FUTU_PROVIDER_UNAVAILABLE"})
     assert s.apply(ops("list", {"op": "page.rename", "page_id": "p2", "name": "美股"}))["ok"]
     futu = s.snapshot()["quota"]["futu"]
-    assert futu["known"] is False and futu["limit"] is None and futu["used"] == 3
+    assert futu["known"] is False and futu["limit"] is None and futu["used"] == 4
     adds = [{"op": "item.add", "page_id": "p2", "code": f"US.S{i}"} for i in range(5)]
     assert s.apply(ops("futu-unknown", *adds))["ok"], "no quota to check against: not refused on a guess"
 
@@ -306,7 +308,7 @@ def test_the_rows_say_why_each_instrument_is_listed_and_its_futures(state):
     assert rows["2330"]["owners"] == ["watchlist"] and rows["2330"]["futures"]["category"] == "CDF"
     assert rows["2330"]["futures"]["months_listed"] == ["202611", "202612"] and "futures" not in rows["2317"]
     assert rows["2603"]["owners"] == ["holdings"] and rows["2603"]["pages"] == []
-    assert rows["US.AAPL"]["orderbook"] is False and rows["US.NOK"]["orderbook"] is True, "a Futu holding keeps its book"
+    assert rows["US.AAPL"]["trade"] and rows["US.AAPL"]["orderbook"] and rows["US.NOK"]["orderbook"], "a Futu product is subscribed whole, on a page or held"
 
 
 def test_the_background_share_is_the_one_a_keeps_for_views():

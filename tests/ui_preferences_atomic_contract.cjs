@@ -57,7 +57,7 @@ const userData = path.join(root, "user-data");
 fs.mkdirSync(userData);
 const desktopWindows = createDesktopWindows({ app: { getPath: () => userData }, BrowserWindow: class {}, screen: {},
   uiMainDir: path.join(__dirname, "..", "ui", "main"), getProjectRoot: () => path.join(__dirname, ".."), connectSources: () => [] });
-desktopWindows.setMainWindow({ isDestroyed: () => false, isMaximized: () => false, getBounds: () => ({ x: 1, y: 2, width: 800, height: 600 }) });
+desktopWindows.setMainWindow({ isDestroyed: () => false, isMinimized: () => false, isMaximized: () => false, getBounds: () => ({ x: 1, y: 2, width: 800, height: 600 }) });
 desktopWindows.saveWindowState();
 const stateFile = path.join(userData, "window-state.json");
 assert.deepStrictEqual(atomicWrites.slice(-1), [stateFile], "window state is written by the shared atomic writer, not the color store (R09-13)");

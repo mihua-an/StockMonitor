@@ -1,6 +1,6 @@
 """One set of trade-statistics rules for the desktop analytics and the mobile bundle (R14-29): the same win rate,
 the same clock reading, the same 當沖 entry-time and hold-time bands and the same statistics of a set of trades; the
-renderer keeps no copy of the bands, the 當沖分析 answer describes them."""
+renderer keeps no copy of the bands, the 損益分布 answer describes them."""
 from __future__ import annotations
 
 from datetime import date
@@ -40,12 +40,12 @@ def test_the_bands_and_their_descriptions():
     assert [trade_weekday(date(2026, 10, day)) for day in (12, 16, 17)] == [1, 5, None] and trade_weekday(None) is None
     described = band_descriptions()
     assert [(b["label"], b["from_minute"], b["to_minute"]) for b in described["entry"]] == list(ENTRY_TIME_BANDS)
-    assert [(b["label"], b["short_label"], b["from_minute"], b["to_minute"]) for b in described["hold"]] == list(HOLD_TIME_BANDS)
+    assert [(b["label"], b["from_minute"], b["to_minute"]) for b in described["hold"]] == list(HOLD_TIME_BANDS)
     assert described["hold"][-1]["to_minute"] is None
 
 
 def test_the_daytrade_answer_carries_the_band_descriptions_and_no_renderer_keeps_a_copy(tmp_path):
-    """The 當沖分析 answer and each 當沖 pair carry the bands (entry_band, the slice's `bands`); the renderer draws them."""
+    """The 損益分布 answer and each 當沖 pair carry the bands (entry_band, the slice's `bands`); the renderer draws them."""
     from tests.support.paper_desk import make_desk
 
     _desk, ledger, _clock = make_desk(tmp_path)
@@ -54,7 +54,7 @@ def test_the_daytrade_answer_carries_the_band_descriptions_and_no_renderer_keeps
          "trade_time": "09:05:00", "reasons": []},
         {"order_id": "S", "trade_date": "2026-10-15", "code": "2317", "action": "賣出", "fills": [{"qty": 1000, "price": 51}],
          "trade_time": "09:20:00", "reasons": []}])
-    slice_ = ledger.get_daytrade_analysis("台股", "overview")
+    slice_ = ledger.get_daytrade_analysis("台股")
     assert slice_["bands"] == band_descriptions()
     assert [item["label"] for item in slice_["entry_time"]] == [band[0] for band in ENTRY_TIME_BANDS]
     assert [item["label"] for item in slice_["hold_time"]] == [band[0] for band in HOLD_TIME_BANDS]

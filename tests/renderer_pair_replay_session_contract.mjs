@@ -28,27 +28,27 @@ realtime.startRealtimeStream();
 const socket = live.sockets[0];
 socket.ready();
 
-const { account } = await import("../ui/renderer/js/features/account/account_state.js");
+const { account, installAccountPageHooks } = await import("../ui/renderer/js/features/account/account_state.js");
 const session = await import("../ui/renderer/js/features/account/pair_replay_session.js");
 const { taipeiTimeToNs } = await import("../ui/renderer/js/features/history/engine_replay.js");
 const model = await import("../ui/renderer/js/features/account/pair_replay_model.js");
 const { actualAccountReplayState } = await import("../ui/renderer/js/features/account/account_state.js");
 const statuses = [];
 let frames = 0;
-session.installPairReplayOrigin(() => {});
+installAccountPageHooks({ refreshAfterChange: async () => {}, redraw() {}, show() {} });
 session.installPairReplayPresenter({ renderStatus: (status) => statuses.push(status), renderFrame: () => { frames += 1; } });
 account.market = "台股";
 
 const pair = {
   id: 7, realized_date: "2026-10-15", market: "台股", code: "2330", name: "台積電", trade_type: "當沖", direction: "多",
-  qty: 1000, buy_price: 100, sell_price: 102, profit: 2000, buy_ref: "09:05:12", sell_ref: "09:20:40", entry_ref: "09:05:12",
-  exit_ref: "09:20:40", fee: 0, tax: 0,
+  qty: 1000, buy_price: 100, sell_price: 102, profit: 2000, buy_ref: "09:05:12", sell_ref: "09:20:40",
+  entry: { buy: true, day: "2026-10-15", time: "09:05:12", price: 100 }, exit: { buy: false, day: "2026-10-15", time: "09:20:40", price: 102 }, fee: 0, tax: 0,
 };
 const lastOf = (type) => socket.sentOfType(type).at(-1);
 const answer = (type, request, payload) => socket.frame({ type, request_id: request.request_id, payload });
 
 // --- 1. the pair's day at its entry, from Market Runtime ---------------------------------------------------------
-assert.equal(session.openPairReplay(pair, "pairs"), true);
+assert.equal(session.openPairReplay(pair), true);
 await live.settle(() => socket.sentOfType("replay.open").length > 0);
 const open = lastOf("replay.open");
 assert.ok(open, "opening a pair opens Market Runtime's replay of its day");
@@ -122,7 +122,7 @@ assert.deepEqual(session.pairReplayView(), {}, "closed: no replay to read");
 
 // A refusal is said (a busy replay elsewhere, a day not recorded).
 const opens = socket.sentOfType("replay.open").length;
-assert.equal(session.openPairReplay(pair, "pairs"), true);
+assert.equal(session.openPairReplay(pair), true);
 await live.settle(() => socket.sentOfType("replay.open").length > opens);
 const refused = lastOf("replay.open");
 answer("replay.opened", refused, { ok: false, error: "NOT_AVAILABLE" });

@@ -136,9 +136,10 @@ class DataCenterService:
         """One date by category (資料中心's expanded date, user 10-28): per category its products, records of each
         kind and disk use, all from the date's indexes; its 物化結果 -- how many of its products' partitions are
         complete / repaired (prints filled from the broker's history, the book of the gap lost: not complete, user
-        11-06) / gap_detected (``completeness``) -- and the materialization ledger's state of the session that holds it
-        while it is still being materialized (STK for 上市／上櫃, IDX for 加權／產業, FUT per 日盤／夜盤). Futures carry
-        their two sessions as ``sessions``."""
+        11-06) / gap_detected (``completeness``) -- and the state of the session that holds it (``materialization``: STK
+        for 上市／上櫃, IDX for 加權／產業, FUT per 日盤／夜盤): the ledger's while it is being materialized or failed;
+        once its partitions are stored they say it themselves -- done, when the newest was written -- because the
+        ledger forgets a session long before its history goes. Futures carry their two sessions as ``sessions``."""
         date_text = as_text(trading_date)[:10]
         raw = self.metadata.raw_part_identities(trading_date=date_text)
         industry = frozenset(tw_industry_indexes.all_index_codes())
@@ -154,7 +155,7 @@ class DataCenterService:
             return "other"
 
         def usage() -> dict[str, Any]:
-            return {"products": set(), "rows": defaultdict(int), "bytes": 0, "partitions": set(), "completeness": {}}
+            return {"products": set(), "rows": defaultdict(int), "bytes": 0, "partitions": set(), "completeness": {}, "generated_at": 0}
 
         groups: dict[str, dict[str, Any]] = defaultdict(usage)
         sessions: dict[str, dict[str, Any]] = defaultdict(usage)
@@ -168,6 +169,7 @@ class DataCenterService:
             targets = [groups[category_of(market, code)]] + ([sessions[session]] if market == "FUT" else [])
             for target in targets:
                 target["completeness"][(market, code, session)] = as_text(row.get("completeness")) or "gap_detected"
+                target["generated_at"] = max(target["generated_at"], as_count(row.get("generated_at")))
                 target["products"].add((market, code))
                 target["rows"][as_text(row.get("kind"))] += as_count(row.get("row_count"))
                 if partition not in target["partitions"]:
@@ -181,6 +183,11 @@ class DataCenterService:
             return {"products": len(item["products"]), "rows": {kind: item["rows"].get(kind, 0) for kind in ("tick", "bidask", "quote")},
                     "bytes": item["bytes"], "completeness": counts}
 
+        def session_state(ledger: dict[str, Any] | None, item: dict[str, Any]) -> dict[str, Any] | None:
+            if ledger is None or not item["generated_at"] or ledger.get("state") not in ("none", "succeeded"):
+                return ledger
+            return {**ledger, "state": "succeeded", "updated_at": item["generated_at"]}
+
         status_of = {market: self.materialization_status(market, date_text) for market in ("STK", "IDX")}
         session_status = {session: self.materialization_status("FUT", date_text, session) for session in FUTURES_SESSIONS}
         closing = {"taiex": status_of["IDX"], "industry": status_of["IDX"], "tse": status_of["STK"], "otc": status_of["STK"]}
@@ -188,9 +195,10 @@ class DataCenterService:
         for key in CATEGORY_ORDER:
             if key not in groups:
                 continue
-            item = {"id": key, **view(groups[key]), "materialization": closing.get(key)}
+            item = {"id": key, **view(groups[key]), "materialization": session_state(closing.get(key), groups[key])}
             if key == "futures":
-                item["sessions"] = [{"id": session, **view(sessions[session]), "materialization": session_status[session]}
+                item["sessions"] = [{"id": session, **view(sessions[session]),
+                                     "materialization": session_state(session_status[session], sessions[session])}
                                     for session in FUTURES_SESSIONS if session in sessions]
             categories.append(item)
         return {"ok": True, "trading_date": date_text, "categories": categories}

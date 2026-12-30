@@ -5,12 +5,11 @@
 // credential file market_runtime starts with. A Python service Health starts receives its role's token in the
 // environment variable grantEnv(role) and never reads the files; Electron main reads only the viewer token, at each use.
 
-const crypto = require("crypto");
 const fs = require("fs");
 const path = require("path");
 const { resolveVarPaths } = require("../../../config/js/var_paths");
 const { writeJsonAtomic } = require("./atomic_files");
-const { loadOrCreateLocalToken, readTokenFile, renewLocalToken } = require("./daemon_auth");
+const { loadOrCreateLocalToken, readTokenFile, renewLocalToken, tokenDigest } = require("./daemon_auth");
 
 const CREDENTIALS_SCHEMA = "market-runtime-credentials-v1";
 const ROLES = ["viewer", "provider:shioaji", "provider:futu", "analysis_runtime", "signal_producer", "controller"];
@@ -51,7 +50,7 @@ function renewTokens(env = process.env, roles = ROLES) {
 function credentialsDocument(env = process.env, roles = ROLES) {
   return {
     schema: CREDENTIALS_SCHEMA,
-    roles: Object.fromEntries(roles.map((role) => [role, crypto.createHash("sha256").update(loadOrCreateToken(role, env), "ascii").digest("hex")])),
+    roles: Object.fromEntries(roles.map((role) => [role, tokenDigest(loadOrCreateToken(role, env))])),
   };
 }
 
@@ -63,4 +62,4 @@ function writeCredentialsFile(file, env = process.env, roles = ROLES, { fsImpl =
 }
 
 module.exports = { CREDENTIALS_SCHEMA, ROLES, GRANT_ENV_PREFIX, CREDENTIAL_DIR_ENV, grantEnv, tokenPath, readToken, loadOrCreateToken, renewTokens,
-  credentialsDocument, writeCredentialsFile };
+  writeCredentialsFile };

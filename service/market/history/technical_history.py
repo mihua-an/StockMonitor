@@ -15,7 +15,6 @@ import json
 import logging
 import re
 from collections import OrderedDict
-from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from threading import Lock
 from typing import Any
@@ -45,10 +44,6 @@ _MARKET = re.compile(r"[A-Z]{2,5}")
 _SESSION = re.compile(r"[A-Z]{2,12}")
 
 
-def _taipei_today() -> date:
-    return datetime.now(timezone(timedelta(hours=8))).date()
-
-
 def valid_code(code: str) -> bool:
     return _CODE.fullmatch(code) is not None and ".." not in code
 
@@ -57,7 +52,8 @@ def valid_scope(market: str, session: str) -> bool:
     return _MARKET.fullmatch(market) is not None and _SESSION.fullmatch(session) is not None
 
 
-def _source_of(market: str) -> str:
+def source_of(market: str) -> str:
+    """The provider whose store and broker a market's K bars are."""
     return "futu" if market in _FUTU_MARKETS else "shioaji"
 
 
@@ -72,7 +68,7 @@ class TechnicalHistoryReader:
         self._reported: set[tuple[str, tuple[int, int]]] = set()
 
     def _path(self, market: str, code: str) -> Path:
-        return self.kbar_root / f"source={_source_of(market)}" / f"market={market}" / f"{code}.json"
+        return self.kbar_root / f"source={source_of(market)}" / f"market={market}" / f"{code}.json"
 
     def _report(self, path: Path, stamp: tuple[int, int], exc: Exception) -> None:
         key = (str(path), stamp)
@@ -117,6 +113,10 @@ class TechnicalHistoryReader:
         held = self._session(market, session, code)
         return set(held.get("daily", {})) | set(held.get("intraday", {}))
 
+    def intraday_dates(self, market: str, session: str, code: str) -> list[str]:
+        """The dates the store holds intraday bars of."""
+        return sorted(self._session(market, session, code).get("intraday", {}))
+
     def minute_days(self, market: str, session: str, code: str, before: str | None, limit: int | None) -> dict[str, Any]:
         """Up to `limit` trading days before `before` (oldest first), each with the bars of every timeframe it holds, and
         where the next older page starts."""
@@ -133,7 +133,22 @@ class TechnicalHistoryReader:
             days.append({"trading_date": trading_date, "source": SOURCE_STORE, "frames": intraday[trading_date]})
         days.reverse()
         return {"code": code, "market": market, "session": session, "resolution": "minute", "days": days, "next_before": next_before,
-                "horizons": kbar_retention_settings.horizons(_taipei_today())}
+                "horizons": kbar_retention_settings.horizons()}
+
+    def minutes_of(self, market: str, session: str, code: str, trading_date: str) -> list[list[Any]]:
+        """A held day's 1-minute rows; [] when it is not held or already folded into coarser bars."""
+        frames = self._session(market, session, code)["intraday"].get(trading_date) or {}
+        return list(frames.get("1") or [])
+
+    def day_closes(self, market: str, session: str, code: str, trading_date: str, previous_date: str) -> dict[str, Any]:
+        """One held day as the closes of its finest timeframe, each at its bar's start, and the close of
+        `previous_date`, the trading day before it (None when not held)."""
+        held = self._session(market, session, code)
+        frames = held["intraday"].get(trading_date) or {}
+        rows = frames[min(frames, key=int)] if frames else []
+        before = held["daily"].get(previous_date)
+        return {"points": [{"time": f"{int(row[0]) // 60:02d}:{int(row[0]) % 60:02d}", "price": row[4]} for row in rows],
+                "prev_close": before[3] if before else None}
 
     def daily_bars(self, market: str, session: str, code: str, before: str | None, limit: int | None) -> dict[str, Any]:
         """Up to `limit` daily bars before `before` (oldest first), and where the next older page starts."""

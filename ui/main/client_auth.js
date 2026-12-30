@@ -63,7 +63,7 @@ function createClientAuthentication({ apiOrigins, liveUrl = () => "", viewerToke
       callback({ requestHeaders: headers });
     });
   }
-  return { fetch: authenticatedFetch, secureSession, isApi, isLive };
+  return { fetch: authenticatedFetch, secureSession };
 }
 
 module.exports = { createClientAuthentication };

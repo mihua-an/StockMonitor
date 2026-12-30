@@ -26,10 +26,6 @@ const GRID_RULES = [
   { selector: ".product-list-table-wrap", x: "auto", width: "fill", xRail: true },
   { selector: ".event-feed-table-wrap", x: "auto" },
   { selector: ".tick-details .tick-table-wrap", x: "hidden" },
-  { selector: ".account-page .finance-table-wrap", x: "auto", width: "fill" },
-  // Final catch-all: every ordinary table-wrap with a real thead/tbody uses the
-  // same template. upgradeStandardDataGrid safely skips non-table wrappers.
-  { selector: ".table-wrap", x: "auto" },
   { selector: ".tick-table-wrap", x: "auto" },
 ];
 const GRID_WRAPPER_SELECTOR = GRID_RULES.map((rule) => rule.selector).join(", ");
@@ -57,18 +53,9 @@ const GRID_STATE = DATA_GRID_RUNTIME.gridState;
 
 const COLUMN_RESIZER_SELECTOR = '[data-column-boundary][data-column-resizable="1"]';
 
-// Only fixed-row long tables opt in. Expandable/grouped tables
-// deliberately stay out because a single row-height contract would be incorrect.
-const ROW_SNAP_GRID_SELECTORS = [
-  ".account-trades-wrap",
-  ".account-daytrade-bucket-detail-wrap",
-  ".account-daytrade-weekday-detail-wrap",
-];
-
+// Only fixed-row long tables opt in (data-row-snap): a table with expandable or grouped rows has no single row height.
 function rowSnapEnabled(wrapper) {
-  if (wrapper?.dataset?.rowSnap === "1") return true;
-  if (wrapper?.dataset?.rowSnap === "0") return false;
-  return ROW_SNAP_GRID_SELECTORS.some((selector) => wrapper?.matches?.(selector));
+  return wrapper?.dataset?.rowSnap === "1";
 }
 
 function ensureGridRowSnap(state) {
@@ -673,10 +660,8 @@ export function installStandardDataGridSystem(root) {
         if (node?.nodeType !== 1) continue;
         const grid = node.parentElement?.closest?.('[data-standard-data-grid-ready="1"]');
         if (grid) {
-          // A node put directly into a grid wrapper (its shell rebuilt) re-checks that grid. Deeper content is
-          // skipped unless it brings tables of its own (an expanded row's detail): those are grids too.
+          // A node put directly into a grid wrapper (its shell rebuilt) re-checks that grid; deeper content is its rows.
           if (node.parentElement === grid) pending.add(grid);
-          else if (node.classList.contains("table-wrap") || node.getElementsByClassName("table-wrap").length) pending.add(node);
           continue;
         }
         pending.add(node);

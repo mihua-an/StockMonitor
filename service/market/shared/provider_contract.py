@@ -247,7 +247,7 @@ class LaneDeliveryEvidence:
     __slots__ = ("_rows", "_last_monotonic", "_last_epoch_ns")
 
     def __init__(self) -> None:
-        # key -> [last_monotonic, last_epoch_ns, count, code, lane, first_epoch_ns]
+        # key -> [last_monotonic, last_epoch_ns, count, code, lane]
         self._rows: dict[str, list[Any]] = {}
         self._last_monotonic: float = 0.0
         self._last_epoch_ns: int = 0
@@ -257,7 +257,7 @@ class LaneDeliveryEvidence:
         stamp = int(epoch_ns) or time.time_ns()
         row = self._rows.get(key)
         if row is None:
-            self._rows[key] = [now, stamp, 1, str(code or ""), str(lane or ""), stamp]
+            self._rows[key] = [now, stamp, 1, str(code or ""), str(lane or "")]
         else:
             row[0] = now
             row[1] = stamp
@@ -276,10 +276,6 @@ class LaneDeliveryEvidence:
 
     def keys(self) -> tuple[str, ...]:
         return tuple(self._rows.keys())
-
-    def first_event_at(self, key: str) -> str | None:
-        row = self._rows.get(key)
-        return self._iso(int(row[5])) if row else None
 
     def last_event_at(self, key: str) -> str | None:
         row = self._rows.get(key)
@@ -387,10 +383,6 @@ class SubscriptionPlan:
         object.__setattr__(self, "watchlist_lanes", watchlist)
         if not self.provider or not self.security_type or not self.logical_code:
             raise ValueError("subscription plan is incomplete")
-
-    @property
-    def stream_count(self) -> int:
-        return len(self.lanes)
 
     def allows(self, quote_type: str) -> bool:
         return str(quote_type or "").strip() in self.lanes

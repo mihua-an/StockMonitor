@@ -36,7 +36,8 @@ def test_logistic_importance_is_the_signed_standardised_coefficient_per_column()
 
 def test_lightgbm_importance_is_gain_normalised_to_one():
     pytest.importorskip("lightgbm")
-    matrix, x, y = _data()
+    # A leaf holds at least 500 rows (LIGHTGBM min_child_samples).
+    matrix, x, y = _data(6000)
     fitted = models.fit("lightgbm", x, y)
     importance = models.importance("lightgbm", fitted, matrix.columns())
     assert importance["method"] == "gain" and importance["signed"] is False

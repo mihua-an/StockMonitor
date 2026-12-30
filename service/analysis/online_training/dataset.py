@@ -2,10 +2,10 @@
 
 Rust B (``analysis_runtime --export-features``) streams one trading date's committed partitions through the live
 feature fold and writes that date's samples and their future price paths (native/analysis_runtime/src/dataset.rs).
-That output is a *shard*: it is reused for as long as the binary's FeatureSpec and fold version, the horizons, the partitions it
-read (their manifests' content hashes) and the date's day context (the earlier sessions' daily summaries and the
-industry map, as B reports them with ``--feature-context``) are unchanged, so the daily training run only exports
-the new date.
+That output is a *shard*, kept as parquet (samples.py): it is reused for as long as the binary's FeatureSpec and fold version, the
+horizons, the partitions it read (their manifests' content hashes) and what else its stocks' features read (the earlier
+sessions' daily summaries, their industries and flow rules, as B reports them with ``--feature-context``) are unchanged,
+so the daily training run only exports the new date. A stock listed later is no part of an earlier date's shard.
 
 Shards are the kept training data (user 10-22): they stay after the raw partitions they came from are pruned (the
 raw history's own retention, config/storage_settings.py), and only the training data retention removes them
@@ -14,9 +14,10 @@ shard of this FeatureSpec and horizons; with its raw data gone (or only the trad
 raw retention keeps forever), the stored shard that folded more than what is still on disk (every partition left
 among them) is used, never a new export of what is left.
 
-This module turns shards into a dataset: it applies the label barriers (labels.py), checks every shard was computed
-under one FeatureSpec, and records that FeatureSpec in the dataset manifest. The model inherits it, and Rust B refuses
-a model bound to any FeatureSpec but its own.
+A dataset is a manifest naming its shards (by content), never a copy of their samples: at a year of dates one copy
+would be about 10 GB. Building one checks that every shard was computed under one FeatureSpec, records that FeatureSpec
+and counts the labels (labels.py); the model inherits the FeatureSpec, and Rust B refuses a model bound to any but its
+own. ``load_dataset`` reads the rows and columns a run asks for, one date in memory at a time besides them.
 """
 from __future__ import annotations
 
@@ -25,7 +26,6 @@ import json
 import os
 import subprocess
 import threading
-import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -37,9 +37,10 @@ if TYPE_CHECKING:
     import pandas as pd
 
 from service.analysis.inference.contract import ContractError, load_horizon_authority
-from service.analysis.online_training.cleanup import (STAGING_MARK, discard_dead_staging, is_staging, published_dir,
-                                                      remove_tree, samples_staging_file)
-from service.analysis.online_training.labels import LABEL_POLICY, label, label_columns
+from service.analysis.online_training.cleanup import STAGING_MARK, discard_dead_staging, is_staging, published_dir, remove_tree
+from service.analysis.online_training.labels import LABEL_POLICY
+from service.analysis.online_training.samples import SAMPLES_FILE, LabelCounts, read_rows, write_shard
+from service.platform import historical_totals
 from service.platform import project_root as process_paths
 from service.platform.child_process import NO_CONSOLE
 from service.platform.native_binaries import analysis_runtime_job_binary
@@ -49,11 +50,11 @@ from service.platform.failure_record import record_failure
 
 _failure_log = logging.getLogger(__name__)
 
-DATASET_SCHEMA = "online-dataset-v2"
-SHARD_SCHEMA = "feature-dataset-v1"
+# online-dataset-v3: the manifest alone, its samples are the shards'.
+DATASET_SCHEMA = "online-dataset-v3"
+# feature-shard-v2: samples.parquet (samples.py) instead of B's JSON lines.
+SHARD_SCHEMA = "feature-shard-v2"
 EXPORT_TIMEOUT_SECONDS = 1800
-# How often a phase counted here reports between its start and end: the same pace as B's export progress lines.
-PROGRESS_INTERVAL_SECONDS = 0.5
 SOURCE = "shioaji"
 # A dataset's and a feature shard's manifest file, in its directory.
 MANIFEST_FILE = "manifest.json"
@@ -81,17 +82,19 @@ def _git_commit() -> str | None:
 
 @dataclass(frozen=True)
 class FeatureContext:
-    """What the day features read besides the partitions (native/analysis_runtime/src/day_context.rs): the daily
-    summaries under the storage location, the industry index table and the Shioaji security master."""
+    """What the features read besides the partitions (native/analysis_runtime/src/day_context.rs): the daily
+    summaries under the storage location, the industry index table, the Shioaji security master, and the config
+    whose active flow rules say which prints are large orders."""
 
     summary_dir: Path | None = None
     industry_indexes: Path | None = None
     security_master: Path | None = None
+    config_root: Path | None = None
 
     def args(self) -> list[str]:
         out: list[str] = []
         for flag, path in (("--daily-summary-dir", self.summary_dir), ("--industry-indexes", self.industry_indexes),
-                           ("--security-master", self.security_master)):
+                           ("--security-master", self.security_master), ("--config-root", self.config_root)):
             if path is not None:
                 out += [flag, str(path)]
         return out
@@ -171,10 +174,11 @@ class RustFeatureExporter:
                   on_progress)
         return read_manifest(Path(out))
 
-    def context_fingerprint(self, date: str) -> Any:
-        """What B's day context of `date` is made of (``--feature-context``): part of the shard identity."""
-        answer = json.loads(self._run(["--feature-context", "--source", SOURCE, "--date", date, *self.context.args()], 60)
-                            .strip().splitlines()[-1])
+    def context_fingerprint(self, date: str, codes: Iterable[str]) -> Any:
+        """What the features of `codes` on `date` read besides the partitions (``--feature-context``): part of the shard
+        identity."""
+        answer = json.loads(self._run(["--feature-context", "--source", SOURCE, "--date", date, "--codes", ",".join(sorted(codes)),
+                                       *self.context.args()], 60).strip().splitlines()[-1])
         return answer["dates"][date]
 
 
@@ -193,9 +197,16 @@ def partition_fingerprint(historical_root: Path, date: str) -> list[list[Any]]:
     return entries
 
 
+def sample_codes(entries: list[list[Any]]) -> set[str]:
+    """The stocks of a date's committed partitions (partition_fingerprint)."""
+    return {path.rsplit("/", 1)[1] for path, _hash, _count in entries if "/market=STK/" in path}
+
+
 def _raw_dates(historical_root: Path) -> set[str]:
-    return {path.parts[-4].split("=", 1)[1]
-            for path in Path(historical_root).glob(f"source={SOURCE}/market=STK/trading_date=*/session=*/[!.]*/manifest.json")}
+    """The dates with a committed STK partition: those whose folder has its index (historical_totals.py) -- one file a
+    date, not every partition's folder of every date (thousands, on a spinning disk)."""
+    dates = historical_totals.market_date_dirs(Path(historical_root) / f"source={SOURCE}" / "market=STK")
+    return {date for date, folder in dates.items() if (folder / historical_totals.FILE_NAME).is_file()}
 
 
 def available_dates(historical_root: Path, shard_root: Path, *, spec_digest: str | None = None,
@@ -210,9 +221,25 @@ def available_dates(historical_root: Path, shard_root: Path, *, spec_digest: str
 
 
 def _shard_matches(manifest: dict[str, Any], spec_digest: str | None, horizons: Iterable[int] | None) -> bool:
+    if manifest.get("schema") != SHARD_SCHEMA:
+        return False
     if spec_digest is not None and manifest.get("feature_spec", {}).get("schema_digest") != spec_digest:
         return False
     return horizons is None or [int(m) for m in manifest.get("horizons_minutes") or []] == [int(m) for m in horizons]
+
+
+# A stored shard's manifest as last read, by its path, size and time: a shard is written once, and the model center asks
+# for the list of them on every read of its page.
+_shard_manifests: dict[Path, tuple[tuple[int, int], dict[str, Any]]] = {}
+
+
+def _shard_manifest(path: Path) -> dict[str, Any]:
+    stat = path.stat()
+    signature = (stat.st_size, stat.st_mtime_ns)
+    held = _shard_manifests.get(path)
+    if held is None or held[0] != signature:
+        held = _shard_manifests[path] = (signature, json.loads(path.read_text(encoding="utf-8")))
+    return held[1]
 
 
 def stored_shards(shard_root: Path, date: str | None = None) -> list[tuple[str, Path, dict[str, Any]]]:
@@ -222,7 +249,7 @@ def stored_shards(shard_root: Path, date: str | None = None) -> list[tuple[str, 
         if is_staging(manifest_path.parent):
             continue
         try:
-            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+            manifest = _shard_manifest(manifest_path)
         except (OSError, ValueError) as exc:
             record_failure(_failure_log, f"reading the stored training shard {manifest_path.parent}", exc)
             continue
@@ -245,7 +272,7 @@ def covering_shard(shards: list[tuple[str, Path, dict[str, Any]]], entries: list
     on_disk = {(path, content_hash) for path, content_hash, _count in entries}
     best = None
     for _date, directory, manifest in shards:
-        if manifest.get("schema") != SHARD_SCHEMA or not _shard_matches(manifest, spec_digest, horizons):
+        if not _shard_matches(manifest, spec_digest, horizons):
             continue
         folded = _shard_partitions(manifest)
         # Strictly more: with every partition still there, what is on disk is exported again (a changed day context
@@ -264,8 +291,8 @@ def _digest(payload: Any) -> str:
 
 class _DatePhases:
     """How far one date of the dataset is, phase by phase, as its ``features <date>`` 執行紀錄 entry shows it
-    (``detail.export``): B's export phases (verify, replay, labels, write) as its progress lines come, then ``load``,
-    the shard read into the dataset. Every phase keeps its last done / total / elapsed_ms; ``phase`` is the current."""
+    (``detail.export``): B's export phases (verify, replay, labels, write) as its progress lines come. Every phase
+    keeps its last done / total / elapsed_ms; ``phase`` is the current."""
 
     def __init__(self, report: Callable[[dict[str, Any]], None] | None) -> None:
         self.report = report
@@ -281,32 +308,6 @@ class _DatePhases:
     def detail(self) -> dict[str, Any]:
         return {"export": {"phase": self.phase, "phases": dict(self.phases)}}
 
-    def counter(self, phase: str, total: int) -> "_PhaseCounter":
-        return _PhaseCounter(self, phase, total)
-
-
-class _PhaseCounter:
-    """A phase counted here (``load``), reported like B's: at its start and end and at most every
-    PROGRESS_INTERVAL_SECONDS between."""
-
-    def __init__(self, phases: _DatePhases, phase: str, total: int) -> None:
-        self.phases, self.phase, self.total, self.done = phases, phase, total, 0
-        self.started = self.last = time.monotonic()
-        self._report(0)
-
-    def _report(self, done: int) -> None:
-        self.last = time.monotonic()
-        self.phases.update({"phase": self.phase, "done": done, "total": self.total,
-                            "elapsed_ms": int((self.last - self.started) * 1000)})
-
-    def step(self) -> None:
-        self.done += 1
-        if time.monotonic() - self.last >= PROGRESS_INTERVAL_SECONDS:
-            self._report(self.done)
-
-    def end(self) -> None:
-        self._report(self.total)
-
 
 class OnlineDatasetBuilder:
     def __init__(self, historical_root: Path, out_root: Path, exporter: Any = None) -> None:
@@ -317,14 +318,13 @@ class OnlineDatasetBuilder:
 
     def discard_dead_staging(self) -> list[str]:
         """The staging of ended jobs under the datasets and their shards, removed (cleanup.discard_dead_staging)."""
-        return discard_dead_staging([*self.out_root.glob(f"*{STAGING_MARK}*"), *self.shard_root.glob(f"*/*{STAGING_MARK}*"),
-                                     *self.out_root.glob(".samples-*.parquet.tmp")])
+        return discard_dead_staging([*self.out_root.glob(f"*{STAGING_MARK}*"), *self.shard_root.glob(f"*/*{STAGING_MARK}*")])
 
     def shard_id(self, date: str, horizons: tuple[int, ...], spec: dict[str, Any], entries: list) -> str:
         """Everything a date's shard is computed from."""
         return _digest({"schema": SHARD_SCHEMA, "spec": spec.get("schema_digest"), "fold": spec.get("fold_version"),
                         "horizons": list(horizons), "partitions": entries,
-                        "context": self.exporter.context_fingerprint(date) if entries else None})[:16]
+                        "context": self.exporter.context_fingerprint(date, sample_codes(entries)) if entries else None})[:16]
 
     def stored_shard(self, date: str, shard_id: str, horizons: tuple[int, ...], spec: dict[str, Any],
                      entries: list) -> tuple[Path, dict[str, Any]] | None:
@@ -348,6 +348,10 @@ class OnlineDatasetBuilder:
         with published_dir(directory, "shard") as staging:
             manifest = self.exporter.export(historical_root=self.historical_root, date=date, horizons=horizons, out=staging,
                                             on_progress=on_progress)
+            write_shard(staging, manifest)
+            # B's hash was of its JSON lines: the shard states its own file's.
+            manifest = {**manifest, "schema": SHARD_SCHEMA, "samples_sha256": _file_sha256(staging / SAMPLES_FILE)}
+            (staging / MANIFEST_FILE).write_text(json.dumps(manifest, indent=1), encoding="utf-8")
         return directory, manifest, False
 
     def build(self, trading_dates: Iterable[str], *, horizons_minutes: Iterable[int] | None = None,
@@ -360,39 +364,61 @@ class OnlineDatasetBuilder:
             raise ContractError("dataset needs at least one trading date")
         self.discard_dead_staging()
         spec = self.exporter.spec()
-        shards, skipped = [], []
-        label_states: dict[str, dict[str, int]] = {f"{m}m": {} for m in horizons}
-        self.out_root.mkdir(parents=True, exist_ok=True)
-        samples = _SampleWriter(samples_staging_file(self.out_root),
-                                [col for m in horizons for col in label_columns(m)])
-        try:
-            dataset_id, manifest = self._build_samples(dates, horizons, spec, entries_of=partition_fingerprint, samples=samples,
-                                                       shards=shards, skipped=skipped, label_states=label_states,
-                                                       progress=progress, authority=authority)
+        shards, skipped = self._ready_shards(dates, horizons, spec, progress)
+        if progress:
+            progress(len(dates), len(dates), "dataset")
+        if not sum(int(shard["samples"]) for _directory, shard, _entry in shards):
+            raise ContractError(f"no warm samples for {dates} under {self.historical_root}")
+        entries = [entry for _directory, _shard, entry in shards]
+        identity = {"schema": DATASET_SCHEMA, "shards": [(s["trading_date"], s["shard"], s["samples_sha256"]) for s in entries], "label_policy": LABEL_POLICY,
+                    "horizons": list(horizons), "authority": authority.version, "sources": [SOURCE], "markets": ["STK"]}
+        dataset_id = f"ods-{entries[0]['trading_date']}-{entries[-1]['trading_date']}-{_digest(identity)[:12]}"
+        directory = self.out_root / dataset_id
+        if (directory / MANIFEST_FILE).is_file():
+            return read_manifest(directory)
+        numeric, categorical = list(shards[0][1]["numeric_columns"]), list(shards[0][1].get("category_columns") or [])
+        samples = LabelCounts(horizons)
+        for index, (shard_directory, _shard, entry) in enumerate(shards):
+            samples.add(_checked_samples(shard_directory, entry["samples_sha256"]))
             if progress:
-                progress(len(dates), len(dates), "dataset")
-            directory = self.out_root / dataset_id
-            if manifest is None:
-                return read_manifest(directory)
-            with published_dir(directory, "dataset") as staging:
-                os.replace(samples.path, staging / "samples.parquet")
-                manifest["samples_sha256"] = _file_sha256(staging / "samples.parquet")
-                (staging / MANIFEST_FILE).write_text(json.dumps(manifest, indent=2, default=str), encoding="utf-8")
-            return manifest
-        finally:
-            samples.discard()
+                progress(len(dates), len(dates), "dataset", {"dates": index + 1})
+        manifest = {
+            "schema": DATASET_SCHEMA,
+            "dataset_id": dataset_id,
+            "created_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+            "builder_commit": _git_commit(),
+            "feature_spec": {k: spec[k] for k in ("spec_id", "schema_digest", "feature_version", "preprocessing_version")},
+            "feature_source": {"builder": "analysis_runtime --export-features", **_binary_identity(getattr(self.exporter, "binary", None))},
+            "numeric_columns": numeric,
+            "category_columns": categorical,
+            "label_policy": LABEL_POLICY,
+            "sampling_policy": {"version": "sampling-online-v2", "rule": "last warm sample per key per 15 exchange seconds"},
+            "future_path_policy": "future-path-v2",
+            "horizon_authority_version": authority.version,
+            "horizons_minutes": list(horizons),
+            "trading_dates": [s["trading_date"] for s in entries],
+            "skipped_dates": skipped,
+            "sources": [SOURCE],
+            "markets": ["STK"],
+            "samples": samples.rows,
+            "codes": len(samples.codes),
+            "label_stats": samples.label_stats(),
+            "label_states": samples.label_states,
+            "degraded": any(s["degraded"] for s in entries),
+            "shards": entries,
+        }
+        with published_dir(directory, "dataset") as staging:
+            (staging / MANIFEST_FILE).write_text(json.dumps(manifest, indent=2, default=str), encoding="utf-8")
+        return manifest
 
-    def _build_samples(self, dates, horizons, spec, *, entries_of, samples, shards, skipped, label_states, progress,
-                       authority) -> tuple[str, dict[str, Any] | None]:
-        """Shard by shard into `samples` (bounded memory: rows are written in chunks, label statistics counted as
-        they pass); the dataset id, and its manifest -- None when that dataset is already built.
+    def _ready_shards(self, dates, horizons, spec, progress) -> tuple[list[tuple[Path, dict[str, Any], dict[str, Any]]], list[dict[str, Any]]]:
+        """Every date's shard -- (directory, its manifest, its entry in the dataset's) -- and the dates with none.
 
         The shards are made up to export_workers() dates at a time (each date's own directory, so two never write the
-        same one) while this thread reads them in date order: a date is read once its shard is ready, the later
-        dates' exports carry on meanwhile. Progress names the date being read; a date exported before its turn shows
-        its export phases when it comes."""
-        numeric: list[str] | None = None
-        categorical: list[str] | None = None
+        same one). Progress names the dates in order; a date exported before its turn shows its export phases when it
+        comes."""
+        shards, skipped = [], []
+        columns: tuple[list[str], list[str]] | None = None
         lock = threading.Lock()
         current: list[str | None] = [None]
 
@@ -407,7 +433,7 @@ class OnlineDatasetBuilder:
                      for index, date in enumerate(dates)}
 
         def make(date: str):
-            entries = entries_of(self.historical_root, date)
+            entries = partition_fingerprint(self.historical_root, date)
             return entries, self._shard(date, horizons, spec, entries, phases_of[date].update)
 
         pool = ThreadPoolExecutor(max_workers=export_workers(len(dates)), thread_name_prefix="shard-export")
@@ -432,81 +458,28 @@ class OnlineDatasetBuilder:
                     progress(index, len(dates), f"features {date}", {"reused": reused})
                 if shard.get("schema") != SHARD_SCHEMA or shard.get("feature_spec", {}).get("schema_digest") != spec["schema_digest"]:
                     raise ContractError(f"shard {directory} was not computed under FeatureSpec {spec['schema_digest']}")
-                if numeric is None:
-                    numeric, categorical = list(shard["numeric_columns"]), list(shard.get("category_columns") or [])
-                elif list(shard["numeric_columns"]) != numeric or list(shard.get("category_columns") or []) != categorical:
+                own = (list(shard["numeric_columns"]), list(shard.get("category_columns") or []))
+                if columns is not None and own != columns:
                     raise ContractError(f"shard {directory} has different feature columns")
+                columns = own
                 problems = [p for day in shard.get("dates", []) for p in day.get("problems", [])]
-                shards.append({"trading_date": date, "shard": directory.name, "reused": reused, "samples": shard.get("samples"),
-                               "raw_partitions_on_disk": len(entries),
-                               "degraded": bool(shard.get("degraded")), "problems": problems})
-                load = phases.counter("load", int(shard.get("samples") or 0))
-                with open(directory / "samples.jsonl", encoding="utf-8") as handle:
-                    for line in handle:
-                        load.step()
-                        row = json.loads(line)
-                        record: dict[str, Any] = {
-                            "sample_id": f"{row['source']}:{row['market']}:{row['trading_date']}:{row['session']}:{row['code']}@{row['durable_sequence']}",
-                            **{k: row[k] for k in ("source", "market", "trading_date", "session", "code", "durable_sequence",
-                                                   "cutoff_ns", "generation")},
-                        }
-                        record.update({name: (float("nan") if value is None else float(value))
-                                       for name, value in zip(numeric, row["values"])})
-                        record.update(zip(categorical, row.get("categories") or []))
-                        for minutes in horizons:
-                            up, down, state = label((row.get("future") or {}).get(str(minutes)))
-                            up_col, down_col = label_columns(minutes)
-                            record[up_col], record[down_col] = up, down
-                            states = label_states[f"{minutes}m"]
-                            states[state] = states.get(state, 0) + 1
-                        samples.add(record, numeric, categorical)
-                load.end()
+                shards.append((directory, shard, {"trading_date": date, "shard": directory.name, "reused": reused,
+                                                  "samples": shard.get("samples"), "samples_sha256": shard["samples_sha256"], "raw_partitions_on_disk": len(entries),
+                                                  "degraded": bool(shard.get("degraded")), "problems": problems}))
         finally:
             # A failure stops the dates not started; one already exporting finishes in its own directory.
             pool.shutdown(wait=True, cancel_futures=True)
-        samples.close()
-        if not samples.rows:
-            raise ContractError(f"no warm samples for {dates} under {self.historical_root}")
-        identity = {"schema": DATASET_SCHEMA, "shards": [(s["trading_date"], s["shard"]) for s in shards], "label_policy": LABEL_POLICY,
-                    "horizons": list(horizons), "authority": authority.version, "sources": [SOURCE], "markets": ["STK"]}
-        dataset_id = f"ods-{shards[0]['trading_date']}-{shards[-1]['trading_date']}-{_digest(identity)[:12]}"
-        if (self.out_root / dataset_id / MANIFEST_FILE).is_file():
-            return dataset_id, None
-        manifest: dict[str, Any] = {
-            "schema": DATASET_SCHEMA,
-            "dataset_id": dataset_id,
-            "created_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
-            "builder_commit": _git_commit(),
-            "feature_spec": {k: spec[k] for k in ("spec_id", "schema_digest", "feature_version", "preprocessing_version")},
-            "feature_source": {"builder": "analysis_runtime --export-features", **_binary_identity(getattr(self.exporter, "binary", None))},
-            "numeric_columns": numeric,
-            "category_columns": categorical,
-            "label_policy": LABEL_POLICY,
-            "sampling_policy": {"version": "sampling-online-v2", "rule": "last warm sample per key per 15 exchange seconds"},
-            "future_path_policy": "future-path-v2",
-            "horizon_authority_version": authority.version,
-            "horizons_minutes": list(horizons),
-            "trading_dates": [s["trading_date"] for s in shards],
-            "skipped_dates": skipped,
-            "sources": [SOURCE],
-            "markets": ["STK"],
-            "samples": samples.rows,
-            "codes": len(samples.codes),
-            "label_stats": samples.label_stats(),
-            "label_states": label_states,
-            "degraded": any(s["degraded"] for s in shards),
-            "shards": shards,
-        }
-        return dataset_id, manifest
+        return shards, skipped
 
     def prune(self, *, used: dict[str, Any], retention_days: int | None, keep_datasets: int = 3,
               summary_root: Path | None = None) -> dict[str, list[str]]:
-        """After a run: `used` is the dataset manifest just built. Drops, for each date it used, the other shards of the
-        same FeatureSpec and horizons (computed from partition contents no longer on disk); the dates beyond the
-        training data retention (`retention_days` newest trading dates with a shard; None = forever), their shards
-        and daily summaries (`summary_root`); and all but the newest datasets. Shards of another FeatureSpec stay
-        until the retention removes them. Lists only what is gone; what could not be removed is listed under
-        "failed" (and recorded), to be tried again at the next prune."""
+        """Once a run has its dataset, before it trains: a run that is then stopped or fails has cleaned up too. `used` is
+        the manifest of that dataset. Drops, for each date it used, the other shards of the same FeatureSpec and
+        horizons (computed from partition contents no longer on disk); the dates beyond the training data retention
+        (`retention_days` newest trading dates with a shard; None = forever), their shards and daily summaries
+        (`summary_root`); and all but the newest `keep_datasets` datasets, never the one used. Shards of another
+        FeatureSpec stay until the retention removes them. Lists only what is gone; what could not be removed is listed
+        under "failed" (and recorded), to be tried again at the next prune."""
         removed: dict[str, list[str]] = {"shards": [], "dates": [], "summaries": [], "datasets": [], "failed": []}
 
         def drop(path: Path, what: str, bucket: str, name: str) -> None:
@@ -529,7 +502,7 @@ class OnlineDatasetBuilder:
                     drop(summary, "a daily summary past the training data retention", "summaries",
                          summary.relative_to(summary_root).as_posix())
         datasets = sorted((p for p in self.out_root.glob("ods-*") if (p / MANIFEST_FILE).is_file()),
-                          key=lambda p: p.stat().st_mtime, reverse=True)
+                          key=lambda p: (p.name == used["dataset_id"], p.stat().st_mtime), reverse=True)
         for stale in datasets[keep_datasets:]:
             drop(stale, "an old training dataset", "datasets", stale.name)
         return removed
@@ -547,77 +520,6 @@ def _binary_identity(binary: Path | None) -> dict[str, Any]:
     return {"binary": Path(binary).name, "binary_sha256": _file_sha256(binary)}
 
 
-# Rows held before a chunk is written to the dataset's parquet file.
-SAMPLE_CHUNK_ROWS = 50_000
-_STRING_COLUMNS = ("sample_id", "source", "market", "trading_date", "session", "code")
-_INT_COLUMNS = ("durable_sequence", "cutoff_ns", "generation")
-
-
-class _SampleWriter:
-    """The dataset's samples written to one parquet file chunk by chunk, with the counts the manifest states
-    (rows, distinct codes, each label column's available / positive), so no build holds every sample at once."""
-
-    def __init__(self, path: Path, label_cols: list[str]) -> None:
-        self.path = Path(path)
-        self.rows = 0
-        self.codes: set[str] = set()
-        self._labels = {col: [0, 0] for col in label_cols}     # available, positive
-        self._pending: list[dict[str, Any]] = []
-        self._writer = None
-        self._schema = None
-
-    def add(self, record: dict[str, Any], numeric: list[str], categorical: list[str]) -> None:
-        self.rows += 1
-        self.codes.add(record["code"])
-        for col, counts in self._labels.items():
-            value = record[col]
-            if value == value:                                 # not NaN: the label is known
-                counts[0] += 1
-                counts[1] += value == 1
-        self._pending.append(record)
-        if self._schema is None:
-            import pyarrow as pa
-
-            self._schema = pa.schema([(name, pa.string()) for name in [*_STRING_COLUMNS, *categorical]]
-                                     + [(name, pa.int64()) for name in _INT_COLUMNS]
-                                     + [(name, pa.float64()) for name in [*numeric, *self._labels]])
-        if len(self._pending) >= SAMPLE_CHUNK_ROWS:
-            self._flush()
-
-    def _flush(self) -> None:
-        if not self._pending:
-            return
-        import pyarrow as pa
-        import pyarrow.parquet as pq
-
-        table = pa.Table.from_pylist(self._pending, schema=self._schema)
-        if self._writer is None:
-            self._writer = pq.ParquetWriter(self.path, self._schema)
-        self._writer.write_table(table)
-        self._pending = []
-
-    def close(self) -> None:
-        self._flush()
-        if self._writer is not None:
-            self._writer.close()
-            self._writer = None
-
-    def discard(self) -> None:
-        """Close and remove the file unless it was moved into the dataset."""
-        if self._writer is not None:
-            self._writer.close()
-            self._writer = None
-        try:
-            self.path.unlink()
-        except FileNotFoundError:
-            pass                                               # not an error: moved into the dataset, or never written
-
-    def label_stats(self) -> dict[str, dict[str, Any]]:
-        return {col: {"samples": self.rows, "available": available, "positive": positive,
-                      "positive_ratio": positive / available if available else None}
-                for col, (available, positive) in self._labels.items()}
-
-
 def _file_sha256(path: Path) -> str:
     digest = hashlib.sha256()
     with open(path, "rb") as handle:
@@ -631,19 +533,65 @@ def read_manifest(directory: Path) -> Any:
     return json.loads((Path(directory) / MANIFEST_FILE).read_text(encoding="utf-8"))
 
 
-def load_dataset(directory: Path) -> tuple[pd.DataFrame, dict[str, Any]]:
+def _checked_samples(shard_directory: Path, sha256: str) -> Path:
+    """The shard's samples file, refused when it is gone or not the content the manifest names."""
+    path = Path(shard_directory) / SAMPLES_FILE
+    if not path.is_file():
+        raise ContractError(f"{shard_directory}: the shard is no longer stored; rebuild the dataset")
+    if _file_sha256(path) != sha256:
+        raise ContractError(f"{shard_directory}: samples do not match the manifest hash")
+    return path
+
+
+def _shard_directory(directory: Path, shard: dict[str, Any]) -> Path:
+    """Where a shard a dataset's manifest names is: beside the dataset (OnlineDatasetBuilder.shard_root)."""
+    return Path(directory).parent / "shards" / shard["trading_date"] / shard["shard"]
+
+
+def sample_counts(directory: Path, manifest: dict[str, Any], rows: Callable[[pd.DataFrame], Any],
+                  progress: Callable[[int, int], None] | None = None) -> dict[str, int]:
+    """How many of each date's samples `rows` answers True for (given their key columns), read without the features."""
+    counts = {}
+    for index, shard in enumerate(manifest["shards"]):
+        keys, _values = read_rows(_shard_directory(directory, shard) / SAMPLES_FILE, [], [], [])
+        counts[shard["trading_date"]] = int(rows(keys).sum())
+        if progress:
+            progress(index + 1, len(manifest["shards"]))
+    return counts
+
+
+def load_dataset(directory: Path, *, numeric: list[str] | None = None, categorical: list[str] | None = None,
+                 keep: Callable[[str, pd.DataFrame], Any] | None = None,
+                 progress: Callable[[int, int], None] | None = None) -> tuple[pd.DataFrame, dict[str, Any]]:
+    """The dataset's samples, labelled, dates in order: the `numeric` (float32) and `categorical` columns (None: all) of
+    the rows `keep` answers True for (given a trading date and its samples' key columns; None: every row). `progress`
+    gets how many dates are read."""
     # pandas (with numpy and pyarrow, ~80 MB) only when a dataset is read: realtime_api imports this module at start
     # for the training routes, and must not hold pandas for a training that may never run.
+    import numpy as np
     import pandas as pd
 
     directory = Path(directory)
     manifest = read_manifest(directory)
     if manifest.get("schema") != DATASET_SCHEMA:
         raise ContractError(f"{directory} is not an {DATASET_SCHEMA} dataset")
-    data = (directory / "samples.parquet").read_bytes()
-    if hashlib.sha256(data).hexdigest() != manifest.get("samples_sha256"):
-        raise ContractError(f"{directory}: samples do not match the manifest hash")
-    frame = pd.read_parquet(directory / "samples.parquet")
-    for name in manifest["numeric_columns"]:
-        frame[name] = pd.to_numeric(frame[name], errors="coerce").astype(float)
-    return frame, manifest
+    numeric = list(manifest["numeric_columns"] if numeric is None else numeric)
+    categorical = list(manifest["category_columns"] if categorical is None else categorical)
+    frames, blocks = [], []
+    for index, shard in enumerate(manifest["shards"]):
+        date = shard["trading_date"]
+        path = _checked_samples(_shard_directory(directory, shard), shard["samples_sha256"])
+        frame, values = read_rows(path, numeric, categorical, manifest["horizons_minutes"],
+                                  None if keep is None else lambda keys, date=date: keep(date, keys))
+        frames.append(frame)
+        blocks.append(values)
+        if progress:
+            progress(index + 1, len(manifest["shards"]))
+    # Each date's block is released once copied, so the values are held once, not twice.
+    values, at = np.empty((sum(map(len, blocks)), len(numeric)), dtype=np.float32), 0
+    while blocks:
+        block = blocks.pop(0)
+        values[at:at + len(block)] = block
+        at += len(block)
+    samples = pd.concat([pd.concat(frames, ignore_index=True), pd.DataFrame(values, columns=numeric, copy=False)], axis=1)
+    return samples, manifest

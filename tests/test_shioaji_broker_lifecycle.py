@@ -108,6 +108,7 @@ def test_login_and_sync_failures_share_one_backoff_reset_by_a_success() -> None:
     broker._connect, broker._sync_subscriptions, broker._disconnect = connect, sync, disconnect
     broker._refresh_stock_limits = lambda: None
     broker._refresh_txf_limits = lambda: None
+    broker._refresh_futures_last_trading_days = lambda: None
     broker._apply_connection_settings = lambda: None
     broker._session_replacement_reason = lambda _now: None
     broker._set_error = lambda _exc: None

@@ -2,10 +2,13 @@
 //! the large-order lists. Read-only over the accumulated state (accum.rs); nothing here changes it.
 
 use crate::accum::*;
+use crate::large_order::{LARGE_BY_EPISODE, LARGE_BY_VOLUME};
+use crate::kbar_store::daily_bar;
 use market_runtime::calendar::{Calendar, Segment};
 use crate::rules::RuleSet;
 use market_runtime::event::{market_local_minute, partition_local_minute};
 use market_runtime::volume::{self as vol, Volume};
+use market_runtime::wire::opt_money;
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
@@ -83,7 +86,7 @@ impl Instrument {
         let mut cum_cache: HashMap<usize, BTreeMap<i32, (Volume, bool)>> = HashMap::new();
         which.iter().filter_map(|k| {
             let m = self.minutes.get(k)?;
-            let seg = cal.segment_of(self.id.cal_key(), *k)?;
+            let seg = cal.segment_of(self.cal_key(), *k)?;
             let cum = cum_cache.entry(seg.index).or_insert_with(|| self.cumulative(seg)).get(k).copied();
             Some(m.wire(&self.id, cum, rule))
         }).collect()
@@ -91,13 +94,13 @@ impl Instrument {
 
     /// Effective evaluation minute and segment: after a session ends, windows freeze at its last trading minute.
     fn evaluation<'c>(&self, cal: &'c Calendar, t_minute: i32) -> Option<(&'c Segment, i32, bool)> {
-        if let Some(seg) = cal.segment_of(self.id.cal_key(), t_minute) {
+        if let Some(seg) = cal.segment_of(self.cal_key(), t_minute) {
             if t_minute < seg.start {
                 return None;
             }
             return Some((seg, t_minute, false));
         }
-        cal.segments(self.id.cal_key()).into_iter().filter(|s| s.end < t_minute).max_by_key(|s| s.end).map(|s| {
+        cal.segments(self.cal_key()).into_iter().filter(|s| s.end < t_minute).max_by_key(|s| s.end).map(|s| {
             let end = s.end;
             (s, end, true)
         })
@@ -161,7 +164,7 @@ impl Instrument {
         let Some((seg, m, _)) = self.evaluation(cal, t_minute) else {
             return json!({"state": "BEFORE_SESSION", "as_of_ns": t_ns.to_string()});
         };
-        let prev_pair = previous.zip(cal.previous_day_segment(self.id.cal_key(), seg));
+        let prev_pair = previous.zip(cal.previous_day_segment(self.cal_key(), seg));
         let end_price = self.end_price(m);
         let mut out = serde_json::Map::new();
         for &n in market_runtime::contract::windows_minutes() {
@@ -177,7 +180,7 @@ impl Instrument {
         let Some((seg, m, closed)) = self.evaluation(cal, t_minute) else {
             return json!({"state": "BEFORE_SESSION", "as_of_ns": t_ns.to_string()});
         };
-        let prev_seg = cal.previous_day_segment(self.id.cal_key(), seg);
+        let prev_seg = cal.previous_day_segment(self.cal_key(), seg);
         let prev_pair = previous.zip(prev_seg);
         let rule = self.rule_id(rules);
         let end_price = self.end_price(m);
@@ -237,8 +240,9 @@ impl Instrument {
 
     /// 量變: the last COMPLETED clock minute's volume against the previous closed session's same minute,
     /// (current / baseline - 1) x 100. While the session runs the completed minute is the one before the evaluation
-    /// minute; on the session's last minute (the 13:30 closing auction is a single print) and after close it is
-    /// that last minute itself. No baseline file, or a baseline of 0 for that minute, gives a null percent with the
+    /// minute; after the close it is the last one, and so it is during the last minute of a session that ends in a call
+    /// auction (13:30 is a single print) -- never of one that trades on to its end, whose last minute is not
+    /// complete yet. No baseline file, or a baseline of 0 for that minute, gives a null percent with the
     /// minute still named, so a stale number never outlives its minute. So does a minute whose volume is not known (a
     /// coverage gap, or a minute not finalized yet): its volume is null, never 0; a covered minute without a trade is
     /// a real 0, finalized by `advance`.
@@ -251,7 +255,7 @@ impl Instrument {
         }
         let t_minute = partition_local_minute(&self.id.source, &self.id.market, &self.id.session, t_ns).map(|(_, m)| m)?;
         let (seg, m, closed) = self.evaluation(cal, t_minute)?;
-        let minute = if closed || m >= seg.end { m } else { m - 1 };
+        let minute = if closed || (m >= seg.end && seg.closing_call_from.is_some()) { m } else { m - 1 };
         if minute < seg.start {
             return None;
         }
@@ -261,7 +265,7 @@ impl Instrument {
             (Some(c), Some(b)) if vol::positive(b).is_some() => (json!((c / b - 1.0) * 100.0), json!(c / b), vol::wire(c - b)),
             _ => (Value::Null, Value::Null, Value::Null),
         };
-        Some(json!({"minute": minute, "baseline_minute": crate::baseline::clock_text(minute), "volume": vol::wire_opt(current),
+        Some(json!({"minute": minute, "baseline_minute": market_runtime::wire::clock_label(minute), "volume": vol::wire_opt(current),
                     "baseline_date": baseline.map(|d| d.date.clone()), "baseline_volume": vol::wire_opt(base),
                     "change_pct": pct, "ratio": ratio, "diff": diff, "scope": "COMPLETED_CLOCK_MINUTE",
                     "baseline_state": lookup.map(|l| l.state()).unwrap_or("NO_ROOT"), "baseline_reason": lookup.and_then(|l| l.reason())}))
@@ -318,7 +322,7 @@ impl Instrument {
         -> (Value, Option<(i32, i32)>) {
         let t_minute = partition_local_minute(&self.id.source, &self.id.market, &self.id.session, t_ns).map(|(_, m)| m).unwrap_or(0);
         let Some((seg, m, closed)) = self.evaluation(cal, t_minute) else { return (json!({"state": "BEFORE_SESSION"}), None) };
-        let prev_seg = cal.previous_day_segment(self.id.cal_key(), seg);
+        let prev_seg = cal.previous_day_segment(self.cal_key(), seg);
         let frame = (prev_seg.as_ref().map_or(seg.start, |ps| ps.start - 1440), seg.start);
         // Whole unless this is a live increment inside the frame Market Runtime already holds.
         let increment = inc.filter(|i| !i.whole && i.frame == Some(frame));
@@ -359,7 +363,10 @@ impl Instrument {
         let unattributed: Volume = records.iter().map(|r| r.unattributed_volume).sum();
         let volume: Volume = records.iter().filter_map(|r| r.volume).sum::<Volume>() + unattributed;
         let expected = seg.minutes_between(seg.start, m).len() + prev_seg.as_ref().map_or(0, |ps| ps.minutes_between(ps.start, ps.end).len());
-        let volume_complete = records.iter().all(|r| r.volume.is_some()) && expected == records.len();
+        // A US day's prints do not cover every exchange (decisions.md 富途的量): below the source's own total they are not
+        // the regular session's volume, however many minutes hold one.
+        let below_quote = seg.name == "REGULAR" && self.price.day_quote.is_some_and(|q| vol::lt(volume, q.volume));
+        let volume_complete = records.iter().all(|r| r.volume.is_some()) && expected == records.len() && !below_quote;
         let (change, pct) = match (close, self.price.reference.comparison_price()) {
             (Some(c), Some(r)) if r > 0 => (json!(money(c - r)), json!((c - r) as f64 / r as f64 * 100.0)),
             _ => (Value::Null, Value::Null),
@@ -393,10 +400,18 @@ impl Instrument {
             timeline.extend(ps.minutes_between(ps.start, ps.end).into_iter().map(|x| (x, p.minutes.get(&x).map(|r| &**r))));
         }
         timeline.extend(seg.minutes_between(seg.start, m).into_iter().map(|x| (x, self.minutes.get(&x).map(|r| &**r))));
+        // The fixed K are the whole partition's: the sessions before this one too (a US day's pre-market and regular
+        // hours while it trades after hours), each cut on its own minutes as the K-bar store cuts them. An increment
+        // needs an earlier session only when one of its minutes changed.
+        let mut timelines: Vec<Vec<(i32, Option<&Minute>)>> = cal.segments(self.cal_key()).iter()
+            .filter(|s| s.end < seg.start && increment.is_none_or(|i| i.from.is_some_and(|from| from <= s.end)))
+            .map(|s| s.minutes_between(s.start, s.end).into_iter().map(|x| (x, self.minutes.get(&x).map(|r| &**r))).collect())
+            .collect();
+        timelines.push(timeline);
         let mut fixed = serde_json::Map::new();
         for &k in market_runtime::contract::fixed_kbar_minutes() {
             let mut bars = Vec::new();
-            for chunk in timeline.chunks(k as usize) {
+            for chunk in timelines.iter().flat_map(|line| line.chunks(k as usize)) {
                 // An increment names the bars from the one holding the earliest changed minute.
                 if let Some(i) = increment {
                     if i.from.is_none_or(|from| chunk[chunk.len() - 1].0 < from) {
@@ -414,11 +429,17 @@ impl Instrument {
             fixed.insert(format!("k{k}"), Value::Array(bars));
         }
         let continues = prev_seg.is_some();
+        let (high, low) = (traded.iter().filter_map(|r| r.high).max(), traded.iter().filter_map(|r| r.low).min());
+        // The date's daily bar as the K-bar store will keep it (null until it has a print): a US day's is its regular
+        // session's, whichever session trades now.
+        let daily = daily_bar(self, cal).map_or(Value::Null, |d| json!({"open": money(d.open), "high": money(d.high), "low": money(d.low),
+                                                                        "close": money(d.close), "volume": vol::wire(d.volume)}));
         let mut day = json!({
             "session": seg.name, "session_closed": closed, "as_of_ns": t_ns.to_string(),
             "session_start_minute": prev_seg.as_ref().map_or(seg.start, |ps| ps.start),
             "continues_previous_partition": continues, "previous_partition_joined": continues && previous.is_some(),
-            "open": opt_money(open), "high": opt_money(traded.iter().filter_map(|r| r.high).max()), "low": opt_money(traded.iter().filter_map(|r| r.low).min()),
+            "daily_bar": daily,
+            "open": opt_money(open), "high": opt_money(high), "low": opt_money(low),
             "close": opt_money(close), "volume": vol::wire(volume), "volume_complete": volume_complete,
             // The session close against the reference, for analysis: never the instrument's 漲跌 (Market Runtime's
             // summary `change` is the one every screen shows, D01-04).
@@ -471,13 +492,13 @@ impl Instrument {
         let Some((seg, m, closed)) = self.evaluation(cal, t_minute) else {
             // Before the first session the chart is framed by the session about to open.
             let mut wire = json!({"availability": "BEFORE_SESSION"});
-            if let Some(next) = cal.segments(self.id.cal_key()).iter().find(|s| s.start > t_minute) {
-                session_frame(&mut wire, cal, self.id.cal_key(), next);
+            if let Some(next) = cal.segments(self.cal_key()).iter().find(|s| s.start > t_minute) {
+                session_frame(&mut wire, cal, self.cal_key(), next);
             }
             return (wire, Listed::default(), None);
         };
         let rule = self.rule_id(rules);
-        let prev_seg = cal.previous_day_segment(self.id.cal_key(), seg);
+        let prev_seg = cal.previous_day_segment(self.cal_key(), seg);
         let prev_part: Vec<(i32, &Minute)> = match (previous, prev_seg.as_ref()) {
             (Some(p), Some(ps)) => p.minutes.range(ps.start..=ps.end).map(|(k, r)| (*k, &**r)).collect(),
             _ => Vec::new(),
@@ -505,7 +526,7 @@ impl Instrument {
             if from.is_some_and(|f| k < f) {
                 return None;
             }
-            let mut entry = json!({"minute": k, "time": crate::baseline::clock_text(k),
+            let mut entry = json!({"minute": k, "time": market_runtime::wire::clock_label(k),
                                    "unclassified": vol::wire(r.flow.unclassified.total()), "quality": r.quality.name()});
             entry["small"] = side_wire(&r.flow.small);
             entry["large"] = side_wire(&r.flow.large);
@@ -528,7 +549,7 @@ impl Instrument {
         wire["totals"]["control"] = total.control_wire();
         wire["minuteSeries"] = Value::Array(series);
         wire["hourSeries"] = Value::Array(hours);
-        session_frame(&mut wire, cal, self.id.cal_key(), seg);
+        session_frame(&mut wire, cal, self.cal_key(), seg);
         // The 分時 number is the minute in progress while the session runs, the last one that traded once it is over.
         wire["session_closed"] = json!(closed);
         match large_orders {
@@ -551,7 +572,7 @@ impl Instrument {
                 let cutoff = r.cutoff(self.price.reference.comparison_price());
                 json!({"rule_id": r.rule_id, "threshold_type": r.threshold_type, "threshold": r.threshold, "unit": r.unit,
                        "currency": r.currency, "price_points": r.price_points, "cutoff": cutoff,
-                       "episode_gap_ms": r.episode_gap_ms, "member_min_fraction": r.member_min_fraction})
+                       "episode_gap_ms": r.attack.map(|a| a.episode_gap_ms), "member_min_fraction": r.attack.map(|a| a.member_min_fraction)})
             }
             None => Value::Null,
         }
@@ -572,7 +593,7 @@ impl Instrument {
     fn session_large_prints<'a>(&'a self, cal: &Calendar, previous: Option<&'a Instrument>, from: i32, to: i32, limit: usize, side: Option<i8>)
         -> (Vec<(i32, &'a CTrade)>, bool) {
         let (mut rows, mut truncated) = self.large_prints_of_side(from.max(0), to, limit, side);
-        let key = self.id.cal_key();
+        let key = self.cal_key();
         let joined = cal.segments(key).iter().find(|s| s.continues_previous_day).and_then(|s| cal.previous_day_segment(key, s));
         if let (Some(p), Some(ps), true) = (previous, joined, from < 0) {
             let (older, cut) = p.large_prints_of_side((from + 1440).max(ps.start), (to + 1440).min(ps.end), limit, side);

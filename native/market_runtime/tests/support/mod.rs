@@ -446,14 +446,11 @@ pub fn write_partition(root: &Path, events: &[Value]) {
     let dir = root.join("historical").join("source=shioaji").join("market=STK").join("trading_date=2026-09-29").join("session=DAY").join("2330");
     std::fs::create_dir_all(&dir).unwrap();
     let text: String = events.iter().map(|e| format!("{e}\n")).collect();
-    std::fs::write(dir.join("events.jsonl"), &text).unwrap();
+    let mut writer = market_runtime::partition_events::Writer::create(&dir).unwrap();
+    std::io::Write::write_all(&mut writer, text.as_bytes()).unwrap();
+    let written = writer.finish().unwrap();
     // Committed: a manifest with the count and FNV-1a hash, as the materializer writes it last.
-    let mut hash: u64 = 0xcbf29ce484222325;
-    for byte in text.as_bytes() {
-        hash ^= *byte as u64;
-        hash = hash.wrapping_mul(0x100000001b3);
-    }
-    std::fs::write(dir.join("manifest.json"), json!({"event_count": events.len(), "content_hash_fnv1a64": format!("{hash:016x}")}).to_string()).unwrap();
+    std::fs::write(dir.join("manifest.json"), json!({"event_count": events.len(), "content_hash_fnv1a64": written.content_hash}).to_string()).unwrap();
 }
 
 /// A replay view as its client holds it after `msgs`: a snapshot is the view whole, a seek's `view.replay_diff` moves

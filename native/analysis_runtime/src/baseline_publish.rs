@@ -23,7 +23,7 @@ use market_runtime::volume as vol;
 use serde_json::{json, Map, Value};
 
 use crate::accum::Instrument;
-use crate::baseline::clock_text;
+use market_runtime::wire::clock_label;
 
 /// The twin's layout and the manifest's (baseline.rs MANIFEST_SCHEMA).
 const TWIN_SCHEMA: &str = "volume-baseline-v1";
@@ -46,7 +46,7 @@ pub fn dir(root: &Path, source: &str) -> PathBuf {
 /// One code's entry: "HH:MM" -> volume of every minute that traded (a minute of no volume is left out).
 pub fn code_minutes(inst: &Instrument) -> Map<String, Value> {
     inst.minutes.iter()
-        .filter_map(|(minute, m)| vol::positive(m.volume.unwrap_or(0.0)).map(|v| (clock_text(*minute), vol::wire(v))))
+        .filter_map(|(minute, m)| vol::positive(m.volume.unwrap_or(0.0)).map(|v| (clock_label(*minute), vol::wire(v))))
         .collect()
 }
 

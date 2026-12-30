@@ -13,7 +13,7 @@ const { resolveVarPaths } = require("../../../config/js/var_paths");
 function ownIdentity(payload, expected) {
   return Boolean(payload && String(payload.identity || "") === String(expected.identity || ""));
 }
-function probeTcpPort(net, port, timeoutMs = 300, host = "127.0.0.1") {
+function probeTcpPort(net, port, timeoutMs, host) {
   return new Promise((resolve) => {
     const socket = net.createConnection({ host, port });
     let settled = false;

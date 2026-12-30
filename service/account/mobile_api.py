@@ -13,15 +13,16 @@ the key (docs/system-architecture/gas_mobile_design.md section 4).
 """
 from __future__ import annotations
 
-import csv
+from collections import Counter
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
 from decimal import Decimal, ROUND_HALF_UP
-from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple
 
+from service.account.account_read_service import Security, stock_name
 from service.account.account_types import ledger_decimal
-from service.account.trade_metrics import (ENTRY_TIME_BANDS, entry_band, entry_minute, invested_amount, metric_summary, return_rate,
+from service.account.accounting_core import AccountingCore
+from service.account.trade_metrics import (ENTRY_PRICE_BANDS, ENTRY_TIME_BANDS, entry_band, entry_minute, entry_price, entry_price_band_index, invested_amount, metric_summary, return_rate,
                                            trade_weekday)
 
 ZERO = Decimal("0")
@@ -65,6 +66,15 @@ def _monday(day: date) -> date:
     return day - timedelta(days=day.weekday())
 
 
+class Closing(NamedTuple):
+    trade_id: str
+    action: str
+    price: Decimal
+    amount: Decimal
+    fee: Decimal
+    tax: Decimal
+
+
 @dataclass(frozen=True)
 class Match:
     """One realized_matches row, the fields the phone reads (配對明細 in the old sheet)."""
@@ -79,10 +89,20 @@ class Match:
     buy_amount: Decimal
     sell_amount: Decimal
     tax: Decimal
-    fee: Decimal
+    buy_fee: Decimal
+    sell_fee: Decimal
     profit: Decimal
     buy_ref: str
     sell_ref: str
+    buy_trade_id: str
+    sell_trade_id: str
+
+    @property
+    def closing(self) -> Closing:
+        """Its later trade's part in it: the sell, or a 空's buy."""
+        if self.direction == "空":
+            return Closing(self.buy_trade_id, "買進", self.buy_price, self.buy_amount, self.buy_fee, ZERO)
+        return Closing(self.sell_trade_id, "賣出", self.sell_price, self.sell_amount, self.sell_fee, self.tax)
 
     @property
     def is_daytrade(self) -> bool:
@@ -112,6 +132,7 @@ class Leg:
     fee: Decimal
     trade_time: str
     order: int
+    trade_id: str
 
 
 @dataclass(frozen=True)
@@ -122,12 +143,6 @@ class Holding:
     avg_cost: Decimal
     cost: Decimal           # a long's paid with the buy fee; a short's brought in after fee and tax
     closing_terms: dict[str, str]   # what closing it would be charged, the ledger's own (AccountingCore.closing_terms)
-
-
-@dataclass(frozen=True)
-class Security:
-    name: str
-    market: str   # tse / otc
 
 
 class MobileData:
@@ -143,18 +158,18 @@ class MobileData:
         self.performance = performance
 
     @classmethod
-    def from_ledger(cls, ledger, security_master_path: Path) -> "MobileData":
+    def from_ledger(cls, ledger) -> "MobileData":
         # One snapshot: legs, matches and positions of the same ledger version (a rebuild between separate reads
         # mixed two versions in one phone answer).
         with ledger.repository.snapshot(caller="account.mobile_api.read") as conn:
             legs = [Leg(_slash_date(r["trade_date"]), str(r["market"]), str(r["code"]), str(r["trade_type"]), str(r["action"]),
                         _dec(r["qty"]), _dec(r["avg_price"]), _dec(r["gross_amount"]), _dec(r["tax"]), _dec(r["fee"]),
-                        str(r["trade_time"] or "")[:5], int(r["source_order"]))
+                        str(r["trade_time"] or "")[:5], int(r["source_order"]), str(r["trade_id"]))
                     for r in conn.execute("SELECT * FROM order_legs ORDER BY trade_date, source_order, id").fetchall()]
             matches = [Match(_slash_date(r["realized_date"]), str(r["market"]), str(r["code"]), str(r["trade_type"]),
                              str(r["direction"] or ""), _dec(r["qty"]), _dec(r["buy_price"]), _dec(r["sell_price"]),
-                             _dec(r["buy_amount"]), _dec(r["sell_amount"]), _dec(r["tax"]), _dec(r["fee"]), _dec(r["profit"]),
-                             str(r["buy_ref"] or ""), str(r["sell_ref"] or ""))
+                             _dec(r["buy_amount"]), _dec(r["sell_amount"]), _dec(r["tax"]), _dec(r["buy_fee"]), _dec(r["sell_fee"]), _dec(r["profit"]),
+                             str(r["buy_ref"] or ""), str(r["sell_ref"] or ""), str(r["buy_trade_id"]), str(r["sell_trade_id"]))
                        for r in conn.execute("SELECT * FROM realized_matches ORDER BY realized_date, sort_order, id").fetchall()]
             positions = conn.execute("SELECT market,code,qty,cost_amount,avg_cost FROM positions").fetchall()
             performance = ledger.market_performance(conn)
@@ -170,25 +185,10 @@ class MobileData:
                 holdings.append(Holding(code, market, qty, _dec(row["avg_cost"]), _dec(row["cost_amount"]),
                                         ledger.accounting_core.closing_terms(market, code)))
         holdings.sort(key=lambda holding: (first_traded.get(holding.code, 1 << 62), holding.code))
-        return cls(legs, matches, holdings, load_securities(security_master_path), performance)
+        return cls(legs, matches, holdings, ledger.read_securities(), performance)
 
     def name(self, market: str, code: str) -> str:
-        if market == US:
-            return code
-        security = self.securities.get(code)
-        return security.name if security else ""
-
-
-def load_securities(path: Path | None) -> dict[str, Security]:
-    securities: dict[str, Security] = {}
-    if path is None or not path.exists():
-        return securities
-    with path.open("r", encoding="utf-8-sig", newline="") as handle:
-        for row in csv.DictReader(handle):
-            code = str(row.get("code") or "").strip().upper()
-            if code:
-                securities[code] = Security(str(row.get("name") or "").strip(), str(row.get("market") or "").strip().lower())
-    return securities
+        return stock_name(self.securities, market, code)
 
 
 # ------------------------------------------------------------------------------------------- per-stock tables
@@ -359,48 +359,57 @@ def realized_report(data: MobileData, period: str) -> dict[str, Any]:
 
 
 def history_trade(data: MobileData, day: date) -> dict[str, Any]:
-    """getHistoryTrade for one date: that day's normal buys, every pair of its normal sells, its day trades."""
+    """getHistoryTrade for one date: what its normal trades opened, every pair they closed (a sell of shares held, or the
+    buy that covers a short), its day trades."""
     day_text = f"{day:%Y/%m/%d}"
     normal, day_items = [], []
     tw_settlement = us_settlement = day_settlement = day_profit = ZERO
 
+    closings = [match for match in data.matches if match.realized_date == day_text and not match.is_daytrade]
+    closed: dict[str, list[Match]] = {}
+    for match in closings:
+        closed.setdefault(match.closing.trade_id, []).append(match)
+
+    # What a trade opened: a buy, or a sell of shares not held (先賣); the part of it that closed something is its pairs'.
     for leg in data.legs:
-        if leg.trade_date != day_text or leg.action != "買進" or leg.trade_type == DAYTRADE:
+        if leg.trade_date != day_text or leg.trade_type == DAYTRADE:
             continue
-        settlement = -leg.gross - leg.fee
-        if leg.market == US:
-            us_settlement += settlement
-        else:
-            tw_settlement += settlement
+        parts = [match.closing for match in closed.get(leg.trade_id, [])]
+        qty = leg.qty - sum((match.qty for match in closed.get(leg.trade_id, [])), ZERO)
+        if qty <= 0:
+            continue
+        gross, fee, tax = (whole - sum((getattr(part, field) for part in parts), ZERO)
+                           for field, whole in (("amount", leg.gross), ("fee", leg.fee), ("tax", leg.tax)))
+        settlement = AccountingCore.trade_cash(leg.action, gross, fee, tax)
+        bought, price = leg.action == "買進", _out(leg.price)
         normal.append({"source": "trade", "order": leg.order, "market": leg.market, "code": leg.code,
-                       "name": data.name(leg.market, leg.code), "type": "買進", "buyDate": day_text, "sellDate": "",
-                       "volume": _out(leg.qty), "buyPrice": _out(leg.price), "sellPrice": "", "price": _out(leg.price),
+                       "name": data.name(leg.market, leg.code), "type": leg.action,
+                       "buyDate": day_text if bought else "", "sellDate": "" if bought else day_text,
+                       "volume": _out(qty), "buyPrice": price if bought else "", "sellPrice": "" if bought else price, "price": price,
                        "profit": _out(settlement), "settlement": _out(settlement), "tradeTime": leg.trade_time,
                        "pairGroupId": "", "pairGroupIndex": "", "pairGroupCount": "", "isSplitPair": False})
 
-    sells = [m for m in data.matches if m.realized_date == day_text and not m.is_daytrade]
     # GAS grouped the pairs of one sell by (sell date, market, code, order); `order` came from a column the sheet
     # left empty, so it was always 0 -- kept so the answer is the same (listed as a GAS defect to decide on).
-    group_count: dict[str, int] = {}
-    for match in sells:
-        key = f"{_slash_date(match.sell_ref)}_{match.market}_{match.code}_0"
-        group_count[key] = group_count.get(key, 0) + 1
-    group_index: dict[str, int] = {}
-    for match in sells:
-        key = f"{_slash_date(match.sell_ref)}_{match.market}_{match.code}_0"
-        group_index[key] = group_index.get(key, 0) + 1
-        sell_net = match.sell_amount - match.tax - match.fee
-        if match.market == US:
-            us_settlement += sell_net
-        else:
-            tw_settlement += sell_net
+    group_of = lambda match: (match.closing.action, f"{day_text}_{match.market}_{match.code}_0")
+    group_count = Counter(map(group_of, closings))
+    group_index: Counter[tuple[str, str]] = Counter()
+    for match in closings:
+        group, end = group_of(match), match.closing
+        group_index[group] += 1
+        settlement = AccountingCore.trade_cash(end.action, end.amount, end.fee, end.tax)
         normal.append({"source": "pair", "order": 0, "market": match.market, "code": match.code,
-                       "name": data.name(match.market, match.code), "type": "賣出",
+                       "name": data.name(match.market, match.code), "type": end.action,
                        "buyDate": _slash_date(match.buy_ref), "sellDate": _slash_date(match.sell_ref),
                        "volume": _out(match.volume), "buyPrice": _out(match.buy_price), "sellPrice": _out(match.sell_price),
-                       "price": _out(match.sell_price), "profit": _out(match.profit), "settlement": _out(sell_net),
-                       "pairGroupId": key, "pairGroupIndex": group_index[key], "pairGroupCount": group_count[key],
-                       "isSplitPair": group_count[key] > 1})
+                       "price": _out(end.price), "profit": _out(match.profit), "settlement": _out(settlement),
+                       "pairGroupId": group[1], "pairGroupIndex": group_index[group], "pairGroupCount": group_count[group],
+                       "isSplitPair": group_count[group] > 1})
+    for item in normal:
+        if item["market"] == US:
+            us_settlement += _dec(item["settlement"])
+        else:
+            tw_settlement += _dec(item["settlement"])
 
     for match in data.matches:
         if match.realized_date != day_text or not match.is_daytrade:
@@ -410,7 +419,7 @@ def history_trade(data: MobileData, day: date) -> dict[str, Any]:
         tw_settlement += match.profit
         day_items.append({"market": match.market, "code": match.code, "name": data.name(match.market, match.code),
                           "direction": match.direction, "volume": _out(match.volume), "buyPrice": _out(match.buy_price),
-                          "sellPrice": _out(match.sell_price), "buyTime": match.buy_ref.strip(), "sellTime": match.sell_ref.strip(),
+                          "sellPrice": _out(match.sell_price), "buyTime": match.buy_ref.strip()[:5], "sellTime": match.sell_ref.strip()[:5],   # the phone's cards show HH:MM
                           "profit": _out(match.profit), "settlement": _out(match.profit)})
 
     normal.sort(key=lambda item: (item["order"] or 0, item["pairGroupIndex"] or 0))
@@ -500,20 +509,15 @@ def day_trade_week_summary(data: MobileData) -> dict[str, Any]:
 
 def day_trade_price_summary(data: MobileData) -> dict[str, Any]:
     """dayTradePriceSummary: win rates and profit per entry-price band (50-dollar steps, then >500)."""
-    bands = [("0~50" if i == 1 else f">{(i - 1) * 50}~{i * 50}", Decimal((i - 1) * 50), Decimal(i * 50)) for i in range(1, 11)]
-    bands.append((">500", Decimal(500), None))
-    grouped: dict[str, list[Match]] = {label: [] for label, _, _ in bands}
+    labels = [">500" if upper is None else f">{lower}~{upper}" if lower else f"{lower}~{upper}" for lower, upper in ENTRY_PRICE_BANDS]
+    grouped: dict[str, list[Match]] = {label: [] for label in labels}
     for match in data.matches:
         if not match.is_daytrade:
             continue
-        price = match.buy_price if match.direction == "多" else match.sell_price if match.direction == "空" else ZERO
-        if price <= 0:
-            continue
-        for label, lower, upper in bands:
-            if price > lower and (upper is None or price <= upper):
-                grouped[label].append(match)
-                break
-    return {"items": [{"range": label, **_band_item(_stats(grouped[label]))} for label, _, _ in bands]}
+        index = entry_price_band_index(entry_price(match.direction, match.buy_price, match.sell_price))
+        if index is not None:
+            grouped[labels[index]].append(match)
+    return {"items": [{"range": label, **_band_item(_stats(grouped[label]))} for label in labels]}
 
 
 def recent_weekdays(today: date, count: int = HISTORY_WEEKDAYS) -> list[date]:
@@ -531,7 +535,7 @@ def preview(ledger, today: date | None = None) -> dict[str, Any]:
     (account_report_publisher adds when it was last published) and the paper wallet's, which is never published
     (使用者 10-17: 模擬帳務 has 手機卡片 on the desktop only)."""
     today = today or date.today()
-    data = MobileData.from_ledger(ledger, ledger.security_master_path)
+    data = MobileData.from_ledger(ledger)
     return {"ok": True, "today": today.isoformat(), "generated_at": datetime.now().astimezone().isoformat(timespec="seconds"),
             "entries": build_bundle(data, today)}
 

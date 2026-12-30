@@ -143,15 +143,20 @@ export function renderDayUse(date, uses, today) {
   return item("用途", dayUse(date, info, today).text) + item("樣本", Number(info?.samples) > 0 ? `${int(info.samples)} 筆` : "--");
 }
 
-/** How each live model did on the day: how often it called (probability at least a half) and how often it was right.
- * "" when none has a record of this day. */
+/** How the models did on the day: how often each called (probability at least a half) and how often it was right.
+ * The ones live on the day when it was scored after it (what the App showed that day); else the latest run's own figures,
+ * which on a day it trained on are answers it had seen: those say so and give no 命中率. "" when nothing has a record. */
 export function renderDayModels(info) {
-  const models = (info?.models || []).filter((model) => Number(model.samples) > 0)
+  const live = (info?.live || []).length > 0;
+  const seen = !live && info?.use === "train";
+  const models = ((live ? info.live : info?.models) || []).filter((model) => Number(model.samples) > 0)
     .sort((a, b) => (Number.parseInt(a.key, 10) - Number.parseInt(b.key, 10)) || (String(a.key).endsWith("_up") ? -1 : 1));
   if (!models.length) return "";
   const rate = (part, whole) => (Number(whole) > 0 ? formatPercent(Number(part) / Number(whole)) : "--");
-  return `<table class="data-table dc-category-table"><thead><tr><th>上線模型</th><th>樣本</th><th>實際發生</th><th>模型預測會發生</th><th>命中率</th></tr></thead><tbody>${models.map((model) => (
-    `<tr><td>${escapeHtml(slotLabel(model.key))}</td><td>${int(model.samples)}</td><td>${rate(model.positives, model.samples)}</td><td>${int(model.called)}</td><td>${rate(model.hits, model.called)}</td></tr>`)).join("")}</tbody></table>`;
+  const about = live ? "當天上線的模型在這天的實際表現" : seen ? "這天是訓練資料：模型看過答案，命中率不代表實際表現，所以不列"
+    : info?.use === "validation" ? "驗證資料：用這天挑出上線的模型，命中率會偏高" : "模型沒有看過這天";
+  return `${item("模型表現", about)}<table class="data-table dc-category-table"><thead><tr><th>${live ? "當天上線模型" : "上線模型"}</th><th>樣本</th><th>實際發生</th><th>模型預測會發生</th><th>命中率</th></tr></thead><tbody>${models.map((model) => (
+    `<tr><td>${escapeHtml(slotLabel(model.key))}</td><td>${int(model.samples)}</td><td>${rate(model.positives, model.samples)}</td><td>${int(model.called)}</td><td>${seen ? "--" : rate(model.hits, model.called)}</td></tr>`)).join("")}</tbody></table>`;
 }
 
 /** 用到的交易日 of the latest run, and the days the next one adds. */

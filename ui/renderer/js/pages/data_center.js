@@ -9,7 +9,7 @@ import { createExpandMotion } from "../core/expand_motion.js";
 import { userFacingMessage } from "../core/user_action.js";
 import { morphInto } from "../core/dom_morph.js";
 import { markPageFrameItems, showPageFrameView } from "../core/page_frame.js";
-import { syncSegmented } from "../core/settings_ui.js";
+import { chooseSegment } from "../core/settings_ui.js";
 import { bytesText } from "../core/diagnostics_format.js";
 import { int } from "../core/job_status_view.js";
 import { normalizeHistoryEvents } from "../core/event_feed_format.js";
@@ -37,6 +37,9 @@ let modelDays = null;         // date -> { use, next, samples, models }, null un
 let marketToday = { date: "", trading: null };
 const dailyDetailCache = new Map();
 let dataCenterGeneration = 0;
+// A failed read of the days is tried again by itself after this long, while the page is open.
+const RETRY_MS = 15000;
+let datesRetry = null;
 let dayGeneration = 0;        // one per day drawn: an answer for an earlier one is dropped
 
 const page = () => document.querySelector(".data-center-page");
@@ -59,8 +62,7 @@ function drawChrome() {
   head.classList.toggle("has-tabs", isDay);
   const tabs = $("dataCenterDayTabs");
   tabs.hidden = !isDay;
-  tabs.querySelectorAll("[data-day-tab]").forEach((button) => button.classList.toggle("is-active", button.dataset.dayTab === view));
-  if (isDay) syncSegmented(tabs);
+  if (isDay) chooseSegment(tabs, (button) => button.dataset.dayTab === view);
   root.querySelectorAll("[data-dc-action]").forEach((button) => { button.hidden = button.dataset.dcAction !== view; });
   $("modelCenterSubtitle").hidden = view !== "models";
   $("dataCenterTitle").textContent = view === "overview" ? "總覽" : view === "models" ? "模型" : dayTitle(currentDay || today());
@@ -144,6 +146,7 @@ let reloadOnEnter = true;
 
 export async function refreshDataCenter({ reloadDates = false } = {}) {
   const generation = ++dataCenterGeneration;
+  window.clearTimeout(datesRetry);
   const loading = $("dataCenterLoading");
   if (loading) loading.hidden = false;
   const entering = reloadOnEnter;
@@ -157,7 +160,10 @@ export async function refreshDataCenter({ reloadDates = false } = {}) {
       } catch (error) {
         // The table says why it is empty (never a 載入中 that never ends); a list already shown stays. The caller's
         // task shows and records the failure.
-        if (generation === dataCenterGeneration && !dailySummaries.length) renderDailyFailure(error);
+        if (generation === dataCenterGeneration) {
+          if (!dailySummaries.length) renderDailyFailure(error);
+          datesRetry = window.setTimeout(rereadDays, RETRY_MS);
+        }
         throw error;
       }
       if (generation !== dataCenterGeneration) return;
@@ -167,6 +173,15 @@ export async function refreshDataCenter({ reloadDates = false } = {}) {
   } finally {
     if (generation === dataCenterGeneration && loading) loading.hidden = true;
   }
+}
+
+// The days and the models again, with nobody asking: a close ended, or the last read failed. What a day held before is
+// not what it holds now, so the day shown is drawn again too.
+function rereadDays() {
+  dailyDetailCache.clear();
+  delete $("dataCenterDayCategories")?.dataset.date;
+  void runUiTask("DATA_CENTER_REREAD", () => Promise.all([refreshDataCenter({ reloadDates: true }), refreshTrainingStatus()]),
+    { fallback: "資料中心讀取失敗，請稍後再試", show: () => {} });
 }
 
 // ---- one day's 資料 and 事件 ----
@@ -344,7 +359,7 @@ export function initDataCenterPage() {
   if (view === "replay") view = "overview";
   bindClicks(page());
   followEventsEnd();
-  startClosingCard();
+  startClosingCard({ ended: rereadDays });
   bindTrainingEvents();
   morphInto($("dataCenterModelDays"), renderModelDays(modelDays));
   morphInto($("dataCenterDays"), renderDayNav(listedDays(), today()));
@@ -368,6 +383,7 @@ export async function loadDataCenterPage() {
 export function disposeDataCenterPage() {
   dataCenterGeneration += 1;
   dayGeneration += 1;
+  window.clearTimeout(datesRetry);
   stopClosingCard();
   disposeTrainingPage();
   eventList.observer?.disconnect();

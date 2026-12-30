@@ -53,6 +53,9 @@
   font-variant-numeric: tabular-nums;
   font-size: 11px;
   text-align: left;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
   cursor: pointer;
 }
 

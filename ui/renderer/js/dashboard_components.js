@@ -9,6 +9,7 @@ import { TradeFlowComponent } from "./core/components/trade_flow_component.js";
 import { PriceFlowComponent } from "./core/components/price_flow_component.js";
 import { TrendChartComponent } from "./core/components/trend_chart_component.js";
 import { TechnicalAnalysisComponent } from "./features/realtime/components/technical_analysis_component.js";
+import { trendTimeframes } from "./features/realtime/trend_timeframes.js";
 import { TechnicalWindowComponent } from "./features/realtime/components/technical_window_component.js";
 import { PaperLedgerComponent } from "./features/realtime/components/paper_ledger_component.js";
 import { IndustryIndexListComponent } from "./features/realtime/components/industry_index_list_component.js";
@@ -42,10 +43,11 @@ export function registerDashboardComponents() {
   if (registered) return componentRegistry;
   registered = true;
 
+  // 歷史回放's and 配對回放's. 即時報價 has its candles in 個股走勢 (features/realtime/trend_timeframes.js).
   componentRegistry.register({
     id: "technicalAnalysis", title: "技術分析", supportedHosts: ["inline"],
-    analysisSourced: true, chooser: { row: 4, order: 1 },
-    supportedSlots: CONFIGURABLE_SLOTS, supportedModes: ["live", "replay"], requiredCapabilities: ["trend"],
+    analysisSourced: true,
+    supportedSlots: CONFIGURABLE_SLOTS, supportedModes: ["replay"], requiredCapabilities: ["trend"],
     create: () => new TechnicalAnalysisComponent(),
   });
 
@@ -171,7 +173,9 @@ export function registerDashboardComponents() {
       dataKey: id,
       variant,
       // No 加權／期貨 overlay switch: 個股走勢's benchmark is its product type's (the view model's `benchmark`).
-      create: () => new TrendChartComponent({ dataKey: id, variant, overlayToolbar: false }),
+      // The three share one instance in a slot (reuseGroup): the K 棒 timeframes come and go with 個股走勢.
+      create: () => new TrendChartComponent({ dataKey: id, variant, overlayToolbar: false,
+        timeframes: (surface) => trendTimeframes(surface, { service: surface.context.services.technicalAnalysis, popout: true }) }),
     });
   }
 

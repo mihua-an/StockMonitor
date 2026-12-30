@@ -131,7 +131,7 @@ fn test_shared() -> Arc<Shared> {
         reload: AtomicBool::new(false), reschedule: AtomicBool::new(false), ready_said: AtomicBool::new(false), capture: Mutex::new(None),
         startup_only: Mutex::new(None), restart_required: Mutex::new(Vec::new()), config_state: Mutex::new(json!({"state": "ABSENT"})), checkpoint_failed_by_stage: Mutex::new(Default::default()), checkpoint_retry: Mutex::new(None),
         incompatible: Mutex::new(None), stop_deadline: Mutex::new(None),
-        archive: Mutex::new(archive::Archive::default()),
+        archive: Mutex::new(archive::Archive::default()), predictions: Default::default(),
         baselines: Arc::new(baseline::Store::default()),
     })
 }
@@ -184,8 +184,8 @@ fn test_local(shared: &Arc<Shared>) -> Local {
 }
 
 /// Recorded trades 0..n over several minutes, the price swinging about 1.2 % from one minute to the next (the 1 and 3
-/// minute rules trigger and reset), written as the partition Market Runtime replays (events.jsonl and the manifest
-/// committing its line count and content hash). Returns what `replay.prepare` names it by.
+/// minute rules trigger and reset), written as the partition Market Runtime replays (its packed events and the
+/// manifest committing their line count and content hash). Returns what `replay.prepare` names it by.
 fn write_recording(dir: &std::path::Path, n: u64) -> Value {
     std::fs::create_dir_all(dir).unwrap();
     // The day's reference price comes first (the provider sends it before the open): the large-order cutoff follows it.
@@ -193,15 +193,11 @@ fn write_recording(dir: &std::path::Path, n: u64) -> Value {
     let reference = serde_json::to_string(&crate::accum::tests::reference_at(1, 1_000_000)).unwrap() + "\n";
     let text: String = reference + &(1..n).map(|i| serde_json::to_string(&crate::accum::tests::trade_at(i + 1, 540 + (i / 60) as i32, (i % 60) as i32,
         price(i), 1.0 + (i % 7) as f64 * 40.0, if i % 2 == 0 { 1 } else { -1 })).unwrap() + "\n").collect::<String>();
-    let mut hash: u64 = 0xcbf29ce484222325;
-    for byte in text.as_bytes() {
-        hash ^= *byte as u64;
-        hash = hash.wrapping_mul(0x100000001b3);
-    }
-    let path = dir.join("events.jsonl");
-    std::fs::write(&path, &text).unwrap();
-    std::fs::write(dir.join("manifest.json"), json!({"event_count": n, "content_hash_fnv1a64": format!("{hash:016x}")}).to_string()).unwrap();
-    json!({"events_path": path.to_string_lossy(), "content_hash": format!("{hash:016x}")})
+    let mut writer = market_runtime::partition_events::Writer::create(dir).unwrap();
+    std::io::Write::write_all(&mut writer, text.as_bytes()).unwrap();
+    let hash = writer.finish().unwrap().content_hash;
+    std::fs::write(dir.join("manifest.json"), json!({"event_count": n, "content_hash_fnv1a64": hash}).to_string()).unwrap();
+    json!({"partition_dir": dir.to_string_lossy(), "content_hash": hash})
 }
 
 /// A built timeline as Market Runtime holds it: every span B sent, read into market_runtime::timeline::Timeline.
@@ -254,7 +250,7 @@ fn every_position_of_a_built_timeline_reads_back_as_the_day_analysed_step_by_ste
     let shared = test_shared();
     let dir = std::env::temp_dir().join(format!("b-timeline-{}-{}", std::process::id(), line!()));
     let recording = write_recording(&dir, 1200);
-    let loaded = market_runtime::replay::load(Path::new(recording["events_path"].as_str().unwrap())).unwrap();
+    let loaded = market_runtime::replay::load(Path::new(recording["partition_dir"].as_str().unwrap())).unwrap();
     let steps = market_runtime::timeline::steps(&loaded.events, &loaded.due);
     let partition = market_runtime::replay::Partition::new("shioaji", "STK", &loaded.events[0].code, &loaded.events[0].trading_date, "DAY").unwrap();
     let mut local = test_local(&shared);
@@ -312,13 +308,13 @@ fn every_position_of_a_built_timeline_reads_back_as_the_day_analysed_step_by_ste
 /// Measurement, not a test of record (ignored unless run on purpose): the real timeline build of one recorded partition
 /// under the App's rules and models, and what Market Runtime then holds and reads.
 ///
-///   PROBE_EVENTS=D:/LM_STK/source=shioaji/market=STK/trading_date=2026-10-30/session=DAY/2303/events.jsonl \
+///   PROBE_PARTITION=D:/LM_STK/source=shioaji/market=STK/trading_date=2026-10-30/session=DAY/2303 \
 ///   PROBE_CONFIG=<repo>/var/config PROBE_INFERENCE=<repo>/var/data/analysis-runtime/inference/config.json \
 ///   cargo test --release --lib timeline_build_probe -- --ignored --nocapture
 #[test]
 #[ignore]
 fn timeline_build_probe() {
-    let path = std::env::var("PROBE_EVENTS").expect("PROBE_EVENTS names a recorded events.jsonl");
+    let path = std::env::var("PROBE_PARTITION").expect("PROBE_PARTITION names a recorded partition's folder");
     let shared = Arc::new(Shared {
         instance: "probe".into(), spec: super::startup::feature_spec(), stop: AtomicBool::new(false), stream_stopped: AtomicBool::new(false),
         config: RwLock::new(None), epoch: AtomicU64::new(0), stream_id: Mutex::new(String::new()), queue: TaskQueue::new(1),
@@ -326,7 +322,7 @@ fn timeline_build_probe() {
         reload: AtomicBool::new(false), reschedule: AtomicBool::new(false), ready_said: AtomicBool::new(false), capture: Mutex::new(None),
         startup_only: Mutex::new(None), restart_required: Mutex::new(Vec::new()), config_state: Mutex::new(json!({"state": "ABSENT"})), checkpoint_failed_by_stage: Mutex::new(Default::default()), checkpoint_retry: Mutex::new(None),
         incompatible: Mutex::new(None), stop_deadline: Mutex::new(None),
-        archive: Mutex::new(archive::Archive::default()),
+        archive: Mutex::new(archive::Archive::default()), predictions: Default::default(),
         baselines: Arc::new(baseline::Store::default()),
     });
     if let Ok(config) = std::env::var("PROBE_INFERENCE") {
@@ -340,7 +336,7 @@ fn timeline_build_probe() {
     assert!(problems.is_empty(), "{problems:?}");
     local.engine = engine::Engine::new(calendar::Calendar::default(), rules);
     let hash = market_runtime::replay::committed_hash(Path::new(&path)).unwrap();
-    let recording = json!({"events_path": path, "content_hash": hash});
+    let recording = json!({"partition_dir": path, "content_hash": hash});
     let started = Instant::now();
     let build = build_timeline(&shared, &mut local, &recording, Vec::new()).unwrap();
     // As the replay opens at 13:00: Market Runtime names that position, the builder starts there.
@@ -424,7 +420,7 @@ fn a_build_waits_while_the_open_replay_s_build_is_under_way() {
 #[test]
 fn a_foreground_build_that_cannot_read_its_partition_lets_the_waiting_build_go_on() {
     let foreground: Arc<Foreground> = Default::default();
-    let failing = unstarted_build("failing", json!({"events_path": "no-such-partition", "content_hash": "x"}), foreground.clone());
+    let failing = unstarted_build("failing", json!({"partition_dir": "no-such-partition", "content_hash": "x"}), foreground.clone());
     let waiting = unstarted_build("waiting", json!({}), foreground.clone());
     foreground.set(Some(failing.clone()));
     let (done, finished) = std::sync::mpsc::channel();
@@ -515,6 +511,24 @@ fn a_checkpoint_is_written_off_the_stream_thread_and_the_final_one_waits_for_the
     assert!((1..=2).contains(&shared.counters.checkpoints.load(Ordering::Relaxed)));
     assert_eq!(persist::load(&dir, "test").0.unwrap().cursor(), 2);
     assert!(!writer.submit(test_body(3), &dir, 0), "nothing is taken after stop");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_checkpoint_asked_for_while_one_is_being_written_waits_for_it() {
+    // A rollover checkpoints at once; the interval's own write was still going, so it was dropped and recorded as a
+    // remediation (08:30, 14:50, 00:00).
+    let shared = test_shared();
+    let dir = std::env::temp_dir().join(format!("b-ckpt-waits-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let mut writer = CheckpointWriter::start(shared.clone());
+    writer.slot.0.lock().unwrap().busy = true; // one is being written
+    assert!(writer.submit(test_body(7), &dir, 0), "the next one waits");
+    assert!(!writer.submit(test_body(8), &dir, 0), "a whole checkpoint behind: refused, and recorded by the caller");
+    writer.slot.0.lock().unwrap().busy = false;
+    writer.slot.1.notify_all();
+    writer.finish(&shared, None, &dir, Instant::now() + Duration::from_secs(30));
+    assert_eq!(persist::load(&dir, "test").0.unwrap().cursor(), 7);
     let _ = std::fs::remove_dir_all(&dir);
 }
 

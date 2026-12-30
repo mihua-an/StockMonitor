@@ -9,7 +9,7 @@ from pathlib import Path
 
 import pytest
 
-from service.market.history import history_fill
+from service.market.history import history_fill, kbar_import
 from service.market.history.historical_store import HistoricalStore
 from service.market.shioaji import history_download
 from service.platform import native_binaries
@@ -81,6 +81,19 @@ def test_the_kbar_import_reads_its_answer_as_utf8(tmp_path, monkeypatch):
     monkeypatch.setattr(native_binaries, "analysis_runtime_job_binary", lambda: job)
     answer = history_download.import_into_kbar_store(tmp_path / "kbars", {"code": "2330", "days": []})
     assert answer == {"ok": True, "imported": 1, "note": "日K 已存"}
+
+
+def test_a_kbar_import_that_wrote_nothing_is_an_error_whoever_asked(tmp_path, monkeypatch):
+    """Rust B answers ``ok: false`` (a damaged file, a lock or write failure): the import itself raises, so Futu's
+    download cannot end as DONE with nothing stored and no record."""
+    job = fake_job(tmp_path, """
+        import json, sys
+        print(json.dumps({"ok": False, "error": "kbar file is not kbar-code-v2"}))
+        sys.exit(1)
+    """)
+    monkeypatch.setattr(native_binaries, "analysis_runtime_job_binary", lambda: job)
+    with pytest.raises(RuntimeError, match="KBAR_IMPORT_FAILED: kbar file is not kbar-code-v2"):
+        kbar_import.import_into_kbar_store(tmp_path / "kbars", {"code": "US.AAPL", "days": []})
 
 
 def test_partition_verification_records_a_job_that_gave_no_answer(tmp_path, caplog):

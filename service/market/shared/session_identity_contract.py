@@ -50,8 +50,6 @@ _WAL_SESSIONS = {("shioaji", "STK"): "DAY", ("shioaji", "ODD"): "DAY", ("shioaji
 # Markets stored per business session (DAY / NIGHT) rather than per calendar day.
 _SESSION_PARTITIONED = {("shioaji", "FUT")}
 
-SHIOAJI_MARKETS = ("STK", "IDX", "FUT")
-
 
 def market_zone(market: str) -> ZoneInfo:
     """Exchange time zone of a market; an unknown venue is UTC, never silently another zone."""
@@ -147,11 +145,35 @@ def session_minute_span(source: str, market: str, session: str) -> tuple[int, in
             max(max(last for _first, last in spec["intervals"]) for spec in specs))
 
 
+def closing_publication(source: str, market: str, session: str) -> int | None:
+    """The minute of the session's closing publication: its first print instant after its last trading minute (13:33: TW
+    stocks' delayed closing match, TW indices' closing index), None without one. It closes the last minute's bar; a later
+    instant (14:30 盤後定價) is a match of its own (native/market_runtime/src/calendar.rs `closing_publication`)."""
+    last = session_minute_span(source, market, session)[1]
+    return min((minute for spec in _specs(source, market, session) for minute in spec.get("print_instants") or [] if minute > last), default=None)
+
+
+def session_hours(source: str, market: str, session: str) -> dict[str, int | None]:
+    """A session's hours on a whole day, for a reader that has no calendar (交易模擬's engine): its first and last trading
+    minute, the last one of continuous trading, its closing publication, and how late a print may come after the books of
+    its own moment."""
+    first, last = session_minute_span(source, market, session)
+    calls = [int(spec["closing_call_from"]) for spec in _specs(source, market, session) if spec.get("closing_call_from") is not None]
+    return {"open": first, "close": last, "last_continuous": min(calls) - 1 if calls else last,
+            "publication": closing_publication(source, market, session), "late_allowance_ms": int(TRADING_SESSIONS["late_allowance_seconds"]) * 1000}
+
+
+def market_sessions(source: str, market: str) -> list[dict[str, Any]]:
+    """Every session of a market's date on a whole day, in its local minutes: name, first and last trading minute, and
+    whether it goes on from the date before's session of the same name (the futu US overnight after midnight)."""
+    return [{"session": spec["session"], "open": spec["intervals"][0][0], "close": spec["intervals"][-1][1], "continues": bool(spec.get("continues_previous_day"))}
+            for spec in TRADING_SESSIONS["markets"][f"{source}|{market}"]]
+
+
 def _us_overnight_open_minute() -> int:
     """Where the futu US overnight session that a date's partition carries opens (its OVERNIGHT interval that does
     not continue the previous day: 20:00 New York)."""
-    return min(spec["intervals"][0][0] for spec in TRADING_SESSIONS["markets"]["futu|US"]
-               if spec["session"] == "OVERNIGHT" and not spec.get("continues_previous_day"))
+    return min(held["open"] for held in market_sessions("futu", "US") if held["session"] == "OVERNIGHT" and not held["continues"])
 
 
 def futu_partition_date(market: str, stamp: datetime) -> date:
@@ -213,11 +235,12 @@ def session_windows(
 def is_business_session(source: str, market: str, session: str, trading_date: str) -> bool:
     """Whether a (source, market, session, trading date) can be a session at all.
 
-    A Shioaji day session exists only on a TWSE trading day (config/market_holidays.json, weekdays for a year it does
+    A Shioaji session exists only on a TWSE trading day (config/market_holidays.json, weekdays for a year it does
     not cover). Weekend reconnect snapshots carried Saturday / Sunday exchange times and were admitted as STK / IDX
-    "DAY" sessions that nothing opens or seals. A NIGHT session is dated by the day it opened, which can precede a
-    holiday: the night calendar owns it. Other sources have no venue calendar here and are not judged."""
-    if str(source or "").strip().lower() != "shioaji" or str(session or "").strip().upper() == "NIGHT":
+    "DAY" sessions that nothing opens or seals. A NIGHT session is dated by the day it opened, and it opens on the
+    evening of a trading day (also of the last one before a holiday), never on a holiday's. Other sources have no
+    venue calendar here and are not judged."""
+    if str(source or "").strip().lower() != "shioaji":
         return True
     from datetime import date
 

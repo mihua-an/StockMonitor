@@ -41,6 +41,7 @@ const { ShioajiDaemonHost } = require("./services/shioaji_daemon_host.js");
 const { FutuDaemonHost } = require("./services/futu_daemon_host.js");
 const { createMaterializerJobRunner } = require("./materializer_job_runner.js");
 const { createTrainingJobRunner } = require("./training_job_runner.js");
+const { createTradeSimulatorJobRunner } = require("./trade_simulator_job_runner.js");
 const { jobBinary, pruneJobBinaries } = require("../service/platform/js/native_job_binary.js");
 const { createProviderSdkJob } = require("./provider_sdk_job.js");
 const { MonitoringCollector } = require("./monitoring/collector.js");
@@ -262,6 +263,11 @@ async function main() {
   const trainingJobs = createTrainingJobRunner({ projectRoot: runtime.projectRoot, dataRoot: varPaths.data, pythonExecutable: runtime.pythonExecutable,
     analysisRuntimeBinary: () => jobBinary({ fs, path, source: analysisRuntime.binaryPath(), dir: jobBinaryDir }), securityMaster, logDir, fs, path, logger: console, env: roleEnv.plain, remediation: remediation.local,
     materializerIdle: () => { const p = materializerJobs.probe(); return p.in_flight === 0 && p.pending === 0; } });
+  // 交易模擬's recorded days: checked after the close, a process of its own (docs/system-architecture/12_trade_simulator.md).
+  const tradeSimulatorJobs = createTradeSimulatorJobRunner({ projectRoot: runtime.projectRoot, pythonExecutable: runtime.pythonExecutable, logDir, fs, path, logger: console,
+    ledgerDir: () => storagePaths({ configRoot, dataRoot: varPaths.data }).trade_simulator, settledFile: path.join(varPaths.output, "materialization_jobs", "settled", "shioaji.json"),
+    env: roleEnv.plain, remediation: remediation.local,
+    busy: () => { const p = materializerJobs.probe(); return p.in_flight > 0 || p.pending > 0 || Boolean(trainingJobs.probe().running); } });
 
   const entries = {
     // `after`: what each service needs READY before it starts (supervisor.startAll). Rust B and the provider daemons
@@ -300,11 +306,11 @@ async function main() {
     storage: new StorageUsage({ varRoot: varPaths.varRoot, dataRoot: varPaths.data, storagePaths: () => storagePaths({ configRoot, dataRoot: varPaths.data }),
       moveStatus: () => storageMoveStatus({ configRoot }) }),
     // 連線診斷 記憶體: the training job's and the materializer jobs' processes while they run (user 10-22).
-    jobPids: () => ({ training: [trainingJobs.probe().running?.pid], materializer: materializerJobs.childPids() }),
+    jobPids: () => ({ training: [trainingJobs.probe().running?.pid], materializer: materializerJobs.childPids(), trade_simulator: [tradeSimulatorJobs.probe().running?.pid] }),
     extraStatus: () => {
       const remediationStatus = remediation.status();
       return { supervisor: supervisor.status(), materializer_jobs: materializerJobs.probe?.() || null,
-        training_job: trainingJobs.probe(), remediation: remediationStatus, service_restarts: restartSummary(remediationStatus),
+        training_job: trainingJobs.probe(), trade_simulator_job: tradeSimulatorJobs.probe(), remediation: remediationStatus, service_restarts: restartSummary(remediationStatus),
         // 系統拓樸 shows how long this Health has run (user 10-19).
         started_at: new Date(startedAt).toISOString() };
     },
@@ -391,6 +397,8 @@ async function main() {
     receipts.provider_sdk = await providerSdk.stop()
       .catch((error) => ({ ok: false, error: String(error?.message || error) })); /* not an error: recorded -- the failed receipt is part of the shutdown result that finish() persists in the shutdown handoff record */
     receipts.training_job = await trainingJobs.stopAndWait()
+      .catch((error) => ({ ok: false, error: String(error?.message || error) })); /* not an error: recorded -- the failed receipt is part of the shutdown result that finish() persists in the shutdown handoff record */
+    receipts.trade_simulator_job = await tradeSimulatorJobs.stopAndWait()
       .catch((error) => ({ ok: false, error: String(error?.message || error) })); /* not an error: recorded -- the failed receipt is part of the shutdown result that finish() persists in the shutdown handoff record */
     await stage(["provider_shioaji", "provider_futu"]);
     const deadline = Date.now() + 5000;
@@ -528,6 +536,7 @@ async function main() {
   // it but never started it: every job request since then sat in pending/ and nothing reached historical/.
   materializerJobs.start();
   trainingJobs.start();
+  tradeSimulatorJobs.start();
   // A new folder on another drive is copied beside the running App; the next full start switches to it.
   storageBackgroundMove = startStorageBackgroundMove({ logger: console,
     advance: (options) => advanceBackgroundMove({ configRoot, dataRoot: varPaths.data, logger: console, ...options }) });

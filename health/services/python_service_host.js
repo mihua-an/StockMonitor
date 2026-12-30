@@ -11,7 +11,7 @@
 
 const { fetchJson } = require("../../service/platform/js/fetch_timeout");
 const { probeTcpPort } = require("../../service/platform/js/daemon_connection");
-const { TRIGGERS, recordForcedTermination, forceEndChild, childExited } = require("../../service/platform/js/forced_termination");
+const { TRIGGERS, recordForcedTermination, forceEndChild, childExited, watchChildEnd } = require("../../service/platform/js/forced_termination");
 const { createLogSink } = require("./log_sink");
 const { spawnedStorageUser } = require("../startup/storage_users");
 const { childEnv } = require("../../service/platform/js/child_env");
@@ -115,7 +115,7 @@ class PythonServiceHost {
       instance_id: id.body?.instance_id || null, pid, owned: Boolean(this.child && !childExited(this.child)),
       // As the process reports them: absent stays absent, never defaulted.
       config_revision: id.body?.config_revision, bound_host: id.body?.host, bound_port: id.body?.port,
-      port, reason: id.reason, draining: Boolean(id.body?.draining),
+      port, reason: id.reason, draining: Boolean(id.body?.draining), exit_code: this.lastExit?.code ?? null,
     };
   }
 
@@ -145,18 +145,11 @@ class PythonServiceHost {
     this.child = child;
     spawnedStorageUser(this.serviceId, child.pid);
     this.startedAt = Date.now();
-    // A failed spawn (missing executable, bad cwd) emits "error", never "exit": unhandled it was an uncaught
-    // exception in Health, and exitCode stayed null so the start waited out its whole timeout.
-    child.once("error", (error) => {
-      child.spawnError = error;
-      this.lastExit = { code: null, signal: null, error: String(error?.message || error), at: new Date().toISOString() };
+    this.lastExit = null;
+    watchChildEnd(child, { label: `[HEALTH] ${this.serviceId}`, logger: this.logger, onEnd: (end) => {
+      this.lastExit = end;
       if (this.child === child) this.child = null;
-      this.logger.error(`[HEALTH] ${this.serviceId} could not be started: ${error?.message || error}`);
-    });
-    child.once("exit", (code, signal) => {
-      this.lastExit = { code, signal, at: new Date().toISOString() };
-      if (this.child === child) this.child = null;
-    });
+    } });
     const deadline = Date.now() + START_TIMEOUT_MS;
     while (Date.now() < deadline) {
       if (child.spawnError) throw new Error(`${this.serviceId} could not be started: ${child.spawnError.message || child.spawnError}`);
@@ -226,4 +219,4 @@ class PythonServiceHost {
   }
 }
 
-module.exports = { PythonServiceHost, portOpen, SERVICE_PROTOCOL };
+module.exports = { PythonServiceHost };

@@ -38,7 +38,7 @@ class Resources:
         wallet = c.lazy("paper_wallet")
         # 模擬下單 first: its /orders paths are more specific than the ledger's.
         app.include_router(create_paper_order_router(c.lazy("paper_orders")))
-        app.include_router(create_paper_wallet_router(wallet))
+        app.include_router(create_paper_wallet_router(wallet, c.lazy("paper_wallet.daytrade_review", lambda: c.daytrade_review("paper_wallet"))))
         # 模擬庫存 streams (positions/events): only a feed that exists has streams to close.
         self.host.stream_closers.append(lambda: c.built_component("paper_wallet") and wallet.positions_feed.close())
         self.host.stream_closers.append(lambda: c.built_component("paper_orders") and c.paper_orders().feed.close())
@@ -85,6 +85,9 @@ class Resources:
 
     def prepare_shutdown(self) -> dict[str, Any]:
         desk_stopped = self._stop_desk()
+        bars = self.components.peek("trade_day_bars")
+        if bars is not None:
+            bars.stop()
         wallet = self.components.peek("paper_wallet")
         if wallet is not None:
             wallet.positions_feed.close()

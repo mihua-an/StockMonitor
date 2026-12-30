@@ -31,12 +31,17 @@ class Resources:
 
         c = self.components
         router = create_history_router(HistoryRouteDependencies(
-            runtime=c.lazy("shioaji_provider"), replay=c.lazy("history_replay"),
+            runtime=c.lazy("shioaji_provider"), futu=c.lazy("futu_provider"), replay=c.lazy("history_replay"),
             # The day-trade list reads the actual-account ledger. History and actual_account are parts of
             # one process (app_api) and share one service; as separate processes the replay page's
             # 交易明細 always failed with "trade records belongs to actual_account_api".
             account=c.lazy("actual_account")))
         app.include_router(router)
+
+        from api.routes.trade_simulator_routes import TradeSimulatorRouteDependencies, create_trade_simulator_router
+
+        app.include_router(create_trade_simulator_router(TradeSimulatorRouteDependencies(
+            days=c.lazy("simulator_days"), rounds=c.lazy("practice_rounds"))))
 
         @app.get("/api/replay/status")
         def replay_status():

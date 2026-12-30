@@ -42,7 +42,7 @@ let editing = false;
 let portDraft = {};          // service_id -> the text in its 新連接埠 input ("" = default)
 
 function fmtPct(value) {
-  return Number.isFinite(value) ? `${value.toFixed(1)}%` : "—";
+  return Number.isFinite(value) ? `${value.toFixed(1)}%` : "--";
 }
 
 // Every failure this page shows is also a record (the window's console warnings land in the run's error.log), named by
@@ -123,7 +123,7 @@ function serviceRowHtml({ sid, svc, spec }, cpuTrend) {
   const input = !editing ? ""
     : editable ? `<input class="settings-input is-short" type="text" inputmode="numeric" data-port-service="${key}" placeholder="${escapeHtml(addresses.default?.port ?? spec.default_port ?? "")}" value="${escapeHtml(portDraft[sid] ?? "")}"${busy ? " disabled" : ""} />`
       : '<span class="settings-num">—</span>';
-  const cpu = unavailable ? (res.availability === "WARMING" || res.availability === "NO_SAMPLE" ? "暖機中" : "—") : fmtPct(res.cpu_percent);
+  const cpu = unavailable ? (res.availability === "WARMING" || res.availability === "NO_SAMPLE" ? "暖機中" : "--") : fmtPct(res.cpu_percent);
   const row = `<div class="settings-item is-service${editing ? " is-editing" : ""}" data-morph-key="${key}">`
     + `<span class="settings-item-main"><b>${escapeHtml(svc?.display_name || spec?.display_name || sid)}</b></span>`
     + `<span class="settings-num is-state">${fittedStatusHtml(STATE_LABEL[state] || state, STATE_KIND[state] || "")}</span>`
@@ -170,7 +170,7 @@ function renderTotals() {
   const totals = snapshot.totals || {};
   const cpu = $("systemTotalsCpu"), memory = $("systemTotalsMemory");
   const collected = Boolean(snapshot.detail_collected);
-  if (cpu) cpu.textContent = collected ? fmtPct(totals.cpu_percent_unique_pids) : "—";
+  if (cpu) cpu.textContent = collected ? fmtPct(totals.cpu_percent_unique_pids) : "--";
   if (memory) memory.textContent = (collected ? bytesText(totals.memory_bytes_unique_pids) : null) ?? "--";
 }
 
@@ -309,7 +309,7 @@ export function cpuTrendHtml(points) {
   const samples = points.map((p) => ({ t: p.t, v: Number.isFinite(p?.v) ? p.v : null }));
   const line = samples.length ? trendHtml({ points: samples, from: samples[0].t, to: samples.at(-1).t }, { fromZero: true, className: "settings-spark" }) : "";
   // No line yet (fewer than two samples): the cell says so, as every empty cell of the row does.
-  return line || '<span class="muted">—</span>';
+  return line || '<span class="muted">--</span>';
 }
 
 async function refreshSnapshot(gen = generation) {

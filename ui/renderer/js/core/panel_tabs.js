@@ -8,12 +8,13 @@ function defaultLabel(tab) {
   return String(tab?.label ?? tab?.name ?? tab?.key ?? tab?.id ?? "");
 }
 
-function panelTabMarkup(tab, { normalizedActiveKey, keyOf, labelOf, titleOf, countOf, closableOf, draggableOf }) {
+function panelTabMarkup(tab, { normalizedActiveKey, keyOf, labelOf, titleOf, countOf, closableOf, draggableOf, hasMenuOf }) {
   const key = String(keyOf(tab) ?? "");
   const label = String(labelOf(tab) ?? key);
   const active = key === normalizedActiveKey;
   const closable = Boolean(closableOf?.(tab));
   const draggable = Boolean(draggableOf?.(tab));
+  const hasMenu = Boolean(hasMenuOf?.(tab));
   const title = String(titleOf ? (titleOf(tab) ?? "") : label);
   const countValue = countOf ? countOf(tab) : null;
   const countMarkup = countValue === null || countValue === undefined || countValue === ""
@@ -24,7 +25,9 @@ function panelTabMarkup(tab, { normalizedActiveKey, keyOf, labelOf, titleOf, cou
     <div class="panel-tab${active ? " active" : ""}${closable ? " closable" : ""}${draggable ? " reorderable" : ""}"
       role="presentation" data-panel-tab-wrapper-key="${escapeHtml(key)}"
       ${draggable ? 'draggable="true"' : ""}>
-      <button type="button" class="panel-tab-main" data-panel-tab-key="${escapeHtml(key)}" role="tab" aria-selected="${active ? "true" : "false"}">${escapeHtml(label)}${countMarkup}</button>
+      <button type="button" class="panel-tab-main" data-panel-tab-key="${escapeHtml(key)}" role="tab" aria-selected="${active ? "true" : "false"}"${hasMenu ? ' aria-haspopup="listbox" aria-expanded="false"' : ""}>${hasMenu
+        ? `<span data-role="panel-tab-menu-label">${escapeHtml(label)}</span>${countMarkup}<span class="panel-tab-caret" aria-hidden="true">▾</span>`
+        : `${escapeHtml(label)}${countMarkup}`}</button>
       ${closable ? `<button type="button" class="panel-tab-close" data-panel-tab-close-key="${escapeHtml(key)}" aria-label="關閉 ${escapeHtml(label)}">×</button>` : ""}
     </div>
   `;
@@ -143,6 +146,7 @@ function bindRailDrop(host) {
  * - Sibling right-side controls live outside this host and therefore never scroll.
  * - Tabs are edge-flush and separated by a divider; no extra pill/frame wrapper.
  * - Optional close controls are part of the same visual tab, not a second button box.
+ * - `hasMenuOf(tab)`: the tab is also a dropdown's button (a caret after its label); its owner binds the menu.
  * - Optional add/reorder behavior is opt-in; existing read-only tab rails are unchanged.
  * - Cross-rail moves are opt-in too: onDragStartTab / onDragEndTab announce a drag to whoever coordinates the rails
  *   (the 即時報價 pane workspace), and a rail that `acceptsExternal()` takes a tab dropped from another rail through
@@ -157,6 +161,7 @@ export function renderPanelTabs(host, {
   countOf = null,
   closableOf = (tab) => Boolean(tab?.closable),
   draggableOf = () => false,
+  hasMenuOf = null,
   align = "start",
   onSelect = null,
   onClose = null,
@@ -174,7 +179,7 @@ export function renderPanelTabs(host, {
   host.classList.add("panel-tabs");
   host.classList.toggle("panel-tabs-end", align === "end");
   const tabMarkup = (Array.isArray(tabs) ? tabs : []).map((tab) => panelTabMarkup(tab,
-    { normalizedActiveKey, keyOf, labelOf, titleOf, countOf, closableOf, draggableOf })).join("");
+    { normalizedActiveKey, keyOf, labelOf, titleOf, countOf, closableOf, draggableOf, hasMenuOf })).join("");
   const addMarkup = typeof onAdd === "function"
     ? '<button type="button" class="settings-icon-btn panel-tab-add" data-panel-tab-add aria-label="新增功能頁">+</button>'
     : "";

@@ -8,10 +8,32 @@ event delivery and starts this connection beside its ingest connection.
 from __future__ import annotations
 
 import json
+import sys
 import threading
+import time
+import traceback
 from typing import Any, Callable, Mapping
 
 from service.platform import remediation
+
+# Market Runtime's close code for a provider connection that sent nothing for its keepalive period (ws.rs CLOSE_PEER_SILENT).
+PEER_SILENT = 4007
+
+
+def keepalive_evidence(exc: BaseException, websocket: Any) -> dict[str, Any]:
+    """Where the websockets client's keepalive thread stood when Market Runtime closed the connection as silent: the
+    client pings by itself every 20 s and says nothing when it stops. {} for any other end of a connection."""
+    received = getattr(exc, "rcvd", None)
+    if websocket is None or getattr(received, "code", None) != PEER_SILENT:
+        return {}
+    thread = getattr(websocket, "keepalive_thread", None)
+    frame = sys._current_frames().get(getattr(thread, "ident", None) or 0)
+    now = time.monotonic()
+    return {"keepalive": {
+        "alive": bool(thread and thread.is_alive()), "latency_s": getattr(websocket, "latency", None),
+        "unanswered_pings_age_s": [round(now - waiter[1], 1) for waiter in list(getattr(websocket, "pong_waiters", {}).values())],
+        "stack": [f"{f.name}:{f.lineno}" for f in traceback.extract_stack(frame)][-8:] if frame else []}}
+
 
 ReplaceSubscriptions = Callable[[list[dict[str, Any]], int], Mapping[str, Any]]
 ReportSubscriptions = Callable[[], Mapping[str, Any]]
@@ -262,6 +284,7 @@ class AdapterControlConnection:
                 stop.wait(0.2)
                 continue
             opened = False
+            websocket = None
             try:
                 with connect(url, additional_headers=self._auth_headers(), proxy=None, open_timeout=2.0, close_timeout=0.1) as websocket:
                     opened = True
@@ -309,7 +332,7 @@ class AdapterControlConnection:
                     trigger = "control_lost"
                 message = f"adapter control {type(exc).__name__}: {exc}"[:500]
                 self._on_transport_error(message)
-                recovery.failed(trigger, identity={"source": self.source}, detail={"error": message})
+                recovery.failed(trigger, identity={"source": self.source}, detail={"error": message, **keepalive_evidence(exc, websocket)})
                 stop.wait(delay)
                 delay = min(2.0, delay * 2.0)
         recovery.finish("abandoned", detail={"reason": "sink stopped"})

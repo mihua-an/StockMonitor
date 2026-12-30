@@ -90,10 +90,33 @@ export function fittedStatusHtml(text, kind = "") {
   return `<span class="settings-status is-fitted${kind ? ` is-${kind}` : ""}"><span class="settings-status-text">${escapeHtml(text)}</span></span>`;
 }
 
-/** A segmented choice (.settings-seg): its sliding background goes under the button marked .is-active. Called after
- *  the choice changes and when the choice is shown (a hidden one has no size to measure). */
-export function syncSegmented(seg) {
-  if (!seg) return;
+// ---- segmented choices (.settings-seg): a group of buttons, the chosen one .is-active and aria-pressed, its background
+// sliding under it. A page's own HTML gives the group role="group" and its buttons; one drawn from a string is drawn here.
+
+/** The buttons of a choice: `items` are [value, label html], `attrs(value)` what a button's click is found by. */
+export function segmentButtonsHtml(items, chosen, attrs) {
+  return items.map(([value, label]) => `<button class="settings-seg-btn${value === chosen ? " is-active" : ""}" type="button" aria-pressed="${value === chosen}" ${attrs(value)}>${label}</button>`).join("");
+}
+
+/** The whole choice; `state`: its state classes, `group`: the group's own attributes. */
+export function segmentedHtml(items, chosen, attrs, { state = "", group = "" } = {}) {
+  return `<div class="settings-seg${state ? ` ${state}` : ""}" role="group"${group ? ` ${group}` : ""}>${segmentButtonsHtml(items, chosen, attrs)}</div>`;
+}
+
+const segmentButtons = (seg) => seg.querySelectorAll(":scope > .settings-seg-btn");
+
+/** Marks the button `isChosen(button)` says; syncAllSegmented() then brings the rest in line. */
+export function markSegment(seg, isChosen) {
+  for (const button of segmentButtons(seg)) button.classList.toggle("is-active", Boolean(isChosen(button)));
+}
+
+/** Marks the chosen button of a choice that is on screen by itself. */
+export function chooseSegment(seg, isChosen) {
+  markSegment(seg, isChosen);
+  syncSegmented(seg);
+}
+
+function segmentedThumb(seg) {
   let thumb = seg.querySelector(":scope > .settings-seg-thumb");
   if (!thumb) {
     thumb = document.createElement("span");
@@ -102,11 +125,31 @@ export function syncSegmented(seg) {
     thumb.setAttribute("data-morph-keep", "");
     seg.prepend(thumb);
   }
-  const active = seg.querySelector(":scope > .settings-seg-btn.is-active:not([hidden])");
-  thumb.hidden = !active;
-  if (!active) return;
-  thumb.style.setProperty("--settings-seg-left", `${active.offsetLeft}px`);
-  thumb.style.setProperty("--settings-seg-width", `${active.offsetWidth}px`);
+  return thumb;
+}
+
+/** Brings each choice in line with its button marked .is-active: that one is aria-pressed, and the sliding background goes
+ *  under it. Called after a choice changes and when it is shown (a hidden one has no size to measure). All of a page's are
+ *  measured before any is written: a write between two reads would lay the whole page out again for each. */
+export function syncAllSegmented(segs) {
+  const choices = [...segs].map((seg) => ({ seg, thumb: segmentedThumb(seg), active: seg.querySelector(":scope > .settings-seg-btn.is-active:not([hidden])") }));
+  for (const choice of choices) {
+    if (choice.active) Object.assign(choice, { left: choice.active.offsetLeft, width: choice.active.offsetWidth });
+  }
+  for (const { seg, thumb, active, left, width } of choices) {
+    for (const button of segmentButtons(seg)) {
+      const pressed = String(button.classList.contains("is-active"));
+      if (button.getAttribute("aria-pressed") !== pressed) button.setAttribute("aria-pressed", pressed);
+    }
+    thumb.hidden = !active;
+    if (!active) continue;
+    thumb.style.setProperty("--settings-seg-left", `${left}px`);
+    thumb.style.setProperty("--settings-seg-width", `${width}px`);
+  }
+}
+
+export function syncSegmented(seg) {
+  if (seg) syncAllSegmented([seg]);
 }
 
 /** A long path keeps its start and its end: "D:\\StockMonitor\\…\\history". */

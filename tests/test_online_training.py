@@ -8,7 +8,6 @@ B's, not a Python copy. They are skipped when no binary with the export mode is 
 from __future__ import annotations
 
 import json
-import math
 from pathlib import Path
 
 import numpy as np
@@ -16,11 +15,11 @@ import pandas as pd
 import pytest
 
 from service.analysis.inference.contract import ContractError, load_horizon_authority, validate_model_manifest
-from service.analysis.online_training import models
+from service.analysis.online_training import models, promotion
 from service.analysis.online_training.dataset import (
     OnlineDatasetBuilder, RustFeatureExporter, available_dates, load_dataset, partition_fingerprint,
 )
-from service.analysis.online_training.labels import MINUTE_NS, label
+from service.analysis.online_training.labels import MINUTE_NS, labels
 from service.analysis.online_training.registry import OnlineModelRegistry
 from service.analysis.online_training.trainer import CANDIDATES, ONLINE_V2_COLUMNS, RECIPE, OnlineModelTrainer
 from service.analysis.producer.inference_config import InferenceConfigAuthority
@@ -30,45 +29,26 @@ from tests.support.online_training_store import store  # noqa: F401  -- the modu
 FIXTURES = Path(__file__).parent / "fixtures" / "inference_contract"
 
 
+def _decided(reason):
+    """promotion.decide with its answer replaced: the synthetic store has no signal and too few dates for a real one."""
+    real = promotion.decide
+    return lambda losses, kinds: {**real(losses, kinds), "reason": reason}
+
+
 @pytest.fixture
-def beatable_baseline(monkeypatch):
-    """The synthetic store has no signal, so no winner beats the constant baseline and nothing would go live: tests of
-    the plumbing after the decision raise the baseline's validation log loss out of reach."""
-    from service.analysis.online_training import trainer as trainer_module
+def goes_live(monkeypatch):
+    """Every winner goes live, for the tests of the plumbing after the decision."""
+    monkeypatch.setattr(promotion, "decide", _decided(None))
 
-    real = trainer_module._baseline
-
-    def beatable(y, winner_log_loss):
-        baseline = real(y, winner_log_loss)
-        return {**baseline, "log_loss": {**baseline["log_loss"], "validation": 99.0}, "beaten": True}
-
-    monkeypatch.setattr(trainer_module, "_baseline", beatable)
-    return real
-
-
-def test_the_dataset_is_written_in_chunks_with_the_same_samples_and_stats(store, tmp_path, monkeypatch):
-    # The builder no longer holds every sample as a dict before one DataFrame (R14-26): rows go to parquet in chunks
-    # and the label statistics are counted as they pass. A tiny chunk gives the same dataset.
-    from service.analysis.online_training import dataset as dataset_module
-
-    root, directory, manifest, exporter = store
-    monkeypatch.setattr(dataset_module, "SAMPLE_CHUNK_ROWS", 7)
-    chunked = OnlineDatasetBuilder(root / "hist", tmp_path / "datasets", exporter).build(DATES)
-    assert chunked["samples"] > 7 and chunked["dataset_id"] == manifest["dataset_id"]
-    for key in ("samples", "codes", "label_stats", "label_states"):
-        assert chunked[key] == manifest[key], key
-    whole, _ = load_dataset(directory)
-    parts, _ = load_dataset(tmp_path / "datasets" / chunked["dataset_id"])
-    pd.testing.assert_frame_equal(whole, parts)
-    assert not list((tmp_path / "datasets").glob(".samples-*")), "no building file left behind"
 
 def test_labels_apply_the_barriers_and_are_never_zero_when_unknown():
-    assert label({"state": "OK", "max": 0.015, "min": -0.001}) == (1.0, 0.0, "OK")
-    assert label({"state": "OK", "max": 0.0, "min": -0.006}) == (0.0, 1.0, "OK")
-    for state in ("TAIL_INSUFFICIENT", "NO_FUTURE_PRICE", "NO_PRICE"):
-        up, down, got = label({"state": state})
-        assert math.isnan(up) and math.isnan(down) and got == state, "unknown is not 'did not move'"
-    assert label(None)[2] == "NO_PATH"
+    state = np.array(["OK", "OK", "TAIL_INSUFFICIENT", "NO_FUTURE_PRICE", "NO_PRICE", None, "OK"], dtype=object)
+    high = np.array([0.015, 0.0, np.nan, np.nan, np.nan, np.nan, np.nan])
+    low = np.array([-0.001, -0.006, np.nan, np.nan, np.nan, np.nan, -0.1])
+    up, down, got = labels(state, high, low)
+    assert (up[:2].tolist(), down[:2].tolist()) == ([1.0, 0.0], [0.0, 1.0])
+    assert np.isnan(up[2:]).all() and np.isnan(down[2:]).all(), "unknown is not 'did not move'"
+    assert got.tolist() == ["OK", "OK", "TAIL_INSUFFICIENT", "NO_FUTURE_PRICE", "NO_PRICE", "NO_PATH", "NO_PATH"]
 
 
 def test_the_dataset_is_rust_b_output_and_records_its_feature_spec(store):
@@ -88,10 +68,16 @@ def test_the_dataset_is_rust_b_output_and_records_its_feature_spec(store):
     assert manifest["label_states"]["30m"]["TAIL_INSUFFICIENT"] > manifest["label_states"]["3m"]["TAIL_INSUFFICIENT"]
     assert not any(c.endswith("_1m") and c.startswith("label_") for c in frame.columns)
     assert available_dates(root / "hist", root / "datasets" / "shards") == list(DATES)
-    (directory / "samples.parquet").write_bytes((directory / "samples.parquet").read_bytes() + b"x")
-    with pytest.raises(ContractError):
+    assert sorted(p.name for p in directory.iterdir()) == ["manifest.json"], "the samples are the shards', never a copy"
+    shard = root / "datasets" / "shards" / DATES[0] / manifest["shards"][0]["shard"] / "samples.parquet"
+    shard.write_bytes(shard.read_bytes() + b"x")
+    with pytest.raises(ContractError, match="do not match"):
         load_dataset(directory)
-    (directory / "samples.parquet").write_bytes((directory / "samples.parquet").read_bytes()[:-1])
+    shard.write_bytes(shard.read_bytes()[:-1])
+    shard.rename(shard.with_name("gone"))
+    with pytest.raises(ContractError, match="no longer stored"):
+        load_dataset(directory)
+    shard.with_name("gone").rename(shard)
 
 
 def test_a_shard_is_reused_until_its_partitions_change(store, tmp_path):
@@ -108,8 +94,8 @@ def test_a_shard_is_reused_until_its_partitions_change(store, tmp_path):
             calls.append(kwargs["date"])
             return exporter.export(**kwargs)
 
-        def context_fingerprint(self, date):
-            return exporter.context_fingerprint(date)
+        def context_fingerprint(self, date, codes):
+            return exporter.context_fingerprint(date, codes)
 
     builder = OnlineDatasetBuilder(root / "hist", tmp_path, Counting())
     first = builder.build(DATES[:2], horizons_minutes=[3])
@@ -157,8 +143,8 @@ def test_the_stored_shards_outlive_the_raw_partitions(store, tmp_path):
             calls.append(kwargs["date"])
             return exporter.export(**kwargs)
 
-        def context_fingerprint(self, date):
-            return exporter.context_fingerprint(date)
+        def context_fingerprint(self, date, codes):
+            return exporter.context_fingerprint(date, codes)
 
     builder = OnlineDatasetBuilder(hist, tmp_path / "out", Counting())
     first = builder.build(DATES, horizons_minutes=[3])
@@ -199,8 +185,8 @@ def test_a_new_fold_version_exports_again_even_with_the_same_columns_and_context
             calls.append(kwargs["date"])
             return exporter.export(**kwargs)
 
-        def context_fingerprint(self, date):
-            return exporter.context_fingerprint(date)
+        def context_fingerprint(self, date, codes):
+            return exporter.context_fingerprint(date, codes)
 
     builder = OnlineDatasetBuilder(root / "hist", tmp_path / "out", Versioned())
     builder.build(DATES, horizons_minutes=[3])
@@ -226,7 +212,7 @@ def test_a_one_minute_or_unknown_horizon_is_refused_everywhere(store, tmp_path):
         trainer.train(directory, horizons_minutes=[2])
 
 
-def test_each_slot_trains_on_its_own_label_exports_onnx_and_registers(store, tmp_path, beatable_baseline):
+def test_each_slot_trains_on_its_own_label_exports_onnx_and_registers(store, tmp_path, goes_live):
     _root, directory, dataset, exporter = store
     registry = OnlineModelRegistry(tmp_path / "reg", spec_provider=lambda: exporter.spec()["schema_digest"])
     report = OnlineModelTrainer(registry).train(directory, horizons_minutes=[3, 10], recipe=RECIPE)
@@ -289,7 +275,7 @@ def test_the_daily_run_trains_the_online_v2_way_until_the_switch(store, tmp_path
     assert full["slots"]["3m_up"]["counts"]["train"] > report["slots"]["3m_up"]["counts"]["train"], "every 15 seconds"
 
 
-def test_the_registry_refuses_a_tampered_or_misplaced_model(store, tmp_path, beatable_baseline):
+def test_the_registry_refuses_a_tampered_or_misplaced_model(store, tmp_path, goes_live):
     _root, directory, _dataset, _exporter = store
     registry = OnlineModelRegistry(tmp_path / "reg")
     report = OnlineModelTrainer(registry).train(directory, horizons_minutes=[3], directions=["up"])
@@ -345,63 +331,54 @@ def test_a_time_split_purges_samples_whose_label_reaches_into_the_next_part():
     assert _purge(tr, va, split, 30)[2] == {"train": 0, "validation": 0}, "a session-scoped label never crosses dates"
 
 
-def test_a_winner_goes_live_only_below_the_constant_baseline_else_the_slot_keeps_its_model(store, tmp_path, monkeypatch):
-    # User decisions: the run's winner becomes the slot's model -- a worse score than yesterday's model is not a reason
-    # to keep it -- but only when its validation log loss beats predicting the training positive ratio for every row.
-    # 10-29: 8 of 10 live models were worse than that constant, and all of them were live. A winner that does not beat
-    # it leaves the slot on the model it already has (user 11-08); 10-29 to 11-08 it took the slot down to no model.
-    from service.analysis.online_training import trainer as trainer_module
-
-    real_baseline = trainer_module._baseline
-    y = {"train": np.array([0, 0, 0, 1]), "validation": np.array([0, 1]), "test": np.array([], dtype=int)}
-    constant = real_baseline(y, 0.5)
-    assert constant["positive_ratio"] == 0.25 and constant["log_loss"]["test"] is None
-    assert math.isclose(constant["log_loss"]["validation"], -(math.log(0.75) + math.log(0.25)) / 2)
-    assert constant["beaten"] is True and real_baseline(y, constant["log_loss"]["validation"])["beaten"] is False
-
+def test_a_winner_that_may_not_go_live_leaves_the_slot_on_its_model(store, tmp_path, monkeypatch):
+    # User decisions: the run's winner becomes the slot's model unless the rule holds it (promotion.py); then the slot
+    # keeps the model it already has (user 11-08), and one with none stays without.
     _root, directory, _dataset, exporter = store
     registry = OnlineModelRegistry(tmp_path / "reg", spec_provider=lambda: exporter.spec()["schema_digest"])
-    beatable = lambda y, w: {**real_baseline(y, w), "beaten": True}  # noqa: E731
     train = lambda: OnlineModelTrainer(registry).train(directory, horizons_minutes=[3], directions=["up"])["slots"]["3m_up"]  # noqa: E731
 
-    # The synthetic store has no signal: with the real baseline its winner is worse than the constant. Registered (its
-    # run stays inspectable) but not live; a slot with no model to keep has none, with why.
+    # One judged date is no evidence. Registered (its run stays inspectable) but not live, with why.
     first = train()
-    baseline = first["baseline"]
-    assert first["status"] == "TRAINED" and not baseline["beaten"] and not first["promoted"]
-    assert baseline["winner_validation_log_loss"] == first["metrics"]["validation"]["log_loss"] >= baseline["log_loss"]["validation"]
+    assert first["status"] == "TRAINED" and not first["promoted"]
+    assert first["decision"]["winner"] is None and list(first["decision"]["losses"]) == [DATES[1]]
+    assert first["decision"]["losses"][DATES[1]][first["winner"]] == first["metrics"]["validation"]["log_loss"]
     assert registry.model_dir(first["model_id"]).is_dir()
     entry = registry.champions()["3m_up"]
     assert entry["model_id"] is None and entry["promotion"] == first["promotion"]
-    assert first["promotion"]["reason"] == trainer_module.BELOW_BASELINE and first["promotion"]["champion"] is None
+    assert first["promotion"]["reason"] == promotion.TOO_FEW_DAYS and first["promotion"]["champion"] is None
     status = registry.status()["slots"]["3m_up"]
-    assert status["champion_state"] == "BELOW_BASELINE" and not status["deployable"] and status["champion"] is None
-    # Rust B gets no model for the slot, and the registry's reason for it -- not a config change, not the old champion.
-    assert registry.slot_model(3, "up") == {"no_model": {"state": "BELOW_BASELINE", "reason": status["reason"]}}
+    assert status["champion_state"] == "TOO_FEW_DAYS" and not status["deployable"] and status["champion"] is None
+    assert "no candidate was judged on 5 complete dates (1 have both baselines)" in status["reason"] and status["last_promotion"]["promoted"] is False
+    # Rust B gets no model for the slot, and the registry's reason for it.
+    none = {"state": "TOO_FEW_DAYS", "reason": status["reason"]}
+    assert registry.slot_model(3, "up") == {"no_model": none}
     config = InferenceConfigAuthority(slots_provider=registry.slot_model, test_only=False).current()
     slot = next(s for s in config["slots"] if (s["horizon_minutes"], s["direction"]) == (3, "up"))
-    assert slot == {"horizon_minutes": 3, "direction": "up", "no_model": {"state": "BELOW_BASELINE", "reason": status["reason"]}}
-    assert "not below the constant baseline" in status["reason"] and status["last_promotion"]["promoted"] is False
+    assert slot == {"horizon_minutes": 3, "direction": "up", "no_model": none}
 
-    # A winner that beats it goes live.
-    monkeypatch.setattr(trainer_module, "_baseline", beatable)
+    real = promotion.decide
+    monkeypatch.setattr(promotion, "decide", _decided(None))
     second = train()
     assert second["promoted"] and second["promotion"]["champion"] is None
     assert registry.champions()["3m_up"]["model_id"] == second["model_id"]
-    assert json.loads((registry.model_dir(second["model_id"]) / "run.json").read_text())["baseline"] == second["baseline"]
+    assert json.loads((registry.model_dir(second["model_id"]) / "run.json").read_text())["decision"] == second["decision"]
     assert registry.status()["slots"]["3m_up"]["kept"] is None
 
-    # The next winner does not beat it: the slot keeps the live model, recording which candidate stayed out and why.
-    monkeypatch.setattr(trainer_module, "_baseline", real_baseline)
+    # The next winner is not better than the volatility model: the slot keeps the live one, recording which stayed out.
+    held = real({f"d{i}": {"logistic": 0.61, "lightgbm": 0.6, "constant": 0.7, "volatility": 0.59} for i in range(5)}, CANDIDATES)
+    monkeypatch.setattr(promotion, "decide", lambda _losses, _kinds: held)
     third = train()
-    assert not third["promoted"] and third["promotion"]["reason"] == trainer_module.BELOW_BASELINE
+    assert third["winner"] == "lightgbm", "the lowest mean over the judged dates, whatever the last one says"
+    assert not third["promoted"] and third["promotion"]["reason"] == promotion.BELOW_VOLATILITY
     assert third["promotion"]["champion"] == second["model_id"] and third["promotion"]["candidate"] == third["model_id"]
     entry = registry.champions()["3m_up"]
     assert entry["model_id"] == second["model_id"] and entry["promotion"] == third["promotion"]
     assert registry.slot_model(3, "up")["manifest"]["model_id"] == second["model_id"], "Rust B keeps the model it has"
     status = registry.status()["slots"]["3m_up"]
     assert status["champion"] == second["model_id"] and status["champion_state"] == "OK" and status["deployable"]
-    assert status["kept"] == trainer_module.BELOW_BASELINE and "not below the constant baseline" in status["kept_reason"]
+    assert status["kept"] == "BELOW_VOLATILITY"
+    assert "lightgbm's mean log loss over 5 dates 0.6000 is not below the volatility model's 0.5900" in status["kept_reason"]
     config = InferenceConfigAuthority(slots_provider=registry.slot_model, test_only=False).current()
     slot = next(s for s in config["slots"] if (s["horizon_minutes"], s["direction"]) == (3, "up"))
     assert slot["manifest"]["model_id"] == second["model_id"] and "no_model" not in slot
@@ -409,16 +386,13 @@ def test_a_winner_goes_live_only_below_the_constant_baseline_else_the_slot_keeps
 
 def test_a_slot_does_not_keep_a_model_of_another_feature_spec(store, tmp_path, monkeypatch):
     # 11-08: after the switch to online-v3.1 the retrain left 10m_up and 15m_up on their online-v3.0 models (the run's
-    # winners were below the baseline), which the registry called live and Rust B refuses. The run was trained on the
+    # winners did not go live), which the registry called live and Rust B refuses. The run was trained on the
     # FeatureSpec B computes now, so a kept model of another spec can never be served: the slot has none, with why.
-    from service.analysis.online_training import trainer as trainer_module
-
-    real_baseline = trainer_module._baseline
     _root, directory, _dataset, exporter = store
     registry = OnlineModelRegistry(tmp_path / "reg", spec_provider=lambda: exporter.spec()["schema_digest"])
     train = lambda: OnlineModelTrainer(registry).train(directory, horizons_minutes=[3], directions=["up"])["slots"]["3m_up"]  # noqa: E731
 
-    monkeypatch.setattr(trainer_module, "_baseline", lambda y, w: {**real_baseline(y, w), "beaten": True})
+    monkeypatch.setattr(promotion, "decide", _decided(None))
     live = train()
     assert registry.champions()["3m_up"]["model_id"] == live["model_id"]
     # The live model was trained under an earlier FeatureSpec.
@@ -429,9 +403,9 @@ def test_a_slot_does_not_keep_a_model_of_another_feature_spec(store, tmp_path, m
     manifest["feature_spec"] = {**manifest["feature_spec"], "schema_digest": old_digest, "feature_version": "online-old"}
     manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
 
-    monkeypatch.setattr(trainer_module, "_baseline", real_baseline)
+    monkeypatch.setattr(promotion, "decide", _decided(promotion.BELOW_BASELINE))
     held = train()
-    assert not held["promoted"] and held["promotion"]["reason"] == trainer_module.BELOW_BASELINE
+    assert not held["promoted"] and held["promotion"]["reason"] == promotion.BELOW_BASELINE
     assert held["promotion"]["champion"] == live["model_id"]
     assert held["promotion"]["retired"]["model_id"] == live["model_id"]
     assert held["promotion"]["retired"]["feature_spec"] == old_digest
@@ -461,7 +435,7 @@ def test_a_champions_entry_without_a_model_needs_the_decision_that_took_it_down(
             registry.champions()
 
 
-def test_a_run_s_slots_go_live_together_or_not_at_all(store, tmp_path, monkeypatch, beatable_baseline):
+def test_a_run_s_slots_go_live_together_or_not_at_all(store, tmp_path, monkeypatch, goes_live):
     # champions.json was rewritten slot by slot as each trained and promotions.jsonl appended after: a run that stopped
     # midway left some slots live, and a failure between the two writes left a champion with no promotion record.
     from service.analysis.online_training import registry as registry_module
@@ -563,8 +537,9 @@ def test_a_lightgbm_split_between_two_float32_values_exports_the_same_decision(m
     # few training rows per slot, eliminating the candidate).
     low, high = 1 + 2.0 ** -23, 1 + 2.0 ** -22
     assert float(np.float32((low + high) / 2)) == high
-    x = np.array([[low]] * 300 + [[high]] * 300, dtype=np.float32)
-    y = np.array([0] * 270 + [1] * 30 + [1] * 270 + [0] * 30)
+    # A leaf holds at least models.LIGHTGBM's min_child_samples rows.
+    x = np.array([[low]] * 1500 + [[high]] * 1500, dtype=np.float32)
+    y = np.array([0] * 1350 + [1] * 150 + [1] * 1350 + [0] * 150)
 
     fitted = models.fit("lightgbm", x, y)
     check = models.export_check(models.to_onnx("lightgbm", fitted, 1), fitted, x)
@@ -576,7 +551,7 @@ def test_a_lightgbm_split_between_two_float32_values_exports_the_same_decision(m
     monkeypatch.setattr(models, "float32_thresholds", lambda text: text)
     raw = models.fit("lightgbm", x, y)
     raw_check = models.export_check(models.to_onnx("lightgbm", raw, 1), raw, x)
-    assert not raw_check["ok"] and raw_check["rows_over"] == 300
+    assert not raw_check["ok"] and raw_check["rows_over"] == 1500
     np.testing.assert_allclose(fitted.predict_proba(x.astype(np.float64)), raw.predict_proba(x.astype(np.float64)),
                                rtol=0, atol=0)
 
@@ -640,8 +615,8 @@ def test_dates_are_exported_at_the_same_time_and_read_in_order(store, tmp_path, 
         def spec(self):
             return exporter.spec()
 
-        def context_fingerprint(self, date):
-            return exporter.context_fingerprint(date)
+        def context_fingerprint(self, date, codes):
+            return exporter.context_fingerprint(date, codes)
 
         def export(self, **kwargs):
             with lock:
@@ -668,9 +643,8 @@ def test_dates_are_exported_at_the_same_time_and_read_in_order(store, tmp_path, 
     one = OnlineDatasetBuilder(root / "hist", tmp_path / "one", exporter).build(DATES, horizons_minutes=[3])
     assert parallel["dataset_id"] == one["dataset_id"] and parallel["samples"] == one["samples"]
     assert parallel["label_stats"] == one["label_stats"] and parallel["label_states"] == one["label_states"]
-    a = pd.read_parquet(tmp_path / "parallel" / parallel["dataset_id"] / "samples.parquet")
-    b = pd.read_parquet(tmp_path / "one" / one["dataset_id"] / "samples.parquet")
-    pd.testing.assert_frame_equal(a, b)
+    pd.testing.assert_frame_equal(load_dataset(tmp_path / "parallel" / parallel["dataset_id"])[0],
+                                  load_dataset(tmp_path / "one" / one["dataset_id"])[0])
 
 
 def test_a_failed_export_stops_the_build_and_the_dates_not_started(store, tmp_path, monkeypatch):
@@ -685,8 +659,8 @@ def test_a_failed_export_stops_the_build_and_the_dates_not_started(store, tmp_pa
         def spec(self):
             return exporter.spec()
 
-        def context_fingerprint(self, date):
-            return exporter.context_fingerprint(date)
+        def context_fingerprint(self, date, codes):
+            return exporter.context_fingerprint(date, codes)
 
         def export(self, **kwargs):
             started.append(kwargs["date"])
@@ -705,8 +679,7 @@ def test_the_job_describes_the_promotion_rule_the_trainer_applies():
     from service.analysis.online_training import job, trainer
 
     assert "PROMOTION_RULE" in job.__doc__ and "not worse" not in job.__doc__
-    assert trainer.PROMOTION_RULE == ("a run's winner goes live when its validation log loss is below the constant "
-                                      "baseline's, else the slot keeps its model")
+    assert trainer.PROMOTION_RULE == promotion.RULE and "last 5 complete dates" in promotion.RULE
 
 
 def test_the_builder_and_trainer_report_each_step_they_are_on(store, tmp_path):
@@ -718,24 +691,27 @@ def test_the_builder_and_trainer_report_each_step_they_are_on(store, tmp_path):
     OnlineDatasetBuilder(root / "hist", tmp_path / "datasets", exporter).build(DATES, progress=record)
     assert list(dict.fromkeys(step for step, _ in calls)) == [f"features {d}" for d in DATES] + ["dataset"]
     assert [detail for _, detail in calls if detail and "reused" in detail] == [{"reused": False}] * len(DATES)
-    # Each exported date reports B's four phases (as they come while it is the date being read; one exported before its
-    # turn shows them all at once when it comes), then its shard read into the dataset (load), every phase ending at
-    # done = total; the samples B wrote are the ones loaded.
+    # Each exported date reports B's four phases (as they come while it is the date being waited for; one exported before
+    # its turn shows them all at once when it comes), every phase ending at done = total.
     for date in DATES:
         updates = [detail["export"] for step, detail in calls if step == f"features {date}" and detail and "export" in detail]
-        assert updates[-1]["phase"] == "load"
+        assert updates[-1]["phase"] == "write"
         last = updates[-1]["phases"]
-        assert list(last) == ["verify", "replay", "labels", "write", "load"]
+        assert list(last) == ["verify", "replay", "labels", "write"]
         assert all(p["done"] == p["total"] and isinstance(p["elapsed_ms"], int) for p in last.values()), last
-        assert last["replay"]["total"] > last["write"]["total"] == last["load"]["total"] > 0
+        assert last["replay"]["total"] > last["write"]["total"] > 0
     calls.clear()
     registry = OnlineModelRegistry(tmp_path / "reg", spec_provider=lambda: exporter.spec()["schema_digest"])
     OnlineModelTrainer(registry).train(directory, horizons_minutes=[3], directions=["up"], progress=record)
     steps = list(dict.fromkeys(step for step, _ in calls))
     assert steps[:2] == ["split", "train 3m_up"]
-    assert steps[2:-1] == [f"train 3m_up {kind}" for kind in CANDIDATES]
+    assert steps[2:-1] == [f"train 3m_up {kind}" for kind in (*CANDIDATES, "volatility")]
     assert steps[-1] == "promote", "every slot goes live in one step after the last one trained"
-    assert {"kind": "by_date"} in [detail for _, detail in calls]
+    assert {"kind": "by_date", "every_minutes": {}, "dates": {"train": [DATES[0], DATES[0], 1], "validation": [DATES[1], DATES[1], 1],
+                                                              "test": [DATES[2], DATES[2], 1]}} in [detail for _, detail in calls]
+    # How far a fit is: what Health reads as the job's heartbeat (a long fit is not a hung one).
+    fits = {step.split()[-1]: detail["fit"] for step, detail in calls if detail and "fit" in detail}
+    assert fits["lightgbm"][0] == fits["lightgbm"][1] and fits["logistic"][1] > fits["logistic"][0] > 1
 
 
 def test_the_job_status_keeps_every_step_with_its_times(tmp_path, monkeypatch):
@@ -757,6 +733,7 @@ def test_the_job_status_keeps_every_step_with_its_times(tmp_path, monkeypatch):
 def test_a_date_s_progress_is_merged_into_its_log_entry_without_replacing_what_was_known(tmp_path, monkeypatch):
     from service.analysis.online_training import job
 
+    monkeypatch.setattr(job, "PROGRESS_WRITE_SECONDS", 0.0)
     monkeypatch.setattr(job, "training_root", lambda: tmp_path)
     run = job.Job(mode="manual", job_id="t")
     run._progress("features 2026-10-27", 0, 1)

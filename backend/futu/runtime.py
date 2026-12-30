@@ -30,6 +30,13 @@ class FutuRuntime:
         self._stop_result: dict[str, Any] | None = None
         self._lifecycle = "stopped"
         self._last_error = None
+        # Called once when the delivery to Market Runtime broke for good (an ingest shard ended): the owner ends the process.
+        self.on_ingest_failed: Callable[[str], None] | None = None
+
+    def _ingest_failed(self, reason: str) -> None:
+        self._last_error = reason
+        if self.on_ingest_failed is not None:
+            self.on_ingest_failed(reason)
 
     @property
     def service(self) -> FutuMarketService:
@@ -60,7 +67,7 @@ class FutuRuntime:
                 if self._service is None:
                     if self._service_factory is None:
                         from service.market.futu.service import FutuMarketService
-                        self._service = FutuMarketService()
+                        self._service = FutuMarketService(on_ingest_failed=self._ingest_failed)
                     else:
                         self._service = self._service_factory()
                 self.service.start()

@@ -19,7 +19,7 @@ async function scenario(base) {
   const { historyState, installHistoryPageHooks } = await import(`${base}js/features/history/history_state.js`);
   const { buildReplayTradeDetailsViewModel } = await import(`${base}js/features/history/replay_view_models.js`);
   const pair = (id, date, code, name, direction, buy, sell, profit) => ({ id, realized_date: date, code, name, direction, qty: 1000, buy_price: buy, sell_price: sell,
-    buy_amount: buy * 1000, sell_amount: sell * 1000, buy_fee: 100, sell_fee: 100, tax: 150, profit, roi: profit / (buy * 1000), buy_ref: "10:12", sell_ref: "10:38", entry_ref: "10:12", exit_ref: "10:38" });
+    buy_amount: buy * 1000, sell_amount: sell * 1000, buy_fee: 100, sell_fee: 100, tax: 150, profit, roi: profit / (buy * 1000), buy_ref: "10:12", sell_ref: "10:38", entry: { buy: direction !== "空", day: date, time: "10:12", price: direction === "空" ? sell : buy }, exit: { buy: direction === "空", day: date, time: "10:38", price: direction === "空" ? buy : sell } });
   let component = null;
   const draw = () => component.update(buildReplayTradeDetailsViewModel());
   installHistoryPageHooks({ invalidateReplayComponents: draw, rerenderHistoryCurrentChart() {}, updateHistoryTimeLabel() {}, updatePlayButton() {}, setHistoryChartLoading() {} });
@@ -53,12 +53,21 @@ async function scenario(base) {
   same([...heads.cells].map((c) => c.textContent.trim()), ["股名", "股數", "買價", "賣價", "損益"], "the titles");
   for (let i = 1; i < 5; i += 1) if (Math.abs(textBox(heads.cells[i]) - textBox(rows()[0].cells[i])) > 1.5) fail(`title ${i} is not over its figures`);
 
+  // A price with its two decimals is whole in a pane this narrow, of a stock over 10,000 too.
+  const whole = () => rows().flatMap((row) => [...row.cells]).filter((cell) => cell.scrollWidth > cell.clientWidth).map((cell) => cell.textContent);
+  same(whole(), [], "no figure is cut");
+  const [tsmc] = historyState.tradeDetails.rows, struck = { ...tsmc };
+  Object.assign(tsmc, { buy_price: 10720, sell_price: 10830 }); draw();
+  same([rows()[0].cells[2].textContent, whole()], ["10,720.00", []], "nor one of five digits");
+  Object.assign(tsmc, struck); draw();
+
   // Narrowing.
   const input = host.querySelector('[data-role="trade-query"]');
   const type = async (text) => { input.value = text; input.dispatchEvent(new Event("input", { bubbles: true })); await settle(); };
   await type("23"); same(names(), ["台積電", "聯電"], "a code's start");
   host.querySelector('[data-trade-scope="today"]').click(); await settle();
   same(names(), ["台積電"], "今日 is the replayed day, the typed text still narrowing");
+  same([...host.querySelectorAll('[data-trade-scope][aria-pressed="true"]')].map((b) => b.dataset.tradeScope), ["today"], "今日 is the pressed one");
   await type("富"); if (!host.textContent.includes("沒有符合的交易")) fail("nothing matches");
   await type("");
   host.querySelector('[data-role="trade-date-button"]').click(); await settle();
@@ -72,7 +81,8 @@ async function scenario(base) {
   // A row opens and replays its trade; closing replays nothing.
   rows()[0].cells[0].click(); await settle(600);
   same([...host.querySelectorAll("tr[data-detail-key=\"t:1\"] .ledger-pair tr")].map((r) => [...r.cells].map((c) => c.textContent)),
-    [["", "買入", "賣出"], ["時間", "10:12", "10:38"], ["單價", "1,072", "1,083"], ["價金", "1,072,100", "1,082,750"], ["報酬率", "0.59%"]], "what a row opens to");
+    [["", "買入", "賣出"], ["時間", "10:12", "10:38"], ["單價", "1,072.00", "1,083.00"], ["價金", "1,072,100", "1,082,750"], ["報酬率", "0.59%"]], "what a row opens to");
+  same(getComputedStyle(rows()[0].cells[0]).backgroundColor, "rgb(18, 53, 87)", "the opened row's colour, --row-expanded-bg on every table");
   same(replayed, [1], "opening replays");
   rows()[0].cells[0].click(); await settle(600);
   if (host.querySelector("tr[data-detail-key]")) fail("closed again");

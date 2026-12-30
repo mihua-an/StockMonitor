@@ -277,11 +277,26 @@ tr.row-wash > td {
   border-radius: 10px;
   padding: 10px 12px;
   min-width: 0;
+  /* What the browser draws in a field (a date's calendar icon, a number's arrows, a list's menu) is light on it. */
+  color-scheme: dark;
 }
 
 .search:focus {
   outline: none;
+}
+
+.search:not(.is-compact):focus {
   border-color: var(--blue-600);
+}
+
+/* A field in a line of controls (帳務中心's filters): as tall as the switches beside it, its focus the ring alone. */
+.search.is-compact {
+  height: 32px;
+  padding: 0 10px;
+  border-radius: 8px;
+  color: var(--slate-100);
+  font: inherit;
+  font-size: 13px;
 }
 
 /* Keyboard focus (last on purpose): a control reached by keyboard always shows where focus is, whatever its own
@@ -294,9 +309,4 @@ tr.row-wash > td {
 
 :where(tbody > tr.active, tbody > tr.selected) {
   background: var(--row-active-bg);
-}
-
-/* Not shown, its space kept (a control that does not apply to the current view). */
-.is-invisible {
-  visibility: hidden;
 }

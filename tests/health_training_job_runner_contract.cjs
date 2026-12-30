@@ -29,7 +29,7 @@ function fakeChild(pid) {
   const dataRoot = path.join(projectRoot, "data");
   fs.mkdirSync(path.join(projectRoot, "config"), { recursive: true });
   fs.writeFileSync(path.join(projectRoot, "config", "model_training.json"), JSON.stringify({
-    schema: "model-training-v1", auto: { retry_minutes: 30, quiet: { from: "09:00", to: "13:30" } },
+    schema: "model-training-v1", stall_minutes: 15, auto: { retry_minutes: 30, max_failures: 3, quiet: { from: "09:00", to: "13:30" } },
   }));
   let clock = new Date("2026-10-05T06:30:00Z"); // 14:30 Asia/Taipei
   let idle = true;
@@ -44,26 +44,42 @@ function fakeChild(pid) {
       sessions: { "FUT:NIGHT": { trading_date: "2026-10-01", status: "materialized", settled_at: "2026-10-02T05:10:00+08:00" },
         "STK:DAY": { trading_date: date, status, settled_at: clock.toISOString() } } }));
   };
-  // What the job records: an attempt when it starts (the next one due 30 min later); when it ends DONE, WAITING with
-  // that due time (FAILED), or WAITING with none (NOT_READY: the next settled notice starts the next one).
+  const statusFile = path.join(dataRoot, "model", "online_training", "status.json");
+  const status = (value) => { fs.mkdirSync(path.dirname(statusFile), { recursive: true }); fs.writeFileSync(statusFile, JSON.stringify(value)); };
+  // What the job records: an attempt when it starts; when it ends DONE, WAITING due 30 min after that end (FAILED), or
+  // WAITING with none (NOT_READY: the next settled notice starts the next one). `--record-end` does it for a job that
+  // could not.
+  const recorded = [];
+  const recordEnd = (args, child) => {
+    const [state, jobId] = [args[args.indexOf("--record-end") + 1], args[args.indexOf("--job-id") + 1]];
+    recorded.push({ state, jobId, reason: args[args.indexOf("--reason") + 1], child, write: () => {
+      const entry = JSON.parse(fs.readFileSync(ledgerFile, "utf8"));
+      if (entry.state === "RUNNING") ledger({ ...entry, state: "WAITING", finished_at: clock.toISOString(), last_result: { state },
+        next_due_at: new Date(clock.getTime() + (state === "INTERRUPTED" ? 0 : 30 * 60000)).toISOString() });
+      status({ job_id: jobId, state, finished_at: clock.toISOString() });
+      child.exitCode = 0;
+      child.emit("exit", 0);
+    } });
+  };
   const jobLedger = (args, child) => {
     if (!args.includes("auto")) return;
     const date = args[args.indexOf("--trading-date") + 1];
     const attempts = (fs.existsSync(ledgerFile) ? JSON.parse(fs.readFileSync(ledgerFile, "utf8")).attempts : 0) + 1;
-    const nextDue = new Date(clock.getTime() + 30 * 60000).toISOString();
-    ledger({ trading_date: date, attempts, state: "RUNNING", next_due_at: nextDue });
+    ledger({ trading_date: date, attempts, state: "RUNNING", job_id: args[args.indexOf("--job-id") + 1], next_due_at: null });
     const finish = child.finish;
     child.finish = (result, code) => {
       const done = result.state === "SUCCEEDED" || String(result.state).startsWith("SKIPPED");
       ledger({ trading_date: date, attempts, state: done ? "DONE" : "WAITING", finished_at: clock.toISOString(),
-        next_due_at: result.state === "NOT_READY" ? null : nextDue });
+        next_due_at: result.state === "NOT_READY" ? null : new Date(clock.getTime() + 30 * 60000).toISOString() });
       finish(result, code);
     };
   };
   const runner = createTrainingJobRunner({ platform: "linux",
     projectRoot, dataRoot, pythonExecutable: "python.exe", analysisRuntimeBinary: () => "B.exe", securityMaster: "master.csv", logDir: path.join(projectRoot, "logs"),
     fs, path, now: () => clock, materializerIdle: () => idle, logger: { warn() {} }, env: () => ({}), createdMsAsync: async (pid) => 1000 + pid, processAlive: () => false, settledFile,
-    spawnImpl: (file, args, options) => { const child = fakeChild(100 + spawned.length); jobLedger(args, child); spawned.push({ file, args, options, child }); return child; },
+    spawnImpl: (file, args, options) => { const child = fakeChild(100 + spawned.length);
+      if (args.includes("--record-end")) { recordEnd(args, child); return child; }
+      jobLedger(args, child); spawned.push({ file, args, options, child }); return child; },
   });
 
   assert.deepStrictEqual(taipeiClock(new Date("2026-10-05T06:31:00Z")), { date: "2026-10-05", hhmm: "14:31" });
@@ -104,7 +120,7 @@ function fakeChild(pid) {
   runner.tick();
   assert.strictEqual(spawned.length, 2, "settled again: the next attempt");
 
-  // FAILED: retried retry_minutes later, not before.
+  // FAILED: retried retry_minutes after it ended, not before.
   spawned[1].child.finish({ ok: false, state: "FAILED" });
   clock = new Date("2026-10-05T08:20:00Z");
   runner.tick();
@@ -129,16 +145,64 @@ function fakeChild(pid) {
   runner.tick();
   assert.strictEqual(spawned.length, 4, "after the session it starts");
 
-  // An attempt that died without recording its end is still followed by one once the ledger says it is due.
-  ledger({ trading_date: "2026-10-06", attempts: 1, state: "RUNNING", next_due_at: "2026-10-06T07:00:00.000Z" });
-  spawned[3].child.exitCode = 0; spawned[3].child.emit("exit", 0);
-  clock = new Date("2026-10-06T06:50:00Z");
+  // It is never ended for how long it takes: hours of moving progress, one poll after another, are a running job.
+  const jobId = spawned[3].args[spawned[3].args.indexOf("--job-id") + 1];
+  const pass = (seconds, beat) => { clock = new Date(clock.getTime() + seconds * 1000); if (beat) status({ job_id: jobId, state: "RUNNING", updated_at: clock.toISOString() }); runner.tick(); };
+  for (let i = 0; i < 3 * 360; i += 1) pass(10, i % 60 === 0);           // three hours, a step every ten minutes
+  assert.strictEqual(spawned[3].child.exitCode, null, "progress moved: the job runs on");
+  // The machine slept for hours: that is not the job standing still.
+  pass(6 * 3600, false);
+  assert.strictEqual(spawned[3].child.exitCode, null, "time in which this runner did not run is not counted");
+  // Its progress stands still for the bound: ended, and nothing starts until the job module recorded that end.
+  for (let i = 0; i < 100 && spawned[3].child.exitCode === null; i += 1) { pass(10, false); await new Promise((resolve) => setImmediate(resolve)); }
+  assert.notStrictEqual(spawned[3].child.exitCode, null, "no progress for 15 minutes: ended");
+  assert.strictEqual(runner.probe().last_result.state, "TIMED_OUT");
+  assert.strictEqual(runner.probe().schedule.state, "RUNNING", "the ended job could not write its end");
   runner.tick();
-  assert.strictEqual(spawned.length, 4, "not due yet");
-  clock = new Date("2026-10-06T07:01:00Z");
+  runner.tick();
+  assert.deepStrictEqual(recorded.map((r) => [r.state, r.jobId, r.reason]), [["TIMED_OUT", jobId, "no progress for 15 minutes"]], "asked once");
+  assert.strictEqual(spawned.length, 4, "nothing starts before it is recorded");
+  recorded[0].write();
+  const ended = clock.getTime();
+  clock = new Date(ended + 29 * 60000);
+  runner.tick();
+  assert.strictEqual(spawned.length, 4, "retried retry_minutes after the end, not at once");
+  clock = new Date(ended + 31 * 60000);
   runner.tick();
   assert.strictEqual(spawned.length, 5, "due: the next attempt starts");
-  spawned[4].child.finish({ ok: true, state: "SUCCEEDED" });
+
+  // Stopped with the App (or crashed): what stands as RUNNING is recorded as interrupted before anything starts. A
+  // recording that fails is reported and tried again a minute later, and nothing starts meanwhile.
+  const lost = spawned[4].args[spawned[4].args.indexOf("--job-id") + 1];
+  spawned[4].child.finish = null;
+  const later = createTrainingJobRunner({ platform: "linux",
+    projectRoot, dataRoot, pythonExecutable: "python.exe", analysisRuntimeBinary: () => "B.exe", securityMaster: "master.csv", logDir: path.join(projectRoot, "logs"),
+    fs, path, now: () => clock, logger: { warn() {} }, env: () => ({}), createdMsAsync: async (pid) => 1000 + pid, processAlive: () => false, settledFile,
+    spawnImpl: (file, args, options) => { const child = fakeChild(400); if (args.includes("--record-end")) recordEnd(args, child); else spawned.push({ file, args, options, child }); return child; },
+  });
+  const quiet = console.error;
+  const recordErrors = [];
+  console.error = (...args) => recordErrors.push(args.join(" "));
+  later.tick();
+  assert.deepStrictEqual([recorded.at(-1).state, recorded.at(-1).jobId], ["INTERRUPTED", lost]);
+  recorded.at(-1).child.emit("exit", 1);
+  later.tick();
+  assert.deepStrictEqual([recorded.length, spawned.length], [2, 5], "not at once again, and nothing started");
+  assert.ok(recordErrors.length === 1 && recordErrors[0].includes(lost), recordErrors.join(" | "));
+  console.error = quiet;
+  clock = new Date(clock.getTime() + 61000);
+  later.tick();
+  assert.strictEqual(recorded.length, 3);
+  recorded.at(-1).write();
+  assert.strictEqual(spawned.length, 6, "an interrupted attempt goes on at once");
+  spawned.pop();
+
+  // Too many failures for the date: the ledger says so and nothing starts by itself.
+  spawned[4].child.exitCode = 0; spawned[4].child.emit("exit", 0);
+  ledger({ trading_date: "2026-10-06", attempts: 3, failures: 3, state: "GAVE_UP", next_due_at: null, finished_at: "2026-10-06T00:00:00.000Z" });
+  clock = new Date(clock.getTime() + 3600000);
+  runner.tick();
+  assert.strictEqual(spawned.length, 5, "GAVE_UP: only 重新訓練 or the next date starts one");
 
   // A damaged ledger stops auto starts (never read as "nothing attempted yet") and is reported once.
   fs.writeFileSync(ledgerFile, "{\"trading_date\": \"2026-10-07\", \"att");
@@ -185,6 +249,23 @@ function fakeChild(pid) {
   await new Promise((resolve) => setImmediate(resolve));
   assert.strictEqual(silent.probe().last_result.state, "FAILED");
   assert.ok(!fs.existsSync(path.join(requests, "manual-2.json")), "a job that ended before taking its request: removed here");
+
+  // Its log cannot be written (here: a folder stands in its place): counted by the sink, never an error nobody takes,
+  // which would end Health and Market Runtime with it.
+  const noLogs = path.join(projectRoot, "no-logs");
+  fs.mkdirSync(path.join(noLogs, "training_job.log"), { recursive: true });
+  let unloggedChild = null;
+  const unlogged = createTrainingJobRunner({ platform: "linux",
+    projectRoot, dataRoot, pythonExecutable: "python.exe", analysisRuntimeBinary: () => "B.exe", securityMaster: "master.csv", logDir: noLogs,
+    fs, path, now: () => clock, logger: { warn() {} }, env: () => ({}), createdMsAsync: async (pid) => 1000 + pid, processAlive: () => false,
+    spawnImpl: () => { unloggedChild = fakeChild(250); return unloggedChild; },
+  });
+  fs.writeFileSync(path.join(requests, "manual-3.json"), "{}");
+  unlogged.tick();
+  unloggedChild.stderr.emit("data", Buffer.from("a line\n"));
+  await new Promise((resolve) => setTimeout(resolve, 100));
+  unloggedChild.finish({ ok: true, state: "SUCCEEDED" });
+  assert.strictEqual(unlogged.probe().last_result.state, "SUCCEEDED", "the job itself is not touched by it");
 
   // A request starts its job when the file appears, not on the next poll (an hour here).
   const watchedSpawns = [];

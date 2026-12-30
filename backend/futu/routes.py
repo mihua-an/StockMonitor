@@ -11,6 +11,18 @@ from typing import Any, Callable
 from fastapi import APIRouter
 
 from service.market.futu.api_contracts import WatchlistRequest
+from service.market.futu.history_download import MARKETS as KBAR_MARKETS
+from service.market.history.technical_history import valid_code
+from service.market.shared.session_identity_contract import iso_trading_date
+from service.platform.http.errors import ValidationError
+
+
+def kbar_code(value: Any) -> str:
+    """The product of a K-bar download: one of the markets OpenD is asked for, named as its store file."""
+    code = str(value or "").strip().upper()
+    if not valid_code(code) or code.split(".", 1)[0] not in KBAR_MARKETS:
+        raise ValidationError("invalid code")
+    return code
 
 
 @dataclass(frozen=True)
@@ -31,6 +43,20 @@ def create_futu_router(deps: FutuRouteDependencies) -> APIRouter:
     @router.get("/v1/futu/subscription-quota")
     def subscription_quota():
         return deps.runtime.service.subscription_quota()
+
+    # 個股走勢's K 棒 periods scrolled to the oldest local bar: earlier bars from OpenD into the K-bar store.
+    @router.post("/v1/futu/kbars/older")
+    def request_older_kbars(payload: dict[str, Any]):
+        code = kbar_code(payload.get("code"))
+        try:
+            before = iso_trading_date(payload.get("before") or "")
+        except ValueError:
+            raise ValidationError("invalid date")
+        return deps.runtime.service.kbar_downloads.request(code, before)
+
+    @router.get("/v1/futu/kbars/older")
+    def older_kbars_status(code: str):
+        return deps.runtime.service.kbar_downloads.status(kbar_code(code))
 
     @router.get("/v1/futu/watchlist")
     def watchlist():

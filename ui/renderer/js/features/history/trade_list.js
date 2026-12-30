@@ -11,9 +11,9 @@ const FRESH_MS = 10000;
 let tradeRequestSerial = 0;
 
 /** Reads the pairs unless the ones shown are fresh. The newest read owns the state; an earlier one's answer is dropped. */
-export async function loadHistoryTrades({ force = false } = {}) {
+export async function loadHistoryTrades() {
   const state = historyState.tradeDetails;
-  if (!force && (state.loading || (state.loadedAt && Date.now() - state.loadedAt <= FRESH_MS))) return;
+  if (state.loading || (state.loadedAt && Date.now() - state.loadedAt <= FRESH_MS)) return;
   const request = (tradeRequestSerial += 1);
   state.loading = true;
   historyHooks.invalidateReplayComponents("tradeDetails");

@@ -34,13 +34,13 @@ def test_deferred_status_answers_during_a_build_and_waiters_get_its_outcome():
     assert entered.wait(5)
     second = _in_background(lambda: results.append(deferred.resolve()))
     started = time.monotonic()
-    assert deferred.status()["state"] == "BUILDING"
+    assert deferred.build_state()["state"] == "BUILDING"
     assert deferred.built() is None
-    assert time.monotonic() - started < 0.5, "status() did not wait for the factory"
+    assert time.monotonic() - started < 0.5, "build_state() did not wait for the factory"
     release.set()
     first.join(5), second.join(5)
     assert results == ["built", "built"] and len(builds) == 1, "built once; the waiter got the same value"
-    assert deferred.status()["state"] == "READY"
+    assert deferred.build_state()["state"] == "READY"
 
 
 def test_components_lists_answer_during_a_build():

@@ -347,12 +347,6 @@ pub fn clock_minute(text: &str) -> Option<i32> {
     ((0..24).contains(&h) && (0..60).contains(&m)).then_some(h * 60 + m)
 }
 
-/// The wall-clock "HH:MM" of a session minute. A futures night counts on past its opening day's midnight (01:38 the
-/// next morning is minute 1538), so the clock wraps at 24 hours: "01:38", never "25:38".
-pub fn clock_text(minute: i32) -> String {
-    format!("{:02}:{:02}", minute.rem_euclid(1440) / 60, minute.rem_euclid(60))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -426,7 +420,6 @@ mod tests {
         touch(&futu);
         assert_eq!(store.for_date("futu", "2026-10-09").day().map(|d| d.date.clone()).as_deref(), Some("2026-10-08"));
         assert_eq!(clock_minute("09:05"), Some(545));
-        assert_eq!(clock_text(545), "09:05");
         let _ = std::fs::remove_dir_all(&root);
     }
 

@@ -112,7 +112,8 @@ fn an_unlisted_stocks_pages_hold_its_prints_and_a_late_filled_print_in_exchange_
     let stored = ingest(&mut p, trade("shioaji", "STK", "2330", "DAY", 1, 1_000_000))["durable_sequence"].as_u64().unwrap();
     await_synced(&mut p, stored);
     let frozen_at = page(&daemon, request.clone())["snapshot_watermark"].as_u64().unwrap();
-    assert_eq!(frozen_at, stored, "the committed sequence");
+    // The market clock stores its minutes in the same sequence: one may have been committed since.
+    assert!(frozen_at >= stored, "the committed sequence: {frozen_at} after {stored}");
     let stored = ingest(&mut p, trade("shioaji", "STK", "2330", "DAY", 2, 1_000_100))["durable_sequence"].as_u64().unwrap();
     await_synced(&mut p, stored);
     assert_eq!(ingest(&mut f, trade("futu", "US", "US.TSLA", "FULL", 14, 1_500_014))["storage"], "live_only");

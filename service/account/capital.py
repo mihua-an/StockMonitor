@@ -14,7 +14,8 @@ the actual ledger records trades that already happened, so it only reports them.
 Taiwan lot rules (paper ledger): an order is 整股 (whole lots of 1,000 shares) or 零股 (1-999 shares). 零股 cannot
 be day-traded: shares bought as 零股 cannot be sold the same day, and a 零股 sell can only sell shares held from
 before that day. 整股 can be day-traded both ways (buy then sell, or sell first in whole lots). 每日交易額度 counts
-the day's buys and its sell-first (short) part, in 價金; a buy that covers a short takes none.
+the day's buys and its sell-first (short) part, in 價金; a trade that only closes what is open (selling what is held,
+buying back a short) takes none.
 """
 from __future__ import annotations
 
@@ -215,59 +216,64 @@ def simulate(trades: Iterable[CapitalTrade]) -> dict[str, _Outcome]:
     """One walk over every trade in time order, one inventory per (market, code): each trade's sell-first part and,
     for 台股, whether the lot rules allow it. The daily limit and the save-time checks both read this one result.
 
-    台股: the day opens with what earlier days left. A 零股 sell may only sell from that opening stock (less what the
-    day already sold); a 整股 sell may also sell the day's 整股 buys, and what it sells beyond that is sell-first, in
-    whole lots. A 整股 buy first buys back what is short (its cover part, never sellable again that day); the day's
-    零股 buys are never sellable that day and never cover a sell-first position. 美股: no lot rules; a sell beyond the
-    position held is sell-first and a buy first covers it."""
+    台股: a day has three amounts: `held` (left of what earlier days left), `bought` (left of the day's 整股 buys) and
+    `short` (sold first and not bought back). A 零股 sell may only sell `held`; a 整股 sell takes `bought` first (the day
+    trade the ledger pairs it as), then `held`, and what it sells beyond both is sell-first, in whole lots, and adds to
+    `short` only. A 整股 buy first buys back `short` (its cover part), and the rest of it is sellable; the day's 零股 buys
+    are never sellable that day and never cover a sell-first position. 美股: no lot rules; a sell beyond the position
+    held is sell-first and a buy first covers it."""
     outcomes: dict[str, _Outcome] = {}
     state: dict[tuple[str, str], dict[str, Any]] = {}
     for trade in sorted(trades, key=_order_key):
         key = (trade.market, trade.code)
-        book = state.setdefault(key, {"net": ZERO, "day": "", "open": ZERO, "whole_bought": ZERO, "sold": ZERO})
+        book = state.setdefault(key, {"net": ZERO, "day": "", "held": ZERO, "bought": ZERO, "short": ZERO})
         if book["day"] != trade.trade_date:
-            book.update(day=trade.trade_date, open=max(ZERO, book["net"]), whole_bought=ZERO, sold=ZERO)
+            book.update(day=trade.trade_date, held=max(ZERO, book["net"]), bought=ZERO, short=max(ZERO, -book["net"]))
         outcome = outcomes[trade.trade_id] = _Outcome()
-        if trade.action == "買進" and not (trade.market == "台股" and trade.qty % LOT != 0):
-            outcome.cover_qty = min(trade.qty, max(ZERO, -book["net"]))
         if trade.market == "台股":
             odd = trade.qty % LOT != 0
             if odd and trade.qty >= LOT:
                 outcome.violation = f"台股一筆委託是整股（1,000 股的倍數）或零股（1~999 股），{_fmt(trade.qty)} 股要分成兩筆"
             elif trade.action == "買進":
                 if not odd:
-                    book["whole_bought"] += trade.qty - outcome.cover_qty
+                    outcome.cover_qty = min(trade.qty, book["short"])
+                    book["short"] -= outcome.cover_qty
+                    book["bought"] += trade.qty - outcome.cover_qty
             elif odd:
-                sellable = book["open"] - book["sold"]
-                if trade.qty > sellable:
+                if trade.qty > book["held"]:
                     outcome.violation = (f"零股不能當日沖銷：{trade.code} 在 {trade.trade_date} 之前持有可賣 "
-                                         f"{_fmt(max(ZERO, sellable))} 股，不能賣出 {_fmt(trade.qty)} 股")
+                                         f"{_fmt(book['held'])} 股，不能賣出 {_fmt(trade.qty)} 股")
+                book["held"] = max(ZERO, book["held"] - trade.qty)
             else:
-                sellable = max(ZERO, book["open"] + book["whole_bought"] - book["sold"])
+                sellable = book["held"] + book["bought"]
                 outcome.short_qty = max(ZERO, trade.qty - sellable)
                 if outcome.short_qty % LOT != 0:
                     outcome.violation = f"先賣後買只能以整股進行：{trade.code} 可賣 {_fmt(sellable)} 股"
-            if trade.action == "賣出":
-                book["sold"] += trade.qty
-        elif trade.action == "賣出":
+                day_part = min(trade.qty, book["bought"])
+                book["bought"] -= day_part
+                book["held"] -= trade.qty - outcome.short_qty - day_part
+                book["short"] += outcome.short_qty
+        elif trade.action == "買進":
+            outcome.cover_qty = min(trade.qty, max(ZERO, -book["net"]))
+        else:
             outcome.short_qty = max(ZERO, trade.qty - max(ZERO, book["net"]))
         book["net"] += trade.qty if trade.action == "買進" else -trade.qty
     return outcomes
 
 
+def limit_use(trade: CapitalTrade, outcome: _Outcome) -> Decimal:
+    """The 額度 one trade takes: a buy's 價金 less what bought back a short, a sell's sell-first part. 0: the trade only
+    closes what is open."""
+    if trade.qty <= 0:
+        return ZERO
+    counted = trade.qty - outcome.cover_qty if trade.action == "買進" else outcome.short_qty
+    return trade.gross * counted / trade.qty
+
+
 def used_limit(trades: list[CapitalTrade], market: str, day: str, outcomes: dict[str, _Outcome] | None = None) -> Decimal:
-    """The 額度 a day used: its buys' 價金 less what bought back a short (covering takes no 額度), and its
-    sells' sell-first part."""
+    """The 額度 a day's trades used (limit_use)."""
     outcomes = outcomes if outcomes is not None else simulate(trades)
-    used = ZERO
-    for trade in trades:
-        if trade.market != market or trade.trade_date != day or trade.qty <= 0:
-            continue
-        if trade.action == "買進":
-            used += trade.gross * (trade.qty - outcomes[trade.trade_id].cover_qty) / trade.qty
-        else:
-            used += trade.gross * outcomes[trade.trade_id].short_qty / trade.qty
-    return used
+    return sum((limit_use(trade, outcomes[trade.trade_id]) for trade in trades if trade.market == market and trade.trade_date == day), ZERO)
 
 
 def capital_view(legs: Iterable[dict[str, Any]], trades: list[CapitalTrade], settings: dict[str, dict[str, str]],

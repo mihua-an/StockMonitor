@@ -33,6 +33,8 @@ const PAGE = fs.readFileSync(path.join(__dirname, '..', 'ui', 'renderer', 'js', 
 assert.match(PAGE, /setWatchPages\(\[\], String\(error/);
 assert.match(PAGE, /loadError: watchPagesLoadError/);
 const LIST = fs.readFileSync(path.join(__dirname, '..', 'ui', 'renderer', 'js', 'features', 'realtime', 'product_list.js'), 'utf8');
-assert.match(LIST, /if \(host && loadError\) \{[\s\S]*?自訂商品頁讀取失敗/);
+assert.match(LIST, /pagesErrorText = \(loadError\) => `自訂商品頁讀取失敗：\$\{failureReason\(loadError\)\}`/);
+assert.match(LIST, /if \(host && loadError\) \{[\s\S]*?pagesErrorText\(loadError\)/);
+assert.match(LIST, /notice: loadError \? pagesErrorText\(loadError\)/, "the narrow menu says it too");
 assert.doesNotMatch(LIST, /notice\.title/, "the reason is not hidden in a hover title (user 10-20)");
 console.log('watch page store damaged csv contract ok');

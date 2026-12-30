@@ -181,7 +181,7 @@ function createHealthBootstrap({
       const ours = response.ok && payload?.ok === true && payload?.protocol === PROTOCOL && Number(payload?.pid) === Number(pid);
       if (ours && payload.instance_id) knownInstance = payload.instance_id;
       return { ours, stopping: ours && payload?.stopping === true, phase: ours ? payload.phase || null : null,
-        instance: ours ? payload.instance_id || null : null };
+        instance: ours ? payload.instance_id || null : null, progressAt: ours ? Number(payload.startup_progress_at) || 0 : 0 };
     } catch (_error) {
       // not an error: no answer (or no listener) is the probe's "not ours / not running" answer
       return { ours: false, stopping: false };
@@ -226,10 +226,16 @@ function createHealthBootstrap({
   async function waitForReady(target, timeoutMs = START_ALL_TIMEOUT_MS, intervalMs = 1000) {
     let deadline = Date.now() + timeoutMs;
     let last = { phase: null, instance: null };
+    let lastProgressAt = 0;
     while (Date.now() < deadline) {
       const state = await probe(1500, target?.pid);
       if (state.ours) last = state;
       if (state.ours && !state.stopping && state.phase === "moving_storage") deadline = Date.now() + timeoutMs;
+      // A start that reports progress (A's WAL replay) is still advancing: the budget restarts from each newer one.
+      if (state.ours && state.progressAt > lastProgressAt) {
+        lastProgressAt = state.progressAt;
+        deadline = Date.now() + timeoutMs;
+      }
       if (state.ours && !state.stopping && state.phase === "ready") return { ready: true, ...state };
       if (target && childExited(target)) break;
       await new Promise((resolve) => setTimeout(resolve, intervalMs));
@@ -355,7 +361,10 @@ function createHealthBootstrap({
     // Electron must not wait on Health to exit; the exit listener below still fires while Electron is alive.
     child.unref();
     const spawned = child;
-    spawned.once("error", (error) => logger.error?.(`[BOOTSTRAP] Health process error: ${error?.message || error}`));
+    spawned.once("error", (error) => {
+      spawned.spawnError = error;
+      logger.error?.(`[BOOTSTRAP] Health process error: ${error?.message || error}`);
+    });
     spawned.once("exit", (code, signal) => {
       if (shuttingDown || spawned !== child) return;
       if (code === PLANNED_RESTART_EXIT) {
@@ -439,7 +448,7 @@ function createHealthBootstrap({
                 generation: attempt?.generation ?? null } };
             recordAttachRetry();
           }
-          if (!attempt) throw new Error(`the running Health pid=${attachedPid} did not accept a start-all after ${START_ALL_TRIES} tries`);
+          if (!attempt) throw new Error(`the running Health pid=${attachedPid} did not accept a start-all after ${START_ALL_TRIES} tries: ${lastError}`);
           expectedAttempt = { instance: attempt.health_instance, generation: attempt.generation };
           return true;
         }
@@ -451,8 +460,13 @@ function createHealthBootstrap({
         }
         attachedPid = null;
       }
-      await spawnHealth();
-      if (!(await waitForHealthy(timeoutMs))) throw new Error("Health did not answer an authenticated health check within timeout");
+      const spawned = await spawnHealth();
+      if (!(await waitForHealthy(timeoutMs))) {
+        const why = spawned.spawnError ? `Health could not be started: ${spawned.spawnError.message || spawned.spawnError}`
+          : childExited(spawned) ? `Health exited with ${spawned.signalCode || `code ${spawned.exitCode}`} before it answered`
+            : `Health did not answer an authenticated health check within ${timeoutMs} ms`;
+        throw new Error(`${why} (see ${logPath})`);
+      }
       expectedAttempt = { instance: knownInstance, generation: 1 };
       return true;
     },
@@ -468,4 +482,4 @@ function createHealthBootstrap({
   };
 }
 
-module.exports = { createHealthBootstrap, resolveHealthMainPath, PLANNED_RESTART_EXIT };
+module.exports = { createHealthBootstrap, PLANNED_RESTART_EXIT };

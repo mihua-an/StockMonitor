@@ -4,6 +4,7 @@ const { spawn } = require("child_process");
 const pathModule = require("path");
 const { resolveVarPaths } = require("../../config/js/var_paths.js");
 const { writeJsonAtomic } = require("../../service/platform/js/atomic_files.js");
+const { errorReason } = require("./controller_client.js");
 const { createQuitWatchdog } = require("./windows_quit_watchdog.js");
 
 // A forced quit leaves a marker the next start collects into the remediation ledger: the process
@@ -503,7 +504,7 @@ class ShutdownController {
       result = await this.controllerClient.shutdown(shutdownScope, 60000);
       if (!result) throw new Error("empty response");
     } catch (error) {
-      result = { ok: false, error: String(error?.message || error) };
+      result = { ok: false, error: errorReason(error, 60000) };
       if (error?.name === "AbortError") {
         // Health's full shutdown is bounded well past 60 s (the Shioaji daemon alone may take 180 s) and keeps
         // going after this request gives up. That is not "unreachable": the UI leaves, Health finishes, and a
@@ -520,7 +521,7 @@ class ShutdownController {
     if (!result.ok) {
       this.logger.warn(`[Shutdown] controller shutdown reported problems: ${JSON.stringify(result.warnings || result.error || "unknown")}`);
     }
-    return { ok: result.ok === true, unreachable, stillStopping };
+    return { ok: result.ok === true, unreachable, stillStopping, error: result.error || null };
   }
 
   // The end every shutdown reaches, whatever failed before it: windows destroyed, the singleton lock released,
@@ -540,7 +541,7 @@ class ShutdownController {
     if (controller?.unreachable) {
       await this.runStage("unreachable_dialog", () => this.electron.dialog.showErrorBox(
         "無法聯絡 Service Controller",
-        "介面即將關閉，但無法確認 Backend／行情服務是否已收到關閉請求。請檢查 Service Controller 是否仍在執行。"
+        `介面即將關閉，但無法確認 Backend／行情服務是否已收到關閉請求。\n原因：${controller.error}\n請檢查 Service Controller 是否仍在執行。`
       ));
     }
     await this.runStage("remediation_spooled", () => this.spoolUndeliveredRemediation(spoolWaitMs));
@@ -552,7 +553,7 @@ class ShutdownController {
       if (widened.unreachable) {
         await this.runStage("unreachable_dialog", () => this.electron.dialog.showErrorBox(
           "無法聯絡 Service Controller",
-          "介面即將關閉，但無法確認行情服務是否已收到完整關閉請求。請檢查 Service Controller 是否仍在執行。"
+          `介面即將關閉，但無法確認行情服務是否已收到完整關閉請求。\n原因：${widened.error}\n請檢查 Service Controller 是否仍在執行。`
         ));
       }
     }

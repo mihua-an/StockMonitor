@@ -134,6 +134,7 @@ class StoragePaths:
     kbars: Path                 # 技術分析's K bars, one file per product (native/analysis_runtime/src/kbar_store.rs)
     model_registry: Path        # registered ONNX models and the champion per horizon/direction
     query_cache: Path           # closed sessions fetched for a view (service/market/history/query_cache.py)
+    trade_simulator: Path       # the days 交易模擬 replays (service/trade_simulator/days.py)
 
 
 def storage_default_root(data_root: Path) -> Path:

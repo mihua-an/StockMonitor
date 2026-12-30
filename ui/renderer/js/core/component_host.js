@@ -9,7 +9,9 @@ function unavailableHtml(message) {
 export class ComponentHost {
   // actionsHost: where a host whose own tab names the component (a dashboard slot) shows the component's title-bar
   // controls; the component puts them there and the box is emptied when the component goes.
-  constructor({ host, hostId, hostType = "inline", pageId, slotId, context, registry, hydrate = true, actionsHost = null }) {
+  // setTabMenu: that same host's tab as a dropdown (tabbed_component_host.js); the component sets it, and it is taken
+  // back when the component goes.
+  constructor({ host, hostId, hostType = "inline", pageId, slotId, context, registry, hydrate = true, actionsHost = null, setTabMenu = null }) {
     if (!host) throw new Error("ComponentHost requires host element");
     this.host = host;
     this.hostId = String(hostId || `${pageId || "page"}:${slotId || "slot"}`);
@@ -20,6 +22,7 @@ export class ComponentHost {
     this.registry = registry;
     this.hydrate = Boolean(hydrate);
     this.actionsHost = actionsHost || null;
+    this.setTabMenu = setTabMenu || null;
     this.component = null;
     this.componentId = "";
     this.definition = null;
@@ -127,6 +130,7 @@ export class ComponentHost {
         hydrate: initial && this.hydrate,
         definition,
         actionsHost: this.actionsHost,
+        setTabMenu: this.setTabMenu,
       });
       this.component = instance;
       this.componentId = nextId;
@@ -147,6 +151,7 @@ export class ComponentHost {
         catch (destroyError) { console.error("[ComponentHost] destroy after failed mount failed", { componentId: nextId, hostId: this.hostId, error: destroyError }); }
       }
       this.actionsHost?.replaceChildren();
+      this.setTabMenu?.(null);
       this.host.innerHTML = unavailableHtml(`Component failed：${error?.message || error}`);
       this.component = null;
       this.componentId = nextId;
@@ -159,6 +164,7 @@ export class ComponentHost {
     // The slot's actions box holds only the current component's controls: emptied whenever it goes, even when it
     // never mounted (a failed mount may already have moved its controls there).
     this.actionsHost?.replaceChildren();
+    this.setTabMenu?.(null);
     this._detachRebuildNotice();
     if (!this.component) return;
     try { this.component.destroy?.(); }

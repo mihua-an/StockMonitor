@@ -20,7 +20,7 @@
     </div>
   </div>
 
-  <div data-frame-part="tabs" id="dataCenterDayTabs" class="settings-seg" role="tablist" aria-label="這天" hidden>
+  <div data-frame-part="tabs" id="dataCenterDayTabs" class="settings-seg" role="group" aria-label="這天" hidden>
     <button class="settings-seg-btn" type="button" data-day-tab="day-data">資料</button><button class="settings-seg-btn" type="button" data-day-tab="day-events">事件</button><button class="settings-seg-btn" type="button" data-day-tab="replay">回放</button>
   </div>
 
@@ -73,19 +73,19 @@
     <section class="page-frame-view" data-dc-view="models" hidden>
       <div id="trainingWarningBar" class="model-center-warning" hidden></div>
       <div class="settings-group-title">
-        <span>上線模型 · 驗證 AUC</span>
-        <div id="liveDirection" class="settings-seg" role="tablist" aria-label="方向">
-          <button class="settings-seg-btn is-active" type="button" data-direction="up">上漲</button>
-          <button class="settings-seg-btn" type="button" data-direction="down">下跌</button>
+        <span>上線模型 · 波動機率，驗證 AUC</span>
+        <div id="liveDirection" class="settings-seg" role="group" aria-label="方向">
+          <button class="settings-seg-btn is-active" type="button" data-direction="up">向上波動</button>
+          <button class="settings-seg-btn" type="button" data-direction="down">向下波動</button>
         </div>
       </div>
       <div id="liveModelCards" class="settings-tiles is-5"></div>
       <div class="settings-group-title"><span>用到的交易日</span><span class="settings-group-title-side">最近一次訓練</span></div>
       <section id="dataCenterModelDays" class="settings-group" aria-label="用到的交易日"></section>
-      <div class="settings-group-title"><span>每個預測的兩種模型</span><span class="settings-group-title-side">點一列看 Logistic、LightGBM 與常數基準</span></div>
+      <div class="settings-group-title"><span>每個預測的兩種模型</span><span class="settings-group-title-side">點一列看 Logistic、LightGBM 與兩個基準</span></div>
       <div id="modelPairCards" class="settings-columns"></div>
-      <!-- 特徵權重: what the live 上漲 and 下跌 models of one horizon weigh most. -->
-      <div class="settings-group-title"><span>特徵權重</span><div id="importanceHorizons" class="settings-seg" role="tablist" aria-label="預測時間"></div></div>
+      <!-- 特徵權重: what the live 向上波動 and 向下波動 models of one horizon weigh most. -->
+      <div class="settings-group-title"><span>特徵權重</span><div id="importanceHorizons" class="settings-seg" role="group" aria-label="預測時間"></div></div>
       <div id="importanceCards" class="settings-columns"></div>
     </section>
 

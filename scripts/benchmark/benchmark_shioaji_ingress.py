@@ -89,9 +89,7 @@ def _owner(native):
         native_runtime=native, _symbol_ids={"2330": 1},
         _price_scale_errors=0, _last_callback_epoch_ns=0,
         _int_value=lambda value: int(value or 0), _number=lambda value: value,
-        _exchange_text=lambda value: str(value), _flag_bits=lambda value: 0,
         _mark_subscription_event=lambda *args, **kwargs: None,
-        _timestamp_fields=lambda value: {"datetime": str(getattr(value, "datetime", ""))},
         TAIEX_CODE="IX0001", TXF_CODE="TXFR1",
         _value=lambda obj, name, default=None: getattr(obj, name, default),
     )

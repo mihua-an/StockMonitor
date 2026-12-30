@@ -23,10 +23,16 @@ import {
 export class TrendChartComponent {
   /**
    * `lineChart: false` keeps the surface -- header, info rows, breadth -- without the line chart: no manager, no
-   * point projection, no overlays. 技術分析 draws candles in this surface; no invisible line chart runs behind
+   * point projection, no overlays. 歷史回放's 技術分析 draws candles in this surface; no invisible line chart runs behind
    * them.
+   * `timeframes(surface)`: makes the controller that offers K 棒 timeframes beside the line (個股走勢: features/realtime/
+   * trend_timeframes.js), for a live surface of a variant that can have them. It gets every view model (update), and
+   * turns the line off while it draws candles in its place (showLine).
    */
-  constructor({ dataKey = "trendChart", variant = "auto", manual = false, lineChart = true, infoLines = true, overlayToolbar = true, controlRow = true } = {}) {
+  constructor({ dataKey = "trendChart", variant = "auto", manual = false, lineChart = true, infoLines = true, overlayToolbar = true, controlRow = true, timeframes = null } = {}) {
+    this.makeTimeframes = timeframes;
+    this.timeframes = null;
+    this.lineShown = true;
     this.infoLines = Boolean(infoLines);
     // A host that gives the row's controls a place of its own (the workspace's 盤中事件 switch) draws no control row.
     this.showControlRow = Boolean(controlRow);
@@ -45,6 +51,22 @@ export class TrendChartComponent {
     this.showControls = false; this.showToolbar = false;
     this.manual = Boolean(manual);
     this.displayFrameGate = null;
+  }
+
+  // The K 棒 controller of the variant shown now: reconfigure() turns 個股走勢 into 加權走勢 and back without a remount.
+  _syncTimeframes() {
+    this.timeframes?.destroy();
+    this.timeframes = null;
+    this.lineShown = true;
+    if (this.makeTimeframes && this.variantSpec.timeframes && this.context?.mode === "live") this.timeframes = this.makeTimeframes(this);
+  }
+
+  /** The line chart on or off the canvas. Off, no line is drawn or kept: the next show draws the last view model. */
+  showLine(shown) {
+    if (this.lineShown === Boolean(shown)) return;
+    this.lineShown = Boolean(shown);
+    if (!this.lineShown) this.chart.reset();
+    else if (this.lastVm) this._drawLine(this.lastVm, []);
   }
 
   // The control row shows in live mode for the kinds that have one; the benchmark toolbar only where the surface draws
@@ -161,6 +183,7 @@ export class TrendChartComponent {
       ?? (context?.mode === "replay" ? "history" : (this.manual ? "" : "shioaji"));
     if (this.searchProvider) ensureProductQuoteSearch(this.host.querySelector?.(".product-quote-header"), this.searchProvider);
     this._syncSearchable();
+    this._syncTimeframes();
 
     if (!this.manual) this._subscribeLive(context);
   }
@@ -340,6 +363,7 @@ export class TrendChartComponent {
     this.overlays.bindToolbar();
     this._syncSecondaryInfoRow();
     this._syncFuturesSessionControl();
+    this._syncTimeframes();
     this._subscribeData();
     this.context?.dataSource?.invalidate?.(this.dataKey, {
       symbol: this.context?.symbolStore?.getSelectedSymbol?.(), variant: this.variant,
@@ -364,7 +388,12 @@ export class TrendChartComponent {
     this._syncStockFuturesSessionControl(this.lastVm.futuresSessionControl);
     this._syncSearchable();
     this.header.commit(this.lastVm);
-    if (!this.canvas || this.lineChart === false) return;
+    this.timeframes?.update(this.lastVm);
+    this._drawLine(vm, previousPoints);
+  }
+
+  _drawLine(vm, previousPoints) {
+    if (!this.canvas || this.lineChart === false || !this.lineShown) return;
     this.chart.draw(vm, {
       previousPoints,
       adapterType: vm?.options?.adapterType || vm?.adapterType || (this.context?.mode === "replay" ? "replay" : "equity"),
@@ -381,11 +410,13 @@ export class TrendChartComponent {
   }
 
 
-  resize() { this.chart.resize(); }
+  resize() { this.chart.resize(); this.timeframes?.resize(); }
 
   /** The surface's chart manager (null before the first draw, and for a surface without a line chart). */
   get manager() { return this.chart.manager; }
   destroy() {
+    // Before the surface is parked: its candles and buttons are not part of the shell another mount gets back.
+    this.timeframes?.destroy(); this.timeframes = null;
     this.dataCleanup?.(); this.dataCleanup = null;
     this.overlays.releaseToolbar();
     this.cleanup.release();

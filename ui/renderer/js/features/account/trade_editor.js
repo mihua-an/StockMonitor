@@ -1,35 +1,22 @@
 // 帳務 交易編輯: the 帳務 page's edit trade modal -- the shared TradeEditor form (trade_editor_form.js) with this
-// page's data: the account's market, the names its analytics know, the actual / paper ledger API, and the page's
-// refresh after a change. It only edits a listed trade: an actual-ledger edit opens the standalone trade window
-// instead, an actual trade is added through the dock's 新增交易, and a paper trade comes only from 即時報價's 下單.
+// page's data: the account's market, the names the page has read, the paper ledger's API, and the page's refresh after
+// a change. It only edits a listed trade of the paper ledger, whose trades come from 即時報價's 下單: the actual ledger's
+// are added and edited in the standalone trade window.
 import { apiJsonPost } from "../../core/api.js";
 import { userFacingMessage } from "../../core/user_action.js";
 import { $ } from "../../core/utility.js";
-import { accountApiPath, accountStorageKey, currentAnalytics, isPaperWalletMode, ledgerMarkets, setMessage } from "./account_format.js";
+import { accountApiPath, isPaperWalletMode, ledgerMarkets, setMessage } from "./account_format.js";
 import { account, accountHooks } from "./account_state.js";
+import { readStockName } from "./ledger_reads.js";
 import { TradeEditor } from "./trade_editor_form.js";
 
-export { tradeInfoToFillRows } from "./trade_editor_form.js";
-
 let editor = null;
-
-function knownTradeName(code) {
-  const key = String(code || "").trim().toUpperCase();
-  if (!key) return "";
-  const analytics = currentAnalytics();
-  const stock = (Array.isArray(analytics?.stock_stats) ? analytics.stock_stats : [])
-    .find((item) => String(item?.code || "").trim().toUpperCase() === key);
-  if (stock?.name) return String(stock.name);
-  const trade = (Array.isArray(account.dashboard?.raw_trades) ? account.dashboard.raw_trades : [])
-    .find((item) => String(item?.code || "").trim().toUpperCase() === key && item?.name);
-  return trade?.name ? String(trade.name) : "";
-}
 
 const modalAdapter = {
   // A new trade starts in the market the page shows.
   defaultMarket: () => account.market,
   markets: ledgerMarkets,
-  knownName: knownTradeName,
+  knownName: readStockName,
   onTitle({ code, name }) {
     const title = $("actualTradeEditorTitle");
     if (!title) return;
@@ -37,17 +24,15 @@ const modalAdapter = {
     else title.textContent = "編輯交易";
   },
   async submit(body) {
-    setMessage(isPaperWalletMode() ? (body.trade_id ? "正在修改本機模擬交易…" : "正在新增本機模擬交易…") : (body.trade_id ? "正在修改 Google Sheet…" : "正在新增至 Google Sheet…"));
+    setMessage("正在修改本機模擬交易…");
     const result = await apiJsonPost(accountApiPath("/trade/save"), body);
     if (!result?.ok) throw new Error(result?.error || "交易儲存失敗");
-    account.market = body.market === "美股" ? "美股" : "台股";
-    localStorage.setItem(accountStorageKey("market"), account.market);
     closeTradeModal();
-    setMessage(body.trade_id ? "交易已修改並重新計算" : "交易已新增並重新計算");
+    setMessage("交易已修改並重新計算");
     await accountHooks.refreshAfterChange();
   },
   async remove(tradeId) {
-    if (!(await window.desktopAPI.confirm(isPaperWalletMode() ? "確定要刪除這筆本機模擬交易嗎？" : "確定要直接刪除這筆 Google Sheet 交易嗎？"))) return;
+    if (!(await window.desktopAPI.confirm("確定要刪除這筆本機模擬交易嗎？"))) return;
     const result = await apiJsonPost(accountApiPath("/trade/delete"), { trade_id: tradeId });
     if (!result?.ok) throw new Error(result?.error || "刪除失敗");
     closeTradeModal();
@@ -94,8 +79,8 @@ export function isTradeModalOpen() {
 }
 
 export function loadTradeIntoEditor(trade) {
-  // An actual-ledger edit is the standalone trade window (an Electron BrowserWindow); the paper ledger edits here.
-  if (!isPaperWalletMode() && window.desktopAPI?.openTradeWindow) {
+  // The actual ledger's trade is edited in the standalone trade window; the paper ledger edits here.
+  if (!isPaperWalletMode()) {
     window.desktopAPI.openTradeWindow({
       mode: "edit",
       trade: trade && typeof trade === "object" ? { ...trade } : {},

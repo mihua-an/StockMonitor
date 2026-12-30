@@ -61,7 +61,7 @@ async function scenario(base, html) {
   const text = (node) => node.textContent.replace(/\s+/g, " ").trim();
   const active = () => [...document.querySelectorAll(".settings-nav-item.is-active")].map((item) => item.dataset.dcNav || item.dataset.day);
   const box = (selector) => { const r = $(selector).getBoundingClientRect(); return [r.x, r.y, r.width, r.height].map(Math.round); };
-  const tab = () => $("#dataCenterDayTabs .is-active")?.dataset.dayTab;
+  const tab = () => { const pressed = [...document.querySelectorAll('#dataCenterDayTabs [aria-pressed="true"]')], marked = [...document.querySelectorAll("#dataCenterDayTabs .is-active")]; same(pressed.map(text), marked.map(text), "the tab marked is the one pressed"); return marked[0]?.dataset.dayTab; };
 
   same([...document.querySelectorAll("[data-dc-nav]")].map(text), ["總覽", "回放", "模型"], "the nav's upper half");
   const listed = [...document.querySelectorAll("[data-day]")];
@@ -80,7 +80,7 @@ async function scenario(base, html) {
   same([active(), tab()], [[days[1]], "day-data"], "a day opens on 資料");
   const place = box("#dataCenterDayTabs");
   await wait(() => !$("#dataCenterDayModels").hidden, "the models' record of the day");
-  same([...$("#dataCenterDayModels tbody tr").cells].map(text), ["3 分上漲", "900", "5.00%", "10", "60.00%"].map((v, i) => (i === 2 ? text($("#dataCenterDayModels tbody tr").cells[2]) : i === 4 ? text($("#dataCenterDayModels tbody tr").cells[4]) : v)), "how the live model did");
+  same([...$("#dataCenterDayModels tbody tr").cells].map(text), ["3 分向上波動", "900", "5.00%", "10", "60.00%"].map((v, i) => (i === 2 ? text($("#dataCenterDayModels tbody tr").cells[2]) : i === 4 ? text($("#dataCenterDayModels tbody tr").cells[4]) : v)), "how the live model did");
   if (!text($("#dataCenterDayUse")).includes("93,412 筆")) fail("the day's samples");
   $('[data-day-tab="day-events"]').click();
   await wait(() => $("[data-replay-code]"), "the day's events");

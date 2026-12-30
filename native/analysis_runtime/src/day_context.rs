@@ -1,5 +1,6 @@
-//! What online-v3's day features know besides the day itself: the previous sessions' daily summaries
-//! (daily_summary.rs), each stock's industry index and its industry group (the category column).
+//! What online-v3's features know besides the day's events: the previous sessions' daily summaries (daily_summary.rs),
+//! each stock's industry index and its industry group (the category column), and the flow rules that say which of its
+//! prints are large orders (rules.rs, judged by large_order.rs).
 //!
 //! The same loader serves the live fold and the training export (dataset.rs), so a feature sees the same history in
 //! both. A trading date's context is the summaries of the sessions BEFORE it (never its own), newest first, at most
@@ -17,7 +18,7 @@
 //! minutes are reduced to a few sums as it is read (DayBehaviour), so the context never holds 22 sessions of minutes.
 //! A summary of another schema is a problem of the date, never read.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -25,6 +26,8 @@ use market_runtime::rollover::TradingCalendar;
 use serde_json::{json, Value};
 
 use crate::daily_summary::{market_dir, summary_path, SUMMARY_SCHEMA};
+use crate::large_order;
+use crate::rules::RuleSet;
 
 /// The most sessions any column reads (88-day averages).
 pub const MAX_SESSIONS: usize = 88;
@@ -143,6 +146,8 @@ pub struct DayBehaviour {
     pub up_burst: Mean,
     pub down_burst: Mean,
     pub large_buy: Mean,
+    /// Its large volume was judged under the flow rule in force.
+    pub large_known: bool,
     pub tail: Option<f64>,
     pub morning: Option<f64>,
     /// Adjacent 5-minute returns.
@@ -154,8 +159,9 @@ struct SummaryMinute {
     minute: i32,
     volume: f64,
     close: f64,
-    large_buy: f64,
-    large_sell: f64,
+    /// None: not judged, or under another rule than the one in force.
+    large_buy: Option<f64>,
+    large_sell: Option<f64>,
 }
 
 impl DayBehaviour {
@@ -183,7 +189,7 @@ impl DayBehaviour {
                     _ => {}
                 }
             }
-            if m.large_buy > m.large_sell {
+            if m.large_buy.zip(m.large_sell).is_some_and(|(buy, sell)| buy > sell) {
                 day.large_buy.add(after);
             }
         }
@@ -279,6 +285,7 @@ fn behaviour(days: &[PastDay]) -> [f64; BEHAVIOUR_COLUMNS.len()] {
     let (mut amount, mut no_trade, mut up, mut down, mut tail, mut morning, mut large) = Default::default();
     let mut adjacent = Pairs::default();
     let mut limit_up_days = 0.0;
+    let mut large_sessions = 0;
     for day in window {
         Mean::add(&mut amount, day.amount);
         if let (Some(high), Some(limit)) = (day.high, day.limit_up) {
@@ -291,6 +298,7 @@ fn behaviour(days: &[PastDay]) -> [f64; BEHAVIOUR_COLUMNS.len()] {
         Mean::merge(&mut up, b.up_burst);
         Mean::merge(&mut down, b.down_burst);
         Mean::merge(&mut large, b.large_buy);
+        large_sessions += usize::from(b.large_known);
         Mean::add(&mut tail, b.tail);
         Mean::add(&mut morning, b.morning);
         adjacent.merge(b.adjacent);
@@ -304,7 +312,10 @@ fn behaviour(days: &[PastDay]) -> [f64; BEHAVIOUR_COLUMNS.len()] {
     out[7] = tail.mean();
     out[8] = morning.mean();
     out[9] = adjacent.correlation();
-    out[10] = large.mean();
+    // Sessions judged under another large-order rule are not measured: as few as that leaves, the column is missing.
+    if large_sessions >= BEHAVIOUR_MIN_SESSIONS {
+        out[10] = large.mean();
+    }
     out
 }
 
@@ -348,13 +359,14 @@ impl DayContext {
     }
 }
 
-/// Where contexts come from. `Default` = nothing: every day column is NaN.
+/// Where contexts come from. `Default` = nothing: every day column and every large / small order column is NaN.
 #[derive(Debug, Default, Clone)]
 pub struct ContextSource {
     pub summary_dir: Option<PathBuf>,
     /// stock code -> its industry index code; stock code -> its industry group (`tse:24`).
     pub industry: Arc<HashMap<String, String>>,
     pub industry_group: Arc<HashMap<String, String>>,
+    pub rules: Arc<RuleSet>,
 }
 
 fn f(value: &Value) -> Option<f64> {
@@ -374,7 +386,7 @@ impl ContextSource {
             }),
             _ => return Err("--industry-indexes and --security-master are given together".into()),
         };
-        Ok(Self { summary_dir, industry: Arc::new(industry), industry_group: Arc::new(industry_group) })
+        Ok(Self { summary_dir, industry: Arc::new(industry), industry_group: Arc::new(industry_group), rules: Arc::default() })
     }
 
     /// The summaries of the sessions before `trading_date`, newest first: (date, path).
@@ -396,16 +408,16 @@ impl ContextSource {
         found
     }
 
-    /// What a trading date's context is made of: each summary file it reads (name and size) and the industry map.
-    /// A training shard is computed again when this changes.
-    pub fn fingerprint(&self, source: &str, trading_date: &str) -> Value {
+    /// What the features of `codes` (the stocks with data on that date) read besides the date's events: each summary
+    /// file (name and size), and of the industry map and the flow rules only what applies to those stocks -- a stock
+    /// newly listed or added changes no earlier date. A training shard is computed again when this changes.
+    pub fn fingerprint(&self, source: &str, trading_date: &str, codes: &BTreeSet<String>) -> Value {
         let files: Vec<Value> = ["STK", "IDX"].iter().flat_map(|market| self.sessions(source, market, trading_date).into_iter()
             .map(move |(date, path)| json!([market, date, std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0)]))).collect();
-        let mut industry: Vec<(&String, &String)> = self.industry.iter().collect();
-        industry.sort();
-        let mut groups: Vec<(&String, &String)> = self.industry_group.iter().collect();
-        groups.sort();
-        json!({"summaries": files, "industry_sha256": market_runtime::sha256::hex(json!([industry, groups]).to_string().as_bytes())})
+        let sha = |value: Vec<Value>| market_runtime::sha256::hex(Value::Array(value).to_string().as_bytes());
+        let industry = codes.iter().map(|c| json!([c, self.industry.get(c), self.industry_group.get(c)])).collect();
+        let flow = codes.iter().map(|c| json!([c, large_order::identity(&self.rules, source, "STK", c)])).collect();
+        json!({"summaries": files, "industry_sha256": sha(industry), "flow_rules_sha256": sha(flow)})
     }
 
     pub fn load(&self, source: &str, trading_date: &str) -> DayContext {
@@ -445,13 +457,15 @@ impl ContextSource {
                     }
                     let continuous = |total: &str, auction: &str| Some(f(&day[total])? - f(&day[auction]).unwrap_or(0.0));
                     let mut cumulative = Vec::new();
+                    let large_known = day["large_rule"].as_str() == Some(large_order::identity(&self.rules, source, market, code).as_str());
+                    let large = |v: &Value| f(v).filter(|_| large_known);
                     let behaviour = (market == "STK" && index < BEHAVIOUR_SESSIONS).then(|| {
                         let mut minutes: Vec<SummaryMinute> = day["minutes"].as_object().into_iter().flatten().filter_map(|(m, v)| {
                             Some(SummaryMinute { minute: m.parse().ok()?, volume: f(&v[0])?, close: f(&v[2])?,
-                                                 large_buy: f(&v[5]).unwrap_or(0.0), large_sell: f(&v[6]).unwrap_or(0.0) })
+                                                 large_buy: large(&v[5]), large_sell: large(&v[6]) })
                         }).collect();
                         minutes.sort_by_key(|m| m.minute);
-                        DayBehaviour::of(&minutes, f(&day["open"]), continuous("volume", "auction_volume"))
+                        DayBehaviour { large_known, ..DayBehaviour::of(&minutes, f(&day["open"]), continuous("volume", "auction_volume")) }
                     });
                     if index < MINUTE_SESSIONS {
                         let mut minutes: Vec<(i32, f64)> = day["minutes"].as_object().into_iter().flatten().filter_map(|(m, v)| {
@@ -590,6 +604,29 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// A stock added to the security master (a new listing), or a flow rule for a stock without data on the date, is no
+    /// part of what the date's features read; the industry or the rule of a stock that is, is.
+    #[test]
+    fn a_dates_fingerprint_holds_only_what_its_own_stocks_read() {
+        let map = |pairs: &[(&str, &str)]| Arc::new(pairs.iter().map(|(a, b)| (a.to_string(), b.to_string())).collect::<HashMap<_, _>>());
+        let source = |industry: &[(&str, &str)], groups: &[(&str, &str)], rules: Value| ContextSource {
+            summary_dir: None, industry: map(industry), industry_group: map(groups),
+            rules: Arc::new(RuleSet { flow: serde_json::from_value(rules).unwrap(), side_inference: "quote_rule".into(), ..RuleSet::default() }),
+        };
+        let rule = |code: Option<&str>, lots: f64| json!({"rule_id": "r", "match": {"code": code}, "threshold_type": "volume", "threshold": lots});
+        let codes: BTreeSet<String> = ["2330".to_string(), "2317".to_string()].into();
+        let of = |source: ContextSource| source.fingerprint("shioaji", "2026-10-22", &codes);
+        let before = of(source(&[("2330", "IX0028")], &[("2330", "tse:24"), ("2317", "tse:31")], json!([rule(None, 50.0)])));
+        let added = of(source(&[("2330", "IX0028"), ("7799", "IX0028")], &[("2330", "tse:24"), ("2317", "tse:31"), ("7799", "tse:24")],
+                              json!([rule(None, 50.0), rule(Some("7799"), 9.0)])));
+        assert_eq!(before, added, "a stock with no data on the date");
+        let moved = of(source(&[("2330", "IX0028")], &[("2330", "tse:24"), ("2317", "tse:25")], json!([rule(None, 50.0)])));
+        assert_ne!(before["industry_sha256"], moved["industry_sha256"], "2317 changed its industry");
+        let ruled = of(source(&[("2330", "IX0028")], &[("2330", "tse:24"), ("2317", "tse:31")], json!([rule(None, 60.0)])));
+        assert_ne!(before["flow_rules_sha256"], ruled["flow_rules_sha256"], "the large-order threshold changed");
+        assert_eq!(before["industry_sha256"], ruled["industry_sha256"]);
+    }
+
     #[test]
     fn a_day_with_a_known_hole_is_left_out_and_a_repaired_day_is_kept() {
         let dir = std::env::temp_dir().join(format!("ar-day-completeness-{}", std::process::id()));
@@ -628,7 +665,7 @@ mod tests {
         // Every session: open 100 over prev_close 98 (a gap-up that held: close 105), traded at 09:00, a burst up at
         // 09:10 (100 lots, average 1325 / 265 = 5) to 101 and 103 by 09:15, large net buying at 10:00 (102, 104 five
         // minutes later), 104 at 12:54 and 105 at 13:24.
-        let day = json!({"2330": {"open": 100.0, "close": 105.0, "high": 110.0, "low": 99.0, "prev_close": 98.0,
+        let day = json!({"2330": {"large_rule": large_order::identity(&RuleSet::default(), "shioaji", "STK", "2330"), "open": 100.0, "close": 105.0, "high": 110.0, "low": 99.0, "prev_close": 98.0,
             "limit_up": 107.8, "volume": 1325.0, "auction_volume": 0.0, "amount": 1000.0, "auction_amount": 0.0,
             "minutes": {"540": minute(5.0, 100.0, 0.0, 0.0), "550": minute(100.0, 101.0, 0.0, 0.0),
                         "555": minute(5.0, 103.0, 0.0, 0.0), "600": minute(5.0, 102.0, 60.0, 0.0),
@@ -654,6 +691,16 @@ mod tests {
         assert!(close(col("stock_up_burst_ret_5m_22d"), 103.0 / 101.0 - 1.0));
         assert!(col("stock_down_burst_ret_5m_22d").is_nan(), "no burst down");
         assert!(close(col("stock_large_buy_ret_5m_22d"), 104.0 / 102.0 - 1.0));
+        // Three of the twelve sessions judged under another large-order rule leave nine: too few, and never mixed in.
+        for d in &dates[..3] {
+            let mut other = day.clone();
+            other["2330"]["large_rule"] = json!("another");
+            write(&dir, "STK", d, other);
+        }
+        let mixed = source.load("shioaji", "2026-10-29").stock("2330").unwrap().behaviour;
+        assert!(mixed[10].is_nan());
+        let bits = |row: &[f64]| row[..10].iter().map(|v| v.to_bits()).collect::<Vec<_>>();
+        assert_eq!(bits(&mixed), bits(&b), "the other columns do not depend on it");
         assert!(close(col("stock_tail_ret_22d"), 105.0 / 104.0 - 1.0));
         assert!(close(col("stock_morning_ret_22d"), 103.0 / 100.0 - 1.0), "09:30's price is 09:15's, carried");
         assert!(col("stock_ret_5m_autocorr_22d").is_finite());

@@ -59,8 +59,7 @@ def test_an_auto_run_on_a_day_not_yet_settled_is_not_ready(tmp_path, monkeypatch
 
 
 def test_the_auto_schedule_is_the_training_domains_own_ledger(tmp_path, monkeypatch):
-    # Every auto attempt is recorded when it starts (the next one due retry_minutes later, so an
-    # attempt that dies is still followed by one) and when it ends; a later attempt for the same date is a recorded
+    # Every auto attempt is recorded when it starts and when it ends; a later attempt for the same date is a recorded
     # training.auto_retry.
     from datetime import datetime, timezone
 
@@ -74,24 +73,116 @@ def test_the_auto_schedule_is_the_training_domains_own_ledger(tmp_path, monkeypa
     import service.platform.remediation as remediation
     monkeypatch.setattr(remediation, "emitter", lambda: Emitter())
     start = datetime(2026, 10, 6, 6, 40, tzinfo=timezone.utc)
-    assert job.begin_auto_attempt("2026-10-06", now=start) == {}
+    assert job.begin_auto_attempt("2026-10-06", "t1", now=start) == {}
     entry = job.read_schedule()
-    assert (entry["attempts"], entry["state"], entry["next_due_at"]) == (1, "RUNNING", "2026-10-06T07:10:00+00:00")
+    assert (entry["attempts"], entry["state"], entry["next_due_at"]) == (1, "RUNNING", None)
     job.end_auto_attempt("2026-10-06", {"state": "NOT_READY", "reason": "not committed"})
     assert job.read_schedule()["state"] == "WAITING"
     assert job.read_schedule()["next_due_at"] is None, "NOT_READY waits for the next settled notice, not a clock"
-    previous = job.begin_auto_attempt("2026-10-06", now=start)
+    previous = job.begin_auto_attempt("2026-10-06", "t1", now=start)
     assert previous["last_result"]["state"] == "NOT_READY" and job.read_schedule()["attempts"] == 2
     entry = job.end_auto_attempt("2026-10-06", {"state": "SUCCEEDED"})
     job._record_auto_retry("2026-10-06", previous, {"state": "SUCCEEDED"}, entry["attempts"])
     assert job.read_schedule()["state"] == "DONE"
     assert [(e["mechanism_id"], e["trigger_reason"], e["outcome"], e["attempt"]) for e in emitted] == [
         ("training.auto_retry", "not_ready", "succeeded", 2)]
-    # An attempt that never recorded its end was interrupted.
-    job.begin_auto_attempt("2026-10-07", now=start)
-    previous = job.begin_auto_attempt("2026-10-07", now=start)
-    job._record_auto_retry("2026-10-07", previous, {"state": "FAILED"}, 2)
-    assert emitted[-1]["trigger_reason"] == "interrupted" and emitted[-1]["outcome"] == "failed"
+
+
+def test_a_failure_is_retried_after_it_ended_and_only_so_many_times(tmp_path, monkeypatch):
+    # An attempt that ran two hours and was ended was due again at once (counted from its start), and there was no limit
+    # (nine attempts on 12-24).
+    from datetime import datetime, timedelta, timezone
+
+    monkeypatch.setattr(job, "training_root", lambda: tmp_path)
+    auto = job.load_config()["auto"]
+    start = datetime(2026, 10, 6, 6, 40, tzinfo=timezone.utc)
+    for failure in range(1, auto["max_failures"] + 1):
+        job.begin_auto_attempt("2026-10-06", f"auto-{failure}", now=start)
+        end = start + timedelta(hours=2)
+        # Stopped with the App is no failure: it goes on at once and counts for nothing.
+        entry = job.end_auto_attempt("2026-10-06", {"state": "INTERRUPTED"}, now=end)
+        assert (entry["state"], entry["next_due_at"], entry["failures"]) == ("WAITING", end.isoformat(timespec="seconds"), failure - 1)
+        job.begin_auto_attempt("2026-10-06", f"auto-{failure}b", now=end)
+        entry = job.end_auto_attempt("2026-10-06", {"state": "TIMED_OUT", "reason": "no progress for 15 minutes"}, now=end)
+        due = (end + timedelta(minutes=auto["retry_minutes"])).isoformat(timespec="seconds")
+        last = failure == auto["max_failures"]
+        assert (entry["state"], entry["next_due_at"], entry["failures"]) == (("GAVE_UP", None, failure) if last else ("WAITING", due, failure))
+        start = end + timedelta(minutes=auto["retry_minutes"])
+    assert job.begin_auto_attempt("2026-10-07", "auto-n", now=start) == {} and job.read_schedule()["failures"] == 0, "per date"
+
+
+def test_the_end_of_a_job_ended_by_force_is_recorded_for_it(tmp_path, monkeypatch, capsys):
+    import os
+
+    import service.platform.remediation as remediation
+    from service.platform.process_observer import process_created_epoch_ns
+
+    emitted = []
+    monkeypatch.setattr(job, "training_root", lambda: tmp_path)
+    monkeypatch.setattr(remediation, "emitter", lambda: type("E", (), {"emit": lambda _s, **e: emitted.append(e), "flush": lambda _s, _t: True})())
+
+    def killed(job_id, **process):
+        previous = job.begin_auto_attempt("2026-10-06", job_id)
+        status = {"job_id": job_id, "state": "RUNNING", "finished_at": None, "updated_at": "2026-10-06T07:00:00+00:00",
+                  "log": [{"step": "train 3m_up", "started_at": "2026-10-06T06:59:00+00:00", "ended_at": None}], "pid": os.getpid(), "pid_created_ns": 1, **process}
+        job._write(tmp_path / "status.json", status)
+        return previous
+
+    record = lambda job_id, state="TIMED_OUT": job.main(["--record-end", state, "--job-id", job_id, "--reason", "no progress for 15 minutes"])  # noqa: E731
+    killed("auto-1")
+    assert record("auto-1") == 0
+    status, entry = job.read_status(), job.read_schedule()
+    assert (status["state"], status["reason"], bool(status["finished_at"])) == ("TIMED_OUT", "no progress for 15 minutes", True)
+    assert status["log"][-1]["ended_at"] == "2026-10-06T07:00:00+00:00", "its last sign of life"
+    assert (entry["state"], entry["last_result"]["state"], entry["failures"]) == ("WAITING", "TIMED_OUT", 1) and entry["next_due_at"]
+    assert not emitted, "a first attempt is no retry"
+    assert record("auto-1") == 0 and job.read_schedule() == entry and job.read_status() == status, "recorded once"
+    killed("auto-2")
+    assert record("auto-2", "INTERRUPTED") == 0
+    assert [(e["trigger_reason"], e["outcome"], e["attempt"]) for e in emitted] == [("timed_out", "failed", 2)]
+    # A job that still runs is not ended on paper.
+    killed("auto-3", pid_created_ns=process_created_epoch_ns(os.getpid()))
+    capsys.readouterr()
+    assert record("auto-3") == 1 and "still running" in capsys.readouterr().out
+    assert job.read_status()["state"] == job.read_schedule()["state"] == "RUNNING"
+
+
+def test_a_status_that_cannot_be_written_does_not_end_the_training(tmp_path, monkeypatch):
+    # 12-24: one progress line hit WinError 32 (another program held status.json) and the whole run was thrown away.
+    monkeypatch.setattr(job, "training_root", lambda: tmp_path)
+    monkeypatch.setattr(job, "PROGRESS_WRITE_SECONDS", 0.0)
+    recorded = []
+    monkeypatch.setattr(job, "record_failure", lambda _log, what, exc: recorded.append((what, str(exc))))
+    real, held = job._write, {"on": True}
+
+    def write(path, payload):
+        if held["on"]:
+            raise PermissionError(32, "the file is being used by another process")
+        real(path, payload)
+
+    monkeypatch.setattr(job, "_write", write)
+    running = job.Job(mode="manual", job_id="m1", hist_root=tmp_path)
+    for step in ("checking", "split", "train 3m_up"):
+        running._progress(step)
+    assert len(recorded) == 3, "every failure recorded"
+    held["on"] = False
+    running._progress("train 3m_up", 1, 10)
+    assert job.read_status()["step"] == "train 3m_up" and [e["step"] for e in job.read_status()["log"]] == ["checking", "split", "train 3m_up"]
+    held["on"] = True
+    assert running._finish("SUCCEEDED")["ok"] is True, "the result still reaches Health, which has the end recorded"
+    assert len(recorded) == 4
+
+
+def test_progress_within_a_step_is_written_every_few_seconds(tmp_path, monkeypatch):
+    monkeypatch.setattr(job, "training_root", lambda: tmp_path)
+    writes = []
+    monkeypatch.setattr(job, "_write", lambda _path, payload: writes.append((payload["step"], json.dumps(payload["log"][-1].get("detail")))))
+    running = job.Job(mode="manual", job_id="m1", hist_root=tmp_path)
+    for done in range(300):
+        running._progress("train 3m_up lightgbm", 0, 10, {"fit": [done, 300]})
+    running._progress("train 3m_down")
+    assert [w[0] for w in writes] == ["train 3m_up lightgbm", "train 3m_down"], "a new step is written at once"
+    assert running.status["log"][0]["detail"] == {"fit": [299, 300]}, "nothing of the step is lost"
 
 
 def test_a_damaged_ledger_is_never_read_as_nothing_recorded(tmp_path, monkeypatch, capsys):
@@ -120,7 +211,7 @@ def test_a_broken_remediation_pipe_does_not_turn_a_finished_job_into_a_runner_fa
     from datetime import datetime, timezone
 
     monkeypatch.setattr(job, "training_root", lambda: tmp_path)
-    job.begin_auto_attempt("2026-10-06", now=datetime(2026, 10, 6, 6, 40, tzinfo=timezone.utc))
+    job.begin_auto_attempt("2026-10-06", "t1", now=datetime(2026, 10, 6, 6, 40, tzinfo=timezone.utc))
     job.end_auto_attempt("2026-10-06", {"state": "NOT_READY", "reason": "not committed"})
     monkeypatch.setattr(job.Job, "run", lambda self: self._finish("SUCCEEDED", result={"trained": ["a"]}))
 

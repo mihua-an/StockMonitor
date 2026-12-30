@@ -80,30 +80,30 @@ pub(crate) fn replay_open(hub: &Hub, owner: u64, p: &Value) -> Value {
 /// now, cached, and its checkpoints built over the whole day on a thread of their own (the part already built is
 /// sought from at once; see replay::Recording).
 fn recording_for(hub: &Hub, partition: &Partition, dir: &std::path::Path) -> Result<Arc<Recording>, String> {
-    let (path, hash) = recorded_partition(hub, partition, dir)?;
+    let (dir, hash) = recorded_partition(hub, partition, dir)?;
     if let Some(cached) = lock(&hub.replays.cache).get(partition, &hash, Instant::now()) {
         return Ok(cached);
     }
     // B starts building the timeline now, while this one reads the partition: not after this load.
-    tell_b(hub, None, json!({"type": "replay.prepare", "payload": {"recording": replay::wire_for_b(&path, &hash), "version": "", "held": []}}));
-    let recording = Arc::new(Recording::new(partition.clone(), path.clone(), replay::load(&path)?));
+    tell_b(hub, None, json!({"type": "replay.prepare", "payload": {"recording": replay::wire_for_b(&dir, &hash), "version": "", "held": []}}));
+    let recording = Arc::new(Recording::new(partition.clone(), dir.clone(), replay::load(&dir)?));
     let builder = recording.clone();
     if let Err(e) = thread::Builder::new().name("replay-checkpoints".into()).spawn(move || builder.build_checkpoints()) {
         // Without its builder the recording is still played; a seek then applies from where the replay stands.
-        eprintln!("[market_runtime] replay checkpoints of {}: builder thread not started: {e}", path.display());
+        eprintln!("[market_runtime] replay checkpoints of {}: builder thread not started: {e}", dir.display());
     }
     let open = lock(&hub.replays.session).as_ref().map(|r| r.partition.clone());
     Ok(lock(&hub.replays.cache).insert(recording, open.as_ref(), Instant::now()))
 }
 
-/// The partition file a replay reads and its content hash: the historical store's once it is materialized, before that
+/// The partition folder a replay reads and its content hash: the historical store's once it is materialized, before that
 /// the one written from Market Runtime's own WAL (replay::provisional_from_wal) -- a day can be replayed as soon as it
 /// has traded, not only after its 14:40 seal. Any other refusal of the materialized partition (CORRUPT, OLD_FORMAT) is
 /// the answer.
 fn recorded_partition(hub: &Hub, partition: &Partition, dir: &std::path::Path) -> Result<(std::path::PathBuf, String), String> {
-    let path = partition.events_path(dir);
-    match replay::committed_hash(&path) {
-        Ok(hash) => Ok((path, hash)),
+    let stored = partition.dir(dir);
+    match replay::committed_hash(&stored) {
+        Ok(hash) => Ok((stored, hash)),
         Err(e) if e.starts_with("NOT_COMMITTED") || e.starts_with("NOT_AVAILABLE") => {
             // The partition's newest durable event in the live state, once the WAL holds it on disk: a partition already
             // written through it is read again as it is.
@@ -111,7 +111,8 @@ fn recorded_partition(hub: &Hub, partition: &Partition, dir: &std::path::Path) -
                                  session: SessionKey { trading_date: partition.trading_date.clone(), session: partition.session.clone() } };
             let live = lock(&hub.core).engine.state(&key).map(|state| state.last_durable_sequence);
             let live_through = live.filter(|through| *through > 0 && *through <= hub.committed());
-            let provisional = replay::provisional_from_wal(&hub.config.data_dir, partition, &hub.config.data_dir.join(replay::PROVISIONAL_DIR), live_through, &hub.voided)?;
+            let calendar = hub.calendar().clone();
+            let provisional = replay::provisional_from_wal(&hub.config.data_dir, partition, &hub.config.data_dir.join(replay::PROVISIONAL_DIR), live_through, &hub.voided, &calendar)?;
             let hash = replay::committed_hash(&provisional)?;
             Ok((provisional, hash))
         }
@@ -206,8 +207,7 @@ pub(crate) fn send_replay_snapshot(stream: &mut FrameWriter, hub: &Hub, session:
         });
         let seq = core.view_seq.get(&key).copied().unwrap_or(0);
         let mut payload = wire::snapshot(&hub.identity(), &key.instrument, &key.session.trading_date, &key.session.session,
-            core.engine.state(&key), core.projection.entry(&key), None, view.sent_sequence + 1, 0, json!({"state": "REPLAY"}), json!(view.id));
-        wire::trim_to_channels(&mut payload, &view.channels);
+            core.engine.state(&key), core.projection.entry(&key), None, view.sent_sequence + 1, 0, json!({"state": "REPLAY"}), json!(view.id), &view.channels);
         if let Some(obj) = payload.as_object_mut() {
             obj.insert("generation".into(), json!(replay.generation));
             obj.insert("request_id".into(), request_id.clone());
@@ -269,10 +269,9 @@ pub(crate) fn emit_replay_delta(hub: &Hub, replay: &mut ReplaySession, key: &Sta
     };
     let mut extra = extra;
     extra.insert("replay_id".into(), json!(replay.id));
-    let body = wire::delta(&hub.identity(), key, generation, seq, delta_type, channels, payload, extra);
-    let bytes = Arc::new(serde_json::to_vec(&json!({"type": "view.delta", "payload": body})).unwrap_or_default());
+    let bytes = Arc::new(wire::delta(&hub.identity(), key, generation, delta_type, channels, &payload, &extra));
     hub.counters.replay_deltas_sent.fetch_add(1, Ordering::Relaxed);
-    send_to_replay_viewers(hub, &replay.id, OutKind::Delta { key: key.clone(), sequence: seq, replay: Some(Arc::from(replay.id.as_str())) }, bytes);
+    send_to_replay_viewers(hub, &replay.id, OutKind::Delta { key: key.clone(), sequence: seq, channels: channels.into(), replay: Some(Arc::from(replay.id.as_str())) }, bytes);
 }
 
 /// B's reader connection (the one consuming the durable stream), or one named client of it.
@@ -452,7 +451,7 @@ pub(crate) fn replay_timeline(hub: &Hub, p: &Value) {
             Ok(taken) => (taken, replaced),
             Err(e) => {
                 // B and Market Runtime disagree on the recording's steps: recorded, the span is not used.
-                eprintln!("[market_runtime] replay timeline of {}: span refused: {e}", rec.events_path.display());
+                eprintln!("[market_runtime] replay timeline of {}: span refused: {e}", rec.dir.display());
                 hub.counters.replay_timeline_spans_refused.fetch_add(1, Ordering::Relaxed);
                 return;
             }

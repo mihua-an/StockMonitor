@@ -537,6 +537,67 @@ test("the restart budget survives a Health restart, and each restart names the o
   assert.deepEqual(JSON.parse(fs.readFileSync(budgetFile, "utf8")).restarts.realtime_api, [], "only an explicit restart restores it");
 });
 
+// A restart starts a service the way ensure does: the same record, progress, shutdown check and policy check.
+function restartable({ enabled = () => true, ensure, stop = async () => ({ ok: true }) } = {}) {
+  const host = { ensure, stop, supervisorProbe: async () => ({ alive: true, verified: true, instance_id: "a1" }) };
+  let clock = 1000;
+  const supervisor = new Supervisor({ entries: { market_runtime: { host, autostart: true, watch: true, enabled } },
+    logger: { warn() {}, log() {}, error() {} }, now: () => (clock += 1) });
+  return supervisor;
+}
+
+test("a restart records its start and its progress, so a UI that opens during it waits it out", async () => {
+  let release = null;
+  let reported;
+  const progress = new Promise((resolve) => { reported = resolve; });
+  let starts = 0;
+  const supervisor = restartable({ ensure: async ({ report }) => {
+    starts += 1;
+    if (starts === 2) {
+      report("replaying 1%");
+      reported();
+      await new Promise((resolve) => { release = resolve; });
+    }
+    return { pid: starts };
+  } });
+  await supervisor.startAll("startup");
+  assert.equal(supervisor.startup.market_runtime.status, "ready");
+  const restarting = supervisor.restart("market_runtime", "control request: restart");
+  await progress;
+  assert.equal(supervisor.startup.market_runtime.status, "starting", "the earlier start's ready is not left standing");
+  assert.ok(supervisor.startupProgressAt() > 0, "the restart's progress extends every wait");
+  release();
+  const result = await restarting;
+  assert.deepEqual([result.ok, result.start.pid], [true, 2]);
+  assert.deepEqual([supervisor.startup.market_runtime.status, supervisor.startup.market_runtime.pid], ["ready", 2]);
+});
+
+test("a restart whose stop ends after the shutdown began starts nothing", async () => {
+  let starts = 0;
+  let stopped;
+  const supervisor = restartable({ ensure: async () => { starts += 1; return { pid: starts }; },
+    stop: () => new Promise((resolve) => { stopped = () => resolve({ ok: true }); }) });
+  await supervisor.startAll("startup");
+  const restarting = supervisor.restart("market_runtime", "control request: restart");
+  await new Promise((resolve) => setImmediate(resolve));
+  supervisor.stopping = true;
+  stopped();
+  const result = await restarting;
+  assert.equal(result.ok, false);
+  assert.match(result.error, /shutting down/);
+  assert.equal(starts, 1, "no second process for the shutdown to stop again");
+});
+
+test("a restart of a service its policy turns off is skipped, never marked running", async () => {
+  const calls = [];
+  const supervisor = restartable({ enabled: () => false, ensure: async () => { calls.push("ensure"); return { ok: true, skipped: true }; },
+    stop: async () => { calls.push("stop"); return { ok: true }; } });
+  const result = await supervisor.restart("market_runtime", "provider SDK installed");
+  assert.deepEqual([result.ok, result.skipped], [true, true]);
+  assert.equal(supervisor.stateOf("market_runtime"), "DISABLED");
+  assert.deepEqual(calls, []);
+});
+
 test("a start-all while one runs is that attempt; every service's outcome names it (CX-73)", async () => {
   const h = await harness({ services: ["realtime_api", "app_api"] });
   const first = h.supervisor.startAll("startup");

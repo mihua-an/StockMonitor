@@ -2,13 +2,14 @@
 
 Two config domains (config/config_revisions.py), because they take effect differently:
 
-* ``storage_retention`` -- per source, whether its raw history (tick / bidask partitions under the historical root)
-  is kept after its session, for how many trading dates (``retention_days``; ``null`` = forever), and for Shioaji
+* ``storage_retention`` -- per source, whether its raw history (tick / bidask partitions under the historical root,
+  always packed: native/market_runtime/src/partition_events.rs) is kept after its session, for how many trading dates (``retention_days``; ``null`` = forever), and for Shioaji
   which kinds of data (``keep``, CATEGORIES below). Active on save;
   Market Runtime (Rust A) reads the active revision on every prune -- each pre-open rollover and once a minute.
   A source that is not kept still has its current session on disk: it is shown live, after the close and across
   restarts until the next session's pre-open, and only then removed (the user's rule: a day's data stays viewable
-  until the next session begins). Defaults: Shioaji kept 3 trading dates, Futu not kept.
+  until the next session begins). Defaults: both sources kept forever, since a recorded print or book cannot be
+  computed again or asked for later (docs/decisions.md 原始資料是唯一底稿).
 * ``storage_location`` -- the folder for everything that grows without bound (``historical_root``; ``null`` = the
   data root's default, config/var_layout.json "storage"): the raw history at its root and the children var_layout
   names under it (B's rule events, the model datasets and registry). Saved as the desired revision only; Health
@@ -33,8 +34,8 @@ MAX_RETENTION_DAYS = 3650
 CATEGORIES = ("index", "txf_near", "txf_far", "stock", "stock_futures")
 DEFAULT_RETENTION: dict[str, Any] = {
     "sources": {
-        "shioaji": {"persist": True, "retention_days": 3},
-        "futu": {"persist": False, "retention_days": None},
+        "shioaji": {"persist": True, "retention_days": None},
+        "futu": {"persist": True, "retention_days": None},
     },
 }
 DEFAULT_LOCATION: dict[str, Any] = {"historical_root": None}

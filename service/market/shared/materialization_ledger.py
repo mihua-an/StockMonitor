@@ -537,6 +537,9 @@ class MaterializationLedger:
             consumed.append(job_id)
             ok = bool(result.get("ok")) and str(result.get("status") or "") == "materialized"
             codes = result.get("codes") or []
+            if ok:
+                # The fill folded the whole session again: what its partitions hold now is this job's result.
+                record["result"] = result
             fill.update({"state": "done" if ok else "failed", "error": None if ok else str(result.get("error") or result.get("status")),
                          "completeness": {k: sum(1 for c in codes if c.get("completeness") == k) for k in ("complete", "repaired", "gap_detected")},
                          "updated_at": self._clock()})

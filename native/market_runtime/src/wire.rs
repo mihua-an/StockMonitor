@@ -17,7 +17,7 @@ pub fn money(units: i64) -> f64 {
     units as f64 / PRICE_SCALE as f64
 }
 
-fn opt_money(v: Option<i64>) -> Value {
+pub fn opt_money(v: Option<i64>) -> Value {
     v.map(|x| json!(money(x))).unwrap_or(Value::Null)
 }
 
@@ -188,11 +188,11 @@ pub struct Identity<'a> {
 
 pub fn snapshot(id: &Identity, instrument: &InstrumentKey, trading_date: &str, session: &str, state: Option<&SymbolState>,
                 entry: Option<&ProjectionEntry>, breadth: Option<&Value>, view_sequence: u64,
-                committed: u64, demand_state: Value, subscription_id: Value) -> Value {
+                committed: u64, demand_state: Value, subscription_id: Value, channels: &[String]) -> Value {
     let e = entry;
     let signals = e.and_then(|e| e.signals.clone()).map(Value::Object).unwrap_or(Value::Null);
     let day = e.map(|e| e.day.value()).unwrap_or(Value::Null);
-    json!({
+    let mut out = json!({
         "subscription_id": subscription_id,
         "symbol": instrument.wire(), "source": instrument.source, "market": instrument.market, "code": instrument.code,
         "trading_date": trading_date, "session": session,
@@ -203,18 +203,7 @@ pub fn snapshot(id: &Identity, instrument: &InstrumentKey, trading_date: &str, s
         "sequence": view_sequence, "watermark": view_sequence,
         "state_version": state.map(|s| s.version).unwrap_or(0),
         "durable_watermark": committed,
-        "summary": state.map(|s| summary(s, breadth)).unwrap_or_else(|| json!({})),
-        "trades": state.map(trades).unwrap_or_default(),
-        "orderbook": state.map(|s| book(&s.book)).unwrap_or_else(|| json!({})),
-        "trend": trend(state, e, instrument, trading_date),
-        "minutes": e.map(ProjectionCache::minutes_wire).unwrap_or_default(),
-        "windows": e.map(|e| e.windows.clone()).unwrap_or(Value::Null),
-        "price_volume": day.get("price_volume").cloned().unwrap_or_else(|| json!({})),
         "coverage": coverage(state, e, &day),
-        "day": day,
-        "tradeflow": e.map(|e| e.flow.value()).filter(|v| !v.is_null()).unwrap_or_else(|| json!({})),
-        "signals": signals,
-        "events": e.map(|e| e.events.iter().cloned().collect::<Vec<_>>()).unwrap_or_default(),
         "channel_arrival_us": state.map(arrivals).unwrap_or(Value::Null),
         "meta": {
             "state_versions": state.map(|s| json!(s.block_versions)).unwrap_or(Value::Null),
@@ -222,20 +211,30 @@ pub fn snapshot(id: &Identity, instrument: &InstrumentKey, trading_date: &str, s
             "demand": demand_state,
             "latest_durable_sequence": state.map(|s| s.last_durable_sequence),
         },
-    })
+    });
+    // The blocks are moved in (see `object`): a US day's are megabytes.
+    out["summary"] = state.map(|s| summary(s, breadth)).unwrap_or_else(|| json!({}));
+    out["trades"] = Value::Array(state.map(trades).unwrap_or_default());
+    out["orderbook"] = state.map(|s| book(&s.book)).unwrap_or_else(|| json!({}));
+    out["trend"] = Value::Array(trend(state, e, instrument, trading_date));
+    out["windows"] = e.map(|e| e.windows.clone()).unwrap_or(Value::Null);
+    out["price_volume"] = day.get("price_volume").cloned().unwrap_or_else(|| json!({}));
+    out["day"] = day;
+    out["tradeflow"] = e.map(|e| e.flow.value()).filter(|v| !v.is_null()).unwrap_or_else(|| json!({}));
+    out["signals"] = signals;
+    out["events"] = Value::Array(e.map(|e| e.events.iter().cloned().collect()).unwrap_or_default());
+    if sends_minutes(channels) {
+        out["minutes"] = Value::Array(e.map(ProjectionCache::minutes_wire).unwrap_or_default());
+    }
+    out
 }
 
 /// `minutes` (B's raw minute records) duplicates `trend` (~270 KB of a ~680 KB stock snapshot) and no subscribed client
 /// reads it: a subscription gets it only by asking for the `minutes` channel. Every product-list row subscribes,
 /// so returning to the live page re-sent ~50 MB and froze the renderer. One-shot reads (no channels)
-/// keep the full payload.
-pub fn trim_to_channels(payload: &mut Value, channels: &[String]) {
-    if channels.is_empty() || channels.iter().any(|c| c == "minutes") {
-        return;
-    }
-    if let Some(obj) = payload.as_object_mut() {
-        obj.remove("minutes");
-    }
+/// keep the full payload. Not built when it is not sent: a snapshot is built under the lock every event waits for.
+fn sends_minutes(channels: &[String]) -> bool {
+    channels.is_empty() || channels.iter().any(|c| c == "minutes")
 }
 
 #[cfg(test)]
@@ -254,16 +253,13 @@ mod trim_tests {
 
     #[test]
     fn a_subscription_gets_minutes_only_by_asking_and_a_one_shot_read_keeps_everything() {
-        let full = json!({"summary": {}, "trend": [1], "minutes": [1]});
-        let mut view = full.clone();
-        trim_to_channels(&mut view, &["summary".into(), "trend".into()]);
+        let id = Identity { stream_id: "s", durable_stream_id: "d", runtime_epoch: 1 };
+        let of = |channels: &[&str]| snapshot(&id, &InstrumentKey::new("shioaji", "STK", "2330"), "2026-10-15", "DAY", None, None, None, 1, 0,
+            Value::Null, Value::Null, &channels.iter().map(|c| c.to_string()).collect::<Vec<_>>());
+        let view = of(&["summary", "trend"]);
         assert!(view.get("minutes").is_none() && view.get("trend").is_some());
-        let mut asked = full.clone();
-        trim_to_channels(&mut asked, &["minutes".into()]);
-        assert!(asked.get("minutes").is_some());
-        let mut one_shot = full.clone();
-        trim_to_channels(&mut one_shot, &[]);
-        assert_eq!(one_shot, full);
+        assert!(of(&["minutes"]).get("minutes").is_some());
+        assert!(of(&[]).get("minutes").is_some(), "a one-shot read");
     }
 }
 
@@ -287,22 +283,128 @@ pub fn arrivals(state: &SymbolState) -> Value {
            "trend": state.arrivals.summary_us, "resolution": "epoch_microseconds"})
 }
 
-/// Envelope shared by every delta for one state: identity, the per-state contiguous view sequence, and the trace
-/// the renderer echoes back for UI latency.
-pub fn delta(id: &Identity, state_key: &crate::event::StateKey, generation: u64, view_sequence: u64, delta_type: &str,
-             channels: &[&str], payload: Value, extra: Map<String, Value>) -> Value {
+/// An object of values that are moved into it. `json!({"k": value})` walks and copies every value again: on the ingest
+/// path, under the lock every event waits for, the copies of a frame cost several times what making it did.
+pub fn object<const N: usize>(fields: [(&str, Value); N]) -> Value {
+    Value::Object(fields.into_iter().map(|(name, value)| (name.to_owned(), value)).collect())
+}
+
+/// A message to one client: its payload is written as it is, not copied into another value first.
+#[derive(serde::Serialize)]
+pub struct Message<'a> {
+    #[serde(rename = "type")]
+    pub kind: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub request_id: Option<&'a Value>,
+    pub payload: &'a Value,
+}
+
+impl Message<'_> {
+    pub fn bytes(&self) -> Vec<u8> {
+        serde_json::to_vec(self).unwrap_or_default()
+    }
+}
+
+/// The part of a delta every view gets alike, encoded once: identity, what changed and the payload. What differs by view --
+/// its subscription, its own contiguous sequence -- and the send time are put in front of it (`view_delta`).
+pub fn delta(id: &Identity, state_key: &crate::event::StateKey, generation: u64, delta_type: &str,
+             channels: &[&str], payload: &Value, extra: &Map<String, Value>) -> Vec<u8> {
+    #[derive(serde::Serialize)]
+    struct Body<'a> {
+        symbol: String,
+        source: &'a str,
+        market: &'a str,
+        code: &'a str,
+        trading_date: &'a str,
+        session: &'a str,
+        stream_id: &'a str,
+        daemon_instance_id: &'a str,
+        runtime_epoch: u64,
+        generation: u64,
+        delta_type: &'a str,
+        channels: &'a [&'a str],
+        payload: &'a Value,
+    }
     let instrument = &state_key.instrument;
-    let mut out = json!({
-        "symbol": instrument.wire(), "source": instrument.source, "market": instrument.market, "code": instrument.code,
-        "trading_date": state_key.session.trading_date, "session": state_key.session.session,
-        "stream_id": id.stream_id, "daemon_instance_id": id.stream_id, "runtime_epoch": id.runtime_epoch,
-        "generation": generation, "sequence": view_sequence, "watermark": view_sequence,
-        "delta_type": delta_type, "channels": channels, "payload": payload,
-    });
-    if let Some(obj) = out.as_object_mut() {
-        obj.extend(extra);
+    let body = Body { symbol: instrument.wire(), source: &instrument.source, market: &instrument.market, code: &instrument.code,
+        trading_date: &state_key.session.trading_date, session: &state_key.session.session, stream_id: id.stream_id,
+        daemon_instance_id: id.stream_id, runtime_epoch: id.runtime_epoch, generation, delta_type, channels, payload };
+    let mut out = serde_json::to_vec(&body).unwrap_or_default();
+    out.pop();
+    for (name, value) in extra {
+        out.push(b',');
+        serde_json::to_writer(&mut out, name).expect("a string encodes");
+        out.push(b':');
+        serde_json::to_writer(&mut out, value).expect("a value encodes");
+    }
+    out.push(b'}');
+    out
+}
+
+/// When a delta's event was received and sent, echoed by the renderer for UI latency: (version, backend_received_us,
+/// a_received_us, a_sent_us).
+pub type DeltaTrace = (u64, u64, u64, u64);
+
+/// One view's delta: `body` (`delta`) with the view's own fields in front.
+pub fn view_delta(subscription_id: &str, sequence: u64, trace: Option<DeltaTrace>, body: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(body.len() + 256);
+    out.extend_from_slice(b"{\"subscription_id\":");
+    serde_json::to_writer(&mut out, subscription_id).expect("a string encodes");
+    out.extend_from_slice(format!(",\"sequence\":{sequence},\"watermark\":{sequence},").as_bytes());
+    if let Some((version, backend, received, sent)) = trace {
+        out.extend_from_slice(format!("\"trace\":{{\"version\":{version},\"backend_received_us\":{backend},\"a_received_us\":{received},\"a_sent_us\":{sent}}},").as_bytes());
+    }
+    out.extend_from_slice(&body[1..]);
+    out
+}
+
+/// The message carrying one view delta, or several in one batch.
+pub fn delta_message(items: &[Vec<u8>]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(items.iter().map(|i| i.len() + 1).sum::<usize>() + 64);
+    match items {
+        [one] => {
+            out.extend_from_slice(b"{\"type\":\"view.delta\",\"payload\":");
+            out.extend_from_slice(one);
+            out.push(b'}');
+        }
+        many => {
+            out.extend_from_slice(b"{\"type\":\"view.delta.batch\",\"payload\":{\"items\":[");
+            for (i, item) in many.iter().enumerate() {
+                if i > 0 {
+                    out.push(b',');
+                }
+                out.extend_from_slice(item);
+            }
+            out.extend_from_slice(b"]}}");
+        }
     }
     out
+}
+
+#[cfg(test)]
+mod delta_tests {
+    use super::*;
+    use crate::event::{SessionKey, StateKey};
+
+    #[test]
+    fn a_views_delta_is_the_shared_body_with_its_own_fields() {
+        let key = StateKey { instrument: InstrumentKey::new("shioaji", "STK", "2330"), session: SessionKey { trading_date: "2026-09-29".into(), session: "DAY".into() } };
+        let id = Identity { stream_id: "s", durable_stream_id: "d", runtime_epoch: 7 };
+        let extra: Map<String, Value> = [("durable_sequence".to_string(), json!(9)), ("\"odd".to_string(), json!(null))].into_iter().collect();
+        let body = delta(&id, &key, 3, "trade.frame", &["summary", "trades"], &json!({"summary": {"current": 1.5}}), &extra);
+        let one: Value = serde_json::from_slice(&view_delta("sub-\"1", 12, Some((5, 1, 2, 3)), &body)).unwrap();
+        assert_eq!(one, json!({"subscription_id": "sub-\"1", "sequence": 12, "watermark": 12,
+            "trace": {"version": 5, "backend_received_us": 1, "a_received_us": 2, "a_sent_us": 3},
+            "symbol": "shioaji:STK:2330", "source": "shioaji", "market": "STK", "code": "2330", "trading_date": "2026-09-29", "session": "DAY",
+            "stream_id": "s", "daemon_instance_id": "s", "runtime_epoch": 7, "generation": 3, "delta_type": "trade.frame",
+            "channels": ["summary", "trades"], "payload": {"summary": {"current": 1.5}}, "durable_sequence": 9, "\"odd": null}));
+        let plain = view_delta("v", 1, None, &body);
+        assert!(serde_json::from_slice::<Value>(&plain).unwrap().get("trace").is_none());
+        let single: Value = serde_json::from_slice(&delta_message(std::slice::from_ref(&plain))).unwrap();
+        assert_eq!((single["type"].as_str(), single["payload"]["sequence"].as_u64()), (Some("view.delta"), Some(1)));
+        let batch: Value = serde_json::from_slice(&delta_message(&[plain.clone(), plain])).unwrap();
+        assert_eq!((batch["type"].as_str(), batch["payload"]["items"].as_array().map(Vec::len)), (Some("view.delta.batch"), Some(2)));
+    }
 }
 
 #[cfg(test)]
@@ -344,3 +446,4 @@ mod tests {
         assert_eq!(with_average[1]["average_price"], 100.5, "the quote's newer running average is the forming minute's 均價");
     }
 }
+

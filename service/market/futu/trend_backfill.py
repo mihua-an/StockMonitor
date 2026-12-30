@@ -18,6 +18,7 @@ import time
 from datetime import datetime, timezone
 from typing import Any, Callable, Iterable
 
+from service.market.futu.instrument_code import market_of
 from service.market.shared.session_identity_contract import futu_partition_date
 from service.platform import remediation
 
@@ -28,10 +29,6 @@ RETRY_SECONDS = 60.0            # after a failed read of a code
 # OpenD paces high-frequency reads (get_rt_data among them); one cycle's reads at most this often, whatever happens, so
 # a code whose read keeps failing never turns into a call on every 0.2 s worker cycle.
 MIN_CALL_INTERVAL_SECONDS = 2.0
-
-
-def _market_of(code: str) -> str:
-    return code.split(".", 1)[0].upper() if "." in code else "US"
 
 
 def _normalized(codes: Iterable[str]) -> set[str]:
@@ -98,7 +95,7 @@ class FutuTrendBackfill:
         cutoff_ns = self._clock_ns()
         sent = 0
         for code in due:
-            market = _market_of(code)
+            market = market_of(code)
             operation = remediation.emitter().begin(
                 component="futu_trend_backfill", mechanism_id="provider.futu_trend_backfill", trigger_reason="late_join",
                 identity={"source": "futu", "market": market, "code": code,

@@ -26,9 +26,11 @@ const http = require("node:http");
 const { AsyncLocalStorage } = require("node:async_hooks");
 
 const { loadRuntime } = require("../../service/platform/js/launch_runtime.js");
+const { logSessionPath } = require("../../service/platform/js/log_session.js");
 const runtimeCredentials = require("../../service/platform/js/runtime_credentials.js");
+const { LOOPBACK_HOST } = require("../../config/js/network_config.js");
 const { sourceSettings, sourceEnabled } = require("../../config/js/source_settings.js");
-const { createControllerClient } = require("../main/controller_client.js");
+const { createControllerClient, createStartupOutcomes } = require("../main/controller_client.js");
 const { createApiEndpoints } = require("../main/api_endpoints.js");
 const { createClientAuthentication } = require("../main/client_auth.js");
 const { createProductCatalogStore } = require("../main/product_catalog_store.js");
@@ -40,17 +42,16 @@ const { createProviderSdk } = require("../main/provider_sdk.js");
 const { StartupCoordinator, STARTUP_UNITS } = require("../main/startup_lifecycle.js");
 const { createIpcRouter } = require("../main/ipc_router.js");
 const { CHANNELS, channelRule, DETACHED_WINDOWS, PAGES } = require("../main/ipc_contract.js");
-const { TRUSTED_PAGES } = require("../main/renderer_release_manager.js");
+const { CSP_PLACEHOLDER } = require("../main/renderer_assets.js");
+const { SIMULATOR_FRAME, TRUSTED_PAGES } = require("../main/renderer_release_manager.js");
 const {
   registerRuntimeIpc, registerWindowIpc, registerMonitoringIpc, registerTradeIpc, registerWatchPageIpc, registerSettingsIpc,
 } = require("../main/ipc_registration.js");
-const { MARKET_RUNTIME_START_MAX_MS, START_ALL_TIMEOUT_MS } = require("../../config/js/startup_budget.js");
 const { AccessDenied, accessConfig, createAccessVerifier, sameOrigin, needsSameOrigin, requestHost } = require("./access_auth.js");
 const { proxyHttp, proxyUpgrade } = require("./proxy.js");
 
 const RENDERER_DIR = path.resolve(__dirname, "..", "renderer");
 const SHIM_FILE = path.join(__dirname, "desktop_api.js");
-const CSP_PLACEHOLDER = "__STOCKMONITOR_CONNECT_SOURCES__";
 const PROXIED_SERVICES = new Set(["realtime_api", "app_api", "market_runtime"]);
 const MAX_IPC_BODY = 256 * 1024;
 const CLIENT_IDLE_MS = 10 * 60 * 1000;
@@ -93,7 +94,7 @@ function readBody(req, limit) {
   });
 }
 
-// One renderer static file, confined to ui/renderer; HTML only for the trusted pages.
+// One renderer static file, confined to ui/renderer; HTML only for the trusted pages and 交易模擬's frame.
 function rendererFile(urlPath) {
   let decoded;
   try { decoded = decodeURIComponent(urlPath); } catch { /* not an error: an undecodable path names no renderer file (404) */ return null; }
@@ -103,7 +104,7 @@ function rendererFile(urlPath) {
   const resolved = path.resolve(RENDERER_DIR, relative);
   if (!resolved.startsWith(RENDERER_DIR + path.sep)) return null;
   // Top-level HTML is a page and must be a trusted one; HTML below it (pages/*.html) is a fragment app.js fetches.
-  if (resolved.endsWith(".html") && path.dirname(resolved) === RENDERER_DIR && !TRUSTED_PAGES.includes(path.basename(resolved))) return null;
+  if (resolved.endsWith(".html") && path.dirname(resolved) === RENDERER_DIR && ![...TRUSTED_PAGES, SIMULATOR_FRAME].includes(path.basename(resolved))) return null;
   return resolved;
 }
 
@@ -135,35 +136,8 @@ function createWebGateway({ env = process.env, logger = console, host, port } = 
     for (const client of clients.values()) pushTo(client, channel, payload);
   }
 
-  // ---- Health's start outcome, the way app_lifecycle_controller.js waits for it --------------------------------
-  async function waitForHealthStartup(serviceIds, timeoutMs) {
-    const deadline = Date.now() + timeoutMs;
-    let last = {};
-    while (Date.now() < deadline) {
-      const snapshot = await controllerClient.getStartupStatus(Math.max(1, Math.min(1500, deadline - Date.now())));
-      const wanted = snapshot?.attempt?.generation ?? null;
-      const steps = serviceIds.map((sid) => [sid, snapshot?.services?.[sid]]);
-      last = Object.fromEntries(steps);
-      const current = (step) => wanted === null || Number(step.attempt) === Number(wanted);
-      if (!snapshot?.storage_move && steps.every(([, step]) => step && ["ready", "skipped", "failed"].includes(step.status) && current(step))) {
-        const failed = steps.filter(([, step]) => step.status === "failed");
-        if (failed.length) return { status: "failed", detail: failed.map(([sid, step]) => `${sid}: ${step.error || "failed"}`).join("; ") };
-        return { status: steps.every(([, step]) => step.status === "skipped") ? "skipped" : "ready", detail: "" };
-      }
-      await new Promise((resolve) => setTimeout(resolve, 250));
-    }
-    return { status: "timeout", detail: `Health startup status did not settle (${serviceIds.filter((sid) => !last[sid]).join(", ") || serviceIds.join(", ")})` };
-  }
-  const outcomes = new Map();
-  function startOutcome(name, serviceIds, timeoutMs) {
-    if (!outcomes.has(name)) {
-      outcomes.set(name, waitForHealthStartup(serviceIds, timeoutMs).then((step) => {
-        if (step.status !== "ready") outcomes.delete(name);
-        return step;
-      }, (error) => { outcomes.delete(name); throw error; }));
-    }
-    return outcomes.get(name);
-  }
+  // ---- Health's start outcomes, waited for as Electron main does -------------------------------------------------
+  const startupOutcomes = createStartupOutcomes({ getStartupStatus: (timeoutMs) => controllerClient.getStartupStatus(timeoutMs) });
 
   // ---- the catalog, product operations, stores (the same modules Electron main composes) ------------------------
   const productCatalogStore = createProductCatalogStore({
@@ -172,21 +146,27 @@ function createWebGateway({ env = process.env, logger = console, host, port } = 
   });
   const productOperations = createProductOperations({ fetch: authenticatedFetch, urlFor, productCatalogStore, sourceEnabled });
   const watchPageStore = createWatchPageStore(runtime.projectRoot, { catalog: productCatalogStore });
-  const { submitGoogleFormTrade } = createTradeForm({ fetch: authenticatedFetch });
+  // An answer that is not the form's confirmation page is kept in this gateway run's own log folder
+  // (LOG_ROOT/<run id>, on the server): the browser is never sent it, and it goes when that run's logs are pruned.
+  const { submitGoogleFormTrade } = createTradeForm({ fetch: authenticatedFetch, urlFor,
+    unconfirmedPagePath: (name) => logSessionPath(name, { env }) });
   const providerSdk = createProviderSdk({ controllerClient, logger });
 
   // ---- one startup coordinator per page load: the overlay of each browser tab shows its own start ---------------
   // The backend units are settled from Health's start outcome (the backend was started by Health, not by this page);
-  // the renderer units are the page's own reports, exactly as on the desktop.
+  // the renderer units are the page's own reports, exactly as on the desktop. As there, the page is ready once the
+  // business APIs serve and the catalog was read: a provider starts after Market Runtime, whose WAL replay can run for
+  // hours, so its rows settle behind the open App.
   async function settleBackendUnits(coordinator, client) {
     coordinator.completeStep("electron_ready", "網頁閘道");
     coordinator.completeStep("window_shell", "瀏覽器分頁");
-    const backend = await startOutcome("backend", ["app_api", "realtime_api"], START_ALL_TIMEOUT_MS);
+    const backend = await startupOutcomes.outcome("backend");
     for (const id of ["fastapi_process", "fastapi_listener", "fastapi_api"]) {
       if (backend.status === "ready") coordinator.completeStep(id, "Health 已啟動");
       else coordinator.failStep(id, backend.detail || backend.status);
     }
     if (backend.status !== "ready") {
+      logger.error?.(`[WEB] the business APIs did not start: ${backend.status} ${backend.detail}`);
       coordinator.markProgress("BACKEND_FAILED", null, backend.detail || backend.status);
       return;
     }
@@ -199,21 +179,26 @@ function createWebGateway({ env = process.env, logger = console, host, port } = 
       coordinator.failStep("product_catalog_parquet", String(error.message || error));
       coordinator.failStep("product_search_index", "商品目錄未載入");
     }
-    const provider = async (name, serviceIds, steps) => {
-      const outcome = await startOutcome(name, serviceIds, START_ALL_TIMEOUT_MS);
-      for (const id of steps) {
-        if (outcome.status === "ready") coordinator.completeStep(id, "Health 已啟動");
-        else if (outcome.status === "skipped") coordinator.skipStep(id, "來源未啟用");
-        else coordinator.degradeStep(id, outcome.detail || outcome.status);
-      }
-    };
-    await Promise.all([
-      provider("shioaji", ["provider_shioaji"], ["shioaji_daemon", "shioaji_attach", "live_ingress"]),
-      provider("futu", ["provider_futu"], ["moomoo_daemon", "moomoo_attach"]),
-    ]);
     coordinator.skipStep("futu_catalog_refresh", "網頁版由後端維護商品主檔");
     coordinator.markProgress("BACKEND_READY", "backend_ready_at");
     pushTo(client, "backend-ready", null);
+    await Promise.all([
+      settleProviderUnits(coordinator, "shioaji", ["shioaji_daemon", "shioaji_attach", "live_ingress"]),
+      settleProviderUnits(coordinator, "futu", ["moomoo_daemon", "moomoo_attach"]),
+    ]);
+  }
+
+  async function settleProviderUnits(coordinator, name, steps) {
+    for (const id of steps) coordinator.startStep(id, "等待 Health 啟動，不阻塞主介面");
+    const outcome = await startupOutcomes.outcome(name);
+    if (outcome.status === "failed" || outcome.status === "timeout") {
+      logger.warn?.(`[WEB] provider ${name} did not start: ${outcome.status} ${outcome.detail}`);
+    }
+    for (const id of steps) {
+      if (outcome.status === "ready") coordinator.completeStep(id, "Health 已啟動");
+      else if (outcome.status === "skipped") coordinator.skipStep(id, "來源未啟用");
+      else coordinator.degradeStep(id, outcome.detail);
+    }
   }
 
   function clientFor(id, page) {
@@ -309,10 +294,8 @@ function createWebGateway({ env = process.env, logger = console, host, port } = 
   });
   registerMonitoringIpc(router, {
     startupCoordinator,
-    marketRuntimeReady: () => startOutcome("market_runtime", ["market_runtime"], MARKET_RUNTIME_START_MAX_MS)
-      .then((step) => ({ status: step.status, detail: step.detail || "" })),
-    futuProviderReady: () => startOutcome("futu", ["provider_futu"], START_ALL_TIMEOUT_MS)
-      .then((step) => ({ status: step.status, detail: step.detail || "" })),
+    marketRuntimeReady: () => startupOutcomes.rendererOutcome("market_runtime"),
+    futuProviderReady: () => startupOutcomes.rendererOutcome("futu"),
     readExternalHealthSupervisor: async () => {
       const status = await controllerClient.getStatus(1500).catch((error) => { logger.warn?.("[WEB] Health status read failed", error); return null; });
       return status ? { schema: "stock-monitor-external-health-v2", healthy: status.ok === true, state: status.stopping ? "STOPPING" : "RUNNING",
@@ -425,7 +408,10 @@ function createWebGateway({ env = process.env, logger = console, host, port } = 
     }
     const ext = path.extname(file).toLowerCase();
     const headers = { "content-type": CONTENT_TYPES[ext] || "application/octet-stream", "cache-control": "no-cache", ...SECURITY_HEADERS };
-    if (ext === ".html" && path.dirname(file) === RENDERER_DIR) {
+    if (path.basename(file) === SIMULATOR_FRAME) {
+      // 交易模擬's page is shown inside the App's own pages, and is given no desktopAPI.
+      Object.assign(headers, { "content-security-policy": "frame-ancestors 'self'", "x-frame-options": "SAMEORIGIN", "cache-control": "no-store" });
+    } else if (ext === ".html" && path.dirname(file) === RENDERER_DIR) {
       const hostName = requestHost(req);
       const page = path.basename(file);
       let html = bytes.toString("utf8").split(CSP_PLACEHOLDER).join(`ws://${hostName} wss://${hostName}`);
@@ -525,7 +511,7 @@ function createWebGateway({ env = process.env, logger = console, host, port } = 
 }
 
 async function main() {
-  const host = String(process.env.STOCK_MONITOR_WEB_HOST || "127.0.0.1").trim();
+  const host = String(process.env.STOCK_MONITOR_WEB_HOST || LOOPBACK_HOST).trim();
   const port = Number(process.env.STOCK_MONITOR_WEB_PORT || 8080);
   if (!Number.isInteger(port) || port < 0 || port > 65535) throw new Error(`invalid STOCK_MONITOR_WEB_PORT: ${process.env.STOCK_MONITOR_WEB_PORT}`);
   const gateway = createWebGateway({ host, port });

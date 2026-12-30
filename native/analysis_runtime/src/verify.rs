@@ -1,60 +1,52 @@
-//! `analysis_runtime --verify-partitions <dir>...`: whether each materialized partition's events.jsonl is still the
+//! `analysis_runtime --verify-partitions <dir>...`: whether each materialized partition's events are still the
 //! content its manifest describes. The materializer (materialize.rs) is the writer of both files, so this is the one
 //! place their agreement is checked; the Python history store asks it (historical_store.py) instead of keeping a second
 //! implementation of the hash and the event schema.
 //!
-//! A partition is intact when its manifest names a content hash and an event count, the raw bytes of events.jsonl
-//! hash to that FNV-1a 64, the non-blank lines are that many, and every one of them is a current market event (an
+//! A partition is intact when its manifest names a content hash and an event count, its events (unpacked,
+//! market_runtime partition_events.rs) hash to that FNV-1a 64, the non-blank lines are that many, and every one of them is a current market event (an
 //! older-format line counts as bad, as replay and the dataset builder refuse it). Anything else
 //! is reported as the partition's problem; a reader treats it as a gap, never as complete data.
 
-use std::fs::File;
-use std::io::BufReader;
 use std::path::Path;
 
 use market_runtime::event::MarketEvent;
 use serde_json::{json, Value};
 
-use market_runtime::replay::{check_committed, read_lines, Committed};
+use market_runtime::partition_events;
+use market_runtime::replay::Committed;
 
-/// Reads the events.jsonl of the partition in `dir` once: each non-blank line goes to `each` with its 1-based line
-/// number (blank lines counted), and the bytes are checked against the partition's manifest (replay::read_lines and
-/// check_committed, the rule replay applies). Err: the file cannot be read, the first error `each` returns, or the
-/// manifest does not vouch for the bytes (NOT_COMMITTED, CORRUPT: truncated, extended or changed). The one reader of
-/// a materialized partition in Rust B.
-pub fn read_partition(dir: &Path, each: impl FnMut(u64, &[u8]) -> Result<(), String>) -> Result<Committed, String> {
-    let path = dir.join("events.jsonl");
-    let file = File::open(&path).map_err(|e| format!("NOT_AVAILABLE: {}: {e}", path.display()))?;
-    let (lines, hash) = read_lines(BufReader::with_capacity(1 << 20, file), |e| format!("NOT_AVAILABLE: {}: {e}", path.display()), each)?;
-    check_committed(&path, lines, hash).map_err(|e| format!("{}: {e}", path.display()))
+/// The events of the committed partition in `dir`, in file order, and what its manifest committed. Err: what
+/// `partition_events::read` refuses, or a line that is no current market event (an older format included).
+pub fn committed_partition(dir: &Path) -> Result<(Vec<MarketEvent>, Committed), String> {
+    let mut events = Vec::new();
+    let committed = partition_events::read(dir, |number, line| {
+        let event = MarketEvent::decode_slice(line)
+            .map_err(|e| format!("{} line {number} is undecodable: {}", dir.display(), e.reason()))?;
+        events.push(event);
+        Ok::<(), String>(())
+    })?;
+    Ok((events, committed))
 }
 
-/// The events of the committed partition in `dir`, in file order. Err: what `read_partition` refuses, or a line that
-/// is no current market event (an older format included).
+/// `committed_partition` for a reader of the events alone.
 pub fn committed_events(dir: &Path) -> Result<Vec<MarketEvent>, String> {
-    let mut events = Vec::new();
-    read_partition(dir, |number, line| {
-        let event = MarketEvent::decode_slice(line)
-            .map_err(|e| format!("{} line {number} is undecodable: {}", dir.join("events.jsonl").display(), e.reason()))?;
-        events.push(event);
-        Ok(())
-    })?;
-    Ok(events)
+    committed_partition(dir).map(|(events, _)| events)
 }
 
 /// The verdict on one partition directory: `problem` is "" when intact.
 pub fn partition(dir: &Path) -> Value {
     let name = dir.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
     let (mut lines, mut bad) = (0u64, 0u64);
-    let read = read_partition(dir, |_, line| {
+    let read = partition_events::read(dir, |_, line| {
         lines += 1;
         if MarketEvent::decode_slice(line).is_err() {
             bad += 1;
         }
-        Ok(())
+        Ok::<(), String>(())
     });
     let problem = match read {
-        _ if bad > 0 => format!("{bad} undecodable lines in events.jsonl of {name}"),
+        _ if bad > 0 => format!("{bad} undecodable lines in the events of {name}"),
         Ok(_) => String::new(),
         Err(error) => error,
     };
@@ -73,7 +65,9 @@ mod tests {
 
     fn write(dir: &Path, events: &str, manifest: Value) {
         std::fs::create_dir_all(dir).unwrap();
-        std::fs::write(dir.join("events.jsonl"), events).unwrap();
+        let mut writer = partition_events::Writer::create(dir).unwrap();
+        std::io::Write::write_all(&mut writer, events.as_bytes()).unwrap();
+        writer.finish().unwrap();
         std::fs::write(dir.join("manifest.json"), manifest.to_string()).unwrap();
     }
 
@@ -89,6 +83,11 @@ mod tests {
         let dir = root.join("good");
         write(&dir, &good, json!({"event_count": 2, "content_hash_fnv1a64": hash(&good)}));
         assert_eq!(partition(&dir)["problem"], "");
+        // What else the manifest says of those bytes comes with them, from the one read that vouched for them.
+        write(&dir, &good, json!({"event_count": 2, "content_hash_fnv1a64": hash(&good), "completeness": "complete", "volume_gaps": 3}));
+        let (events, committed) = committed_partition(&dir).unwrap();
+        assert_eq!((events.len(), committed.lines, committed.content_hash.clone()), (2, 2, hash(&good)));
+        assert_eq!((committed.manifest["completeness"].as_str(), committed.manifest["volume_gaps"].as_u64()), (Some("complete"), Some(3)));
 
         // One valid event changed into another valid event: same line count, only the hash can tell.
         let changed = good.replacen("\"sequence\":1", "\"sequence\":7", 1);

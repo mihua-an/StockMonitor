@@ -84,6 +84,10 @@ class FutuProviderPort(Protocol):
 
     def advance_context_generation(self, generation: int) -> int: ...
 
+    def feed_stopped_ns(self) -> int: ...
+
+    def report_feed_gap(self, from_ns: int, to_ns: int) -> bool: ...
+
     def reset_lane_activity(self) -> None: ...
 
 
@@ -290,15 +294,19 @@ class FutuOpenDLifecycle:
         o = self.provider
         s = self.state
         # OpenD not answering, or the quote context lost, is one recovery -- open until a new context completes
-        # its first cycle (handlers installed, plan subscribed). The first start is not one: nothing was lost yet.
+        # its first cycle (handlers installed, plan subscribed). So is an OpenD that is not up when the provider starts:
+        # every US event until it is up is missing, and nothing else says so.
         recovery = Recovery(component="futu_opend", mechanism_id="provider.futu_opend_reconnect")
         ever_connected = False
         try:
             retry_seconds = 1.0
             while not self._stop.is_set():
                 if not _opend_port_reachable(o.host, o.port):
-                    if ever_connected:
-                        recovery.failed("opend_unreachable", identity={"host": o.host, "port": o.port})
+                    if not recovery.open:
+                        _failure_log.warning("[FUTU] OpenD not reachable at %s:%s: no Futu data until it is%s", o.host, o.port,
+                                             "" if ever_connected else " (not connected since this provider started)")
+                    recovery.failed("opend_unreachable" if ever_connected else "opend_not_up_at_start",
+                                    identity={"host": o.host, "port": o.port})
                     with self._lock:
                         s.connected = False
                         s.opend_reachable = False
@@ -321,6 +329,8 @@ class FutuOpenDLifecycle:
                         call.detail["host"] = o.host
                         call.detail["port"] = o.port
                         context = s.sdk.OpenQuoteContext(host=o.host, port=o.port)
+                    # Read before this context can deliver: what came until now is the last there was.
+                    feed_stopped: int | None = o.feed_stopped_ns()
                     with self._lock:
                         s.context = context
                         s.connected = True
@@ -364,13 +374,18 @@ class FutuOpenDLifecycle:
                             s.poll_count += 1
                             s.last_cycle_ms = round((time.perf_counter() - started) * 1000.0, 2)
                             generation = s.context_generation
-                        if not ever_connected:
-                            ever_connected = True
-                        elif cycle_ok:
-                            # The new context has run a whole cycle -- plan subscribed, maintenance done: only then is
-                            # the reconnect over (whatever the steps did would otherwise close it as succeeded).
-                            recovery.finish("succeeded", identity={"host": o.host, "port": o.port,
-                                                                   "context_generation": generation})
+                        ever_connected = True
+                        if feed_stopped is not None and cycle_ok:
+                            since = feed_stopped
+                            # Said once per context, when its first codes are subscribed (pending until then).
+                            if self.run_operation("feed_gap", lambda: {"ok": True} if o.report_feed_gap(since, time.time_ns())
+                                                  else {"ok": False, "pending": True}):
+                                feed_stopped = None
+                        # The new context has run a whole cycle -- plan subscribed, maintenance done: only then is
+                        # the reconnect over (whatever the steps did would otherwise close it as succeeded).
+                        if cycle_ok and recovery.finish("succeeded", identity={"host": o.host, "port": o.port,
+                                                                               "context_generation": generation}):
+                            _failure_log.warning("[FUTU] OpenD at %s:%s answers again: connected and subscribed", o.host, o.port)
                         self._wake.wait(o.poll_seconds)
                         self._wake.clear()
                 except Exception as exc:
@@ -379,13 +394,11 @@ class FutuOpenDLifecycle:
                         lost = s.connected
                         s.connected = False
                         generation = s.context_generation
-                    if ever_connected:
-                        recovery.failed("connection_lost" if lost else "context_open_failed",
-                                        identity={"host": o.host, "port": o.port, "context_generation": generation},
-                                        detail={"error": f"{type(exc).__name__}: {exc}"[:300]})
-                    else:
-                        # Before the first context ran a cycle nothing was lost (no recovery), but the open failed.
+                    if not ever_connected:
                         record_failure(_failure_log, f"opening the first Futu quote context at {o.host}:{o.port}", exc)
+                    recovery.failed("connection_lost" if lost else "context_open_failed",
+                                    identity={"host": o.host, "port": o.port, "context_generation": generation},
+                                    detail={"error": f"{type(exc).__name__}: {exc}"[:300]})
                     self.close_context()
                     self._stop.wait(retry_seconds)
                     retry_seconds = min(30.0, retry_seconds * 2.0)

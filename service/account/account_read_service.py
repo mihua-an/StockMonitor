@@ -1,16 +1,34 @@
 from __future__ import annotations
 
+import csv
+import io
 import json
+from dataclasses import dataclass
+from decimal import Decimal, InvalidOperation
 from typing import Any, Iterable
 
 from service.account.accounting_core import ZERO
 from service.account.account_types import ledger_decimal
-from service.account.trade_metrics import entry_band, entry_minute, invested_amount, return_rate
+from service.account.trade_metrics import clock_minute, entry_band, invested_amount, return_rate
 import logging
 from service.platform.failure_record import record_failure
 
 
 _failure_log = logging.getLogger(__name__)
+
+
+@dataclass(frozen=True)
+class Security:
+    name: str
+    market: str   # tse / otc
+
+
+def stock_name(securities: dict[str, Security], market: str, code: str) -> str:
+    """What a stock is called: its name in the security master ("" without one), 美股 its symbol."""
+    if market == "美股":
+        return code
+    security = securities.get(code.upper())
+    return security.name if security else ""
 
 
 class AccountReadService:
@@ -20,32 +38,37 @@ class AccountReadService:
     command service remains the single state authority and exposes these reads
     through its existing public API.
     """
-    def _stock_names(self) -> dict[str, str]:
-        def read_names() -> dict[str, str]:
-            names: dict[str, str] = {}
-            if self.security_master_path is None or not self.security_master_path.exists():
-                return names
-            try:
-                import csv
-                import io
+    def read_securities(self) -> dict[str, Security]:
+        """code -> Security of the local security master (what the provider wrote of Shioaji's contracts), the only
+        source of names here; {} before the provider has written one. Its rows are read once per version of the file:
+        one page asks for them several times. A master that cannot be read raises."""
+        path = self.security_master_path
+        if path is None:
+            return {}
+        from service.platform.atomic_files import read_text_shared
 
-                from service.platform.atomic_files import read_text_shared
+        try:
+            info = path.stat()
+            stamp = (info.st_mtime_ns, info.st_size)
+            held = self._securities_read
+            if held is not None and held[0] == stamp:
+                return held[1]
+            # Opened with delete sharing: the provider replaces the master while this reads it.
+            text = read_text_shared(path, "utf-8-sig")
+        except FileNotFoundError:  # not an error: no security master yet; names are blank until the provider writes it
+            return {}
+        securities = {code: Security(str(row.get("name") or "").strip(), str(row.get("market") or "").strip().lower())
+                      for row in csv.DictReader(io.StringIO(text, newline="")) if (code := str(row.get("code") or "").strip().upper())}
+        self._securities_read = (stamp, securities)
+        return securities
 
-                # Opened with delete sharing: the provider replaces the master while this reads it.
-                text = read_text_shared(self.security_master_path, "utf-8-sig")
-                for row in csv.DictReader(io.StringIO(text, newline="")):
-                    code = str(row.get("code") or "").strip().upper()
-                    name = str(row.get("name") or "").strip()
-                    if code and name:
-                        names[code] = name
-            except Exception as exc:
-                record_failure(_failure_log, "reading stock names for the account view", exc)
-            return names
-
-        names = read_names()
-
-        # 商品名稱只讀取 Shioaji contracts 產生的本機 security master。
-        return names
+    def _securities(self) -> dict[str, Security]:
+        """read_securities for a screen: one that cannot be read is recorded, and the page shows without names."""
+        try:
+            return self.read_securities()
+        except Exception as exc:
+            record_failure(_failure_log, "reading stock names for the account view", exc)
+            return {}
 
     def _sync_times(self) -> dict[str, Any]:
         """The last attempt and the last fully successful sync are stored separately; the screen shows the
@@ -103,7 +126,7 @@ class AccountReadService:
         rows returned are parsed, for their fills. While the materialization is not CURRENT, fee / tax are null
         (unavailable), never computed by a second path.
         """
-        names = self._stock_names()
+        securities = self._securities()
         where: list[str] = []
         params: list[Any] = []
         if trade_ids is not None:
@@ -164,7 +187,7 @@ class AccountReadService:
                 "market": row["market"],
                 "action": row["action"],
                 "code": row["code"],
-                "name": row["code"] if row["market"] == "美股" else names.get(str(row["code"]), ""),
+                "name": stock_name(securities, row["market"], row["code"]),
                 "trade_info": row["trade_info"],
                 "time": row["trade_time"],
                 "qty": self._number(qty),
@@ -172,7 +195,8 @@ class AccountReadService:
                 "gross_amount": self._number(gross),
                 "fee": self._number(costs["fee"]) if costs else (0 if current else None),
                 "tax": self._number(costs["tax"]) if costs else (0 if current else None),
-                "is_daytrade": "當沖" in costs["trade_types"] if costs else False,
+                # 一般 / 當沖, or both when a trade was split between them; empty while the ledger awaits its rebuild.
+                "trade_types": sorted(costs["trade_types"]) if costs else [],
                 # Who entered it: "paper_match" = a 模擬下單 fill (with its order), else typed in / synced.
                 **self._trade_origin(row),
                 "fills": [
@@ -193,14 +217,14 @@ class AccountReadService:
                 "fill_reason": str(raw.get("reason") or "")}
 
     def get_positions(self) -> list[dict[str, Any]]:
-        names = self._stock_names()
+        securities = self._securities()
         with self._connection(caller="account.read.positions") as conn:
             rows = conn.execute("SELECT * FROM positions ORDER BY market,code").fetchall()
         return [
             {
                 "market": row["market"],
                 "code": row["code"],
-                "name": row["code"] if row["market"] == "美股" else names.get(str(row["code"]), ""),
+                "name": stock_name(securities, row["market"], row["code"]),
                 "qty": self._number(row["qty"]),
                 "cost_amount": self._number(row["cost_amount"]),
                 "avg_cost": self._number(row["avg_cost"]),
@@ -214,14 +238,14 @@ class AccountReadService:
         """Return the in-memory revision without opening SQLite."""
         return int(self._get_meta("positions_revision", "0") or 0)
 
-    def get_realized(self, limit: int | None = 500, *, market: str | None = None,
-                     realized_date: str | None = None) -> list[dict[str, Any]]:
-        """Realized pairs, newest first; `market` / `realized_date` select in SQL, and with a filter `limit` may be None
-        (every pair it selects). `limit` is at most 5000."""
-        names = self._stock_names()
+    def get_realized(self, limit: int | None = 500, *, market: str | None = None, realized_date: str | None = None,
+                     code: str | None = None, trade_type: str | None = None) -> list[dict[str, Any]]:
+        """Realized pairs, newest first: the one read of them. `market`, `realized_date`, `code` and `trade_type` select in
+        SQL, and with a filter `limit` may be None (every pair it selects). `limit` is at most 5000."""
+        securities = self._securities()
         where: list[str] = []
         params: list[Any] = []
-        for clause, value in (("market = ?", market), ("realized_date = ?", realized_date)):
+        for clause, value in (("market = ?", market), ("realized_date = ?", realized_date), ("code = ?", code), ("trade_type = ?", trade_type)):
             if value is not None:
                 where.append(clause)
                 params.append(str(value))
@@ -234,11 +258,12 @@ class AccountReadService:
             params.append(max(1, min(int(limit), 5000)))
         with self._connection(caller="account.read.realized") as conn:
             rows = conn.execute(sql, params).fetchall()
-        return [self._pair_row(row, names) for row in rows]
+        return [self._pair_row(row, securities) for row in rows]
 
-    def _pair_row(self, row: Any, names: dict[str, str]) -> dict[str, Any]:
-        """One realized pair as every answer carries it (每日明細, 配對明細, 當沖分析, 個股數據, 歷史回放's 當沖 list): the
-        ledger's amounts, its 報酬率 (profit over what was put in, trade_metrics), its entry and exit, the entry minute
+    def _pair_row(self, row: Any, securities: dict[str, Security]) -> dict[str, Any]:
+        """One realized pair as every answer carries it (每日明細, 配對明細, 損益分布, 個股數據, 歷史回放's 當沖 list): the
+        ledger's amounts, its 報酬率 (profit over what was put in, trade_metrics), its entry and exit -- each whether it
+        was a buy, the day, the clock as it was entered (HH:MM or HH:MM:SS, "" without one) and the price; a 空 is entered by its sell --, the entry minute
         and entry-time band of a 當沖 (trade_metrics), and the closing_terms its replay prices the pair at the replay price with (core/trade_costs.js)."""
         direction = str(row["direction"] or "")
         trade_type = str(row["trade_type"] or "")
@@ -249,18 +274,22 @@ class AccountReadService:
         profit = ledger_decimal(row["profit"])
         invested = invested_amount(direction, ledger_decimal(row["buy_amount"]), ledger_decimal(row["sell_amount"]))
         roi = return_rate([(profit, invested)])
-        entry_ref, exit_ref = (sell_ref, buy_ref) if direction == "空" else (buy_ref, sell_ref)
-        minute = entry_minute(direction, buy_ref, sell_ref) if trade_type == "當沖" else None
+        realized_date = str(row["realized_date"])
+        # A 當沖's refs are its times, a 一般 pair's its days.
+        buy, sell = ({"buy": side == "buy", "day": realized_date if trade_type == "當沖" else ref, "time": str(row[f"{side}_time"]),
+                      "price": self._number(row[f"{side}_price"])} for side, ref in (("buy", buy_ref), ("sell", sell_ref)))
+        entered, left = (sell, buy) if direction == "空" else (buy, sell)
+        minute = clock_minute(entered["time"]) if trade_type == "當沖" else None
         try:
-            hold_period: int | None = int(float(str(row["hold_period"] or "0")))
-        except ValueError:  # not an error: a hold period that is not a number is shown as unknown
+            hold_period: int | float | None = self._number(Decimal(str(row["hold_period"] or "0")))
+        except InvalidOperation:  # not an error: a hold period that is not a number is shown as unknown
             hold_period = None
         return {
             "id": int(row["id"]),
-            "realized_date": str(row["realized_date"]),
+            "realized_date": realized_date,
             "market": market,
             "code": code,
-            "name": code if market == "美股" else names.get(code, ""),
+            "name": stock_name(securities, market, code),
             "trade_type": trade_type,
             "direction": direction,
             **{key: self._number(row[key]) for key in ("qty", "buy_price", "sell_price", "buy_amount", "sell_amount", "tax", "fee",
@@ -270,45 +299,12 @@ class AccountReadService:
             "invested_amount": self._number(invested),
             "buy_ref": buy_ref,
             "sell_ref": sell_ref,
-            "entry_ref": entry_ref,
-            "exit_ref": exit_ref,
+            **{key: str(row[key]) for key in ("buy_time", "sell_time", "buy_trade_id", "sell_trade_id")},
+            "entry": entered,
+            "exit": left,
             "entry_minute": minute,
             "entry_band": entry_band(minute),
             "hold_period": hold_period,
             "sort_order": int(row["sort_order"] or 0),
             "closing_terms": self.accounting_core.closing_terms(market, code, trade_type),
         }
-
-    def _serialize_daytrade_rows(self, rows: Iterable[Any]) -> list[dict[str, Any]]:
-        names = self._stock_names()
-        return [self._pair_row(row, names) for row in rows]
-
-    def get_daytrade_history(self, market: str = "台股") -> list[dict[str, Any]]:
-        """Every paired day trade of a market, newest first (歷史回放's 交易明細, which narrows them by date and code itself)."""
-        with self._connection(caller="history.daytrade.list") as conn:
-            rows = conn.execute(
-                "SELECT * FROM realized_matches WHERE market=? AND trade_type='當沖' ORDER BY realized_date DESC, sort_order DESC, id DESC",
-                (market,),
-            ).fetchall()
-        return self._serialize_daytrade_rows(rows)
-
-    def get_summary(self) -> dict[str, Any]:
-        """The 帳務 home cards: today / week / month / total / 當沖 realized and the holding cost per market, as
-        AccountAnalyticsService.market_performance computes them (renamed to the cards' tw / us keys)."""
-        with self._connection(caller="account.read.summary") as conn:
-            performance = self.market_performance(conn)
-
-        def pick(field: str) -> dict[str, float]:
-            return {key: float(performance[market][field]) for key, market in (("tw", "台股"), ("us", "美股"))}
-
-        return {
-            "today": pick("today"),
-            "week": pick("week"),
-            "month": pick("month"),
-            "holding_cost": pick("holding_cost"),
-            "realized_total": pick("realized_total"),
-            "daytrade_total": pick("daytrade_profit"),
-            **self._sync_times(),
-            "last_rebuild_at": self._get_meta("last_rebuild_at"),
-        }
-

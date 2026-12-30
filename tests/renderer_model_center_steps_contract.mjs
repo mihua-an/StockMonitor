@@ -22,7 +22,7 @@ assert.ok(idle.every((c) => c.state === "todo" && c.text === null), JSON.stringi
 
 // A finished run: every step done, names only.
 const done = cards(view.renderSteps({ running: false, job: { state: "SUCCEEDED", step: "succeeded" },
-  dataset: { trading_dates: ["2026-10-27"] }, last_success: { trained: ["a", "b"], promoted: ["a"], below_baseline: ["b"] } }));
+  dataset: { trading_dates: ["2026-10-27"] }, last_success: { trained: ["a", "b"], promoted: ["a"], held: { b: "BELOW_VOLATILITY" } } }));
 assert.ok(done.every((c) => c.state === "done" && c.text === null), JSON.stringify(done));
 
 console.log("renderer model center steps contract passed");
@@ -35,6 +35,16 @@ const retry = view.renderToday({ trading_date: "2026-10-28", phase: "RETRY_WAIT"
   seconds_until_next_run: 60 }, 60);
 assert.match(retry, /距離重試/);
 assert.doesNotMatch(retry, /開始/);
+// How the automatic run that did not train its date ended, and whether it is tried again (not 「即將開始訓練」).
+const attempt = { trading_date: "2026-10-27", state: "TIMED_OUT", attempts: 3, gave_up: true };
+const gaveUp = view.renderToday({ trading_date: "2026-10-28", phase: "GAVE_UP", window: {}, unfinished: attempt });
+assert.match(gaveUp, /10\/27 自動訓練/);
+assert.match(gaveUp, /逾時，已試 3 次/);
+assert.match(gaveUp, /不再重試/);
+assert.doesNotMatch(view.renderToday({ trading_date: "2026-10-28", phase: "TRAINING", window: {}, unfinished: attempt }), /逾時/, "it is being tried now");
+// Without a readable setting there is no number of days: not the raw code and 「0 個完整交易日」.
+const unreadable = view.renderToday({ trading_date: "2026-10-28", phase: "SETTINGS_UNREADABLE", error: "x" });
+assert.doesNotMatch(unreadable, /SETTINGS_UNREADABLE|0 個完整交易日/);
 const summary = view.renderSummary({ job: { state: "SUCCEEDED", started_at: "2026-10-28T13:31:03Z", finished_at: "2026-10-28T13:39:08Z" },
   dataset: { samples: 90706, codes: 76, trading_dates: ["a", "b"] } });
 assert.deepEqual([...summary.matchAll(/<small>([^<]*)<\/small>/g)].map((m) => m[1]), ["訓練資料", "完成時間"]);

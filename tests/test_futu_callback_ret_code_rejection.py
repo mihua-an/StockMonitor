@@ -6,6 +6,7 @@ FutuMarketService.status() via self.thin_callback.snapshot()). The data flow
 itself is unchanged: a rejected push is still not submitted/processed.
 """
 
+import time
 from types import SimpleNamespace
 
 from service.market.futu.callback import FutuThinCallbackAdapter
@@ -54,6 +55,23 @@ def test_ret_ok_submits_and_records_no_rejection():
     snap = adapter.snapshot()
     assert snap["rejected"] == 0
     assert snap["last_rejection"] is None
+
+
+def test_the_log_ends_with_the_total_once_rejections_stop(caplog):
+    # The log named the 1st, 10th, 100th ... only: 12-21 ended at 「100000 so far」 whatever came after it.
+    adapter, _handler, _submitted = _install_single_handler()
+    for _ in range(37):
+        adapter._record_rejection("trade", "rust_rejected", "US.NVDA")
+    adapter._record_rejection("quote", "rust_rejected", "US.NVDA")
+    now = time.monotonic()
+    with caplog.at_level("WARNING"):
+        caplog.clear()
+        adapter.settle_rejections(now + 1.0)
+        assert not caplog.records, "still coming in"
+        adapter.settle_rejections(now + 60.0)
+        adapter.settle_rejections(now + 120.0)
+    assert [r.getMessage() for r in caplog.records] == [
+        "[FUTU] trade.rust_rejected rejections stopped: 37 in all since this process started"], "said once; the quote's 1 was the log's last word"
 
 
 def test_ret_code_failure_is_observable_and_not_submitted():

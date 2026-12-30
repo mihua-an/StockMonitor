@@ -7,7 +7,7 @@
 //! through its price fills it at its price. An odd-lot order is matched as 零股交易 said when it was placed (user
 //! 11-13): `direct` never queues and fills at the whole-lot book's best price once that reaches its price (M11);
 //! `queue` waits in the stock's 盤中零股 (the market ODD: its own book and its periodic matches) like a call auction
-//! (M13). Call auctions (pre-open, close, 緩漲緩跌) are resolved by their match.
+//! (M13). Call auctions (the open, the close, 緩漲緩跌) are resolved by their match: the print Rust A marked `auction`.
 //!
 //! Files, all in the paper matching directory (`--paper-dir`):
 //! * `orders.jsonl`  -- paper_account_api is its only writer: one command per line (`new`, `cancel`, `reduce`).
@@ -18,8 +18,14 @@
 //! Determinism: an order enters at the first event after the cursor B had when it read the command (`read` record)
 //! whose Rust A receive time is past the order's acceptance plus the measured exchange delay (O8). A rebuild reads
 //! the `read` records back, so it enters every order at the same event as the live pass did.
+//!
+//! What results.jsonl says of an order is what happened to it (the paper ledger booked it). A rebuild may match
+//! differently -- the matching or the stream it reads changed since -- so an order with recorded fills or a recorded
+//! end takes those, each at its recorded time (`recorded`), and is matched again only after the last of them.
 
+use market_runtime::calendar::{Calendar, Segment};
 use market_runtime::event::{BookLevel, MarketEvent, Payload, CLOCK_CODE};
+use market_runtime::state::Reference;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
@@ -34,8 +40,6 @@ pub const ODD_MARKET: &str = market_runtime::rollover::ODD_MARKET;
 pub const LOT: f64 = 1000.0;
 const ORDERS_FILE: &str = "orders.jsonl";
 const RESULTS_FILE: &str = "results.jsonl";
-/// The close auction ends at 13:30; a ROD still open at 13:31 has expired.
-const EXPIRE_MINUTE: i32 = 13 * 60 + 31;
 const LATENCY_SAMPLES: usize = 101;
 const DEFAULT_DELAY_NS: u64 = 100_000_000;
 const MAX_DELAY_NS: u64 = 5_000_000_000;
@@ -105,6 +109,10 @@ impl State {
             State::Expired => "expired",
             State::Rejected => "rejected",
         }
+    }
+    /// The ended state a `done` record names (`name`).
+    fn named(text: &str) -> Option<Self> {
+        [State::Filled, State::Cancelled, State::Expired, State::Rejected].into_iter().find(|state| state.name() == text)
     }
 }
 
@@ -224,11 +232,40 @@ impl Order {
         match self.price_type {
             PriceType::Limit => self.price,
             PriceType::Market => match self.side {
-                Side::Buy => book.limit_up,
-                Side::Sell => book.limit_down,
+                Side::Buy => book.reference.limit_up,
+                Side::Sell => book.reference.limit_down,
             },
         }
     }
+    /// The first minute after every match that could still fill it: a stock's closing match can be as late as its
+    /// delayed one (13:33), the 盤中零股 matches end with their session (13:30).
+    fn expiry_minute(&self) -> i32 {
+        day_of(if self.queued_odd() { ODD_MARKET } else { MARKET }).last_close() + 1
+    }
+}
+
+/// The day session of `market` (the stock's or its 盤中零股's), from config/trading_sessions.json.
+fn day_of(market: &str) -> &'static Segment {
+    Calendar::bundled().session(SOURCE, market, "DAY").expect("the bundled calendar names the stock and odd-lot day sessions")
+}
+
+/// The Taipei minute of the day an event tells of: its exchange time, or for one without any when Rust A received it.
+fn minute_of(event: &MarketEvent) -> i32 {
+    let ts = if event.exchange_ts_ns > 0 { event.exchange_ts_ns } else { event.a_received_ns as i64 };
+    market_runtime::event::market_local_minute(MARKET, ts).map_or(0, |(_, minute)| minute)
+}
+
+/// Where a stock's day stands, as its own events tell it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Phase {
+    /// Nothing matched yet: through the opening minute the stock is in its opening auction (its 試撮 is never stored,
+    /// so nothing else says so).
+    #[default]
+    Opening,
+    /// 試撮 came: a call auction is collecting orders.
+    Auction,
+    Continuous,
 }
 
 /// The last 五檔 of one instrument and what the module knows of its session.
@@ -236,15 +273,26 @@ impl Order {
 pub struct Book {
     pub bids: Vec<(i64, f64)>,
     pub asks: Vec<(i64, f64)>,
-    /// The book is a call auction's (試撮): pre-open, the close, or an intraday 緩漲緩跌.
-    pub auction: bool,
-    /// 漲停／跌停: only the official values the provider publishes (Reference events); never derived from 昨收.
-    pub limit_up: Option<i64>,
-    pub limit_down: Option<i64>,
+    pub phase: Phase,
+    /// The exchange time of a real book that came during a call auction: the auction is over at that moment, but its
+    /// match, stamped the same moment, can still be on its way (books and prints are two streams).
+    pub settled_ns: Option<i64>,
+    /// The day's facts the provider publishes; 漲停／跌停 are only its official values, never derived from 昨收.
+    pub reference: Reference,
     pub trading_date: String,
 }
 
 impl Book {
+    /// Whether the stock is in a call auction at `minute`: one its events told of, or the closing one, which the calendar
+    /// names (no continuous trading follows it).
+    fn in_auction(&self, minute: i32) -> bool {
+        let day = day_of(MARKET);
+        minute > day.last_continuous() || match self.phase {
+            Phase::Opening => minute <= day.start,
+            Phase::Auction => true,
+            Phase::Continuous => false,
+        }
+    }
     fn best_bid(&self) -> Option<i64> {
         self.bids.first().map(|l| l.0)
     }
@@ -378,6 +426,33 @@ pub struct PaperCheckpoint {
     journal_offset: u64,
 }
 
+/// A fill or the end of an order as results.jsonl holds it.
+#[derive(Debug, Clone, PartialEq)]
+struct Outcome {
+    at_ns: i64,
+    what: Recorded,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+enum Recorded {
+    Fill { n: u32, qty: f64 },
+    Done(State),
+}
+
+impl Outcome {
+    /// The order and what the record says of it; None for a record of another kind.
+    fn of(record: &Value) -> Option<(String, Self)> {
+        let order_id = record["order_id"].as_str()?;
+        let at_ns = record["exchange_ts_ns"].as_i64()?;
+        let what = match record["type"].as_str()? {
+            "fill" => Recorded::Fill { n: record["id"].as_str()?.rsplit_once("-F")?.1.parse().ok()?, qty: record["qty"].as_f64()? },
+            "done" => Recorded::Done(State::named(record["state"].as_str()?)?),
+            _ => return None,
+        };
+        Some((order_id.to_string(), Self { at_ns, what }))
+    }
+}
+
 /// Where a paper file operation failed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum IoStage {
@@ -428,6 +503,10 @@ pub struct PaperDesk {
     written: HashSet<String>,
     /// `read` records found in `results.jsonl`: where an earlier pass entered each command.
     recorded_reads: HashMap<String, u64>,
+    /// What `results.jsonl` says happened to each order (read when the desk opens its directory).
+    results: HashMap<String, VecDeque<Outcome>>,
+    /// The held orders with recorded outcomes still to come: empty once a rebuild is past them, as in live matching.
+    recorded: BTreeMap<String, VecDeque<Outcome>>,
     out: Out,
     pub io_errors: PaperIoErrors,
     /// A results write failed part-way: before the next one, what reached the file is taken out of the batch.
@@ -440,7 +519,7 @@ impl PaperDesk {
     /// process and are found again when the restored desk opens its directory.
     pub fn checkpoint(&self) -> PaperCheckpoint {
         let PaperDesk { orders, pending, books, shadow, unwritten, latency, applied, journal_offset,
-                        dir: _, written: _, recorded_reads: _, out, io_errors: _, reconcile: _ } = self;
+                        dir: _, written: _, recorded_reads: _, results: _, recorded: _, out, io_errors: _, reconcile: _ } = self;
         PaperCheckpoint {
             orders: orders.clone(), pending: pending.clone(), books: books.clone(), shadow: shadow.clone(),
             unwritten: out.records.iter().chain(unwritten.iter()).cloned().collect(), latency: latency.clone(),
@@ -453,7 +532,8 @@ impl PaperDesk {
         let PaperCheckpoint { orders, pending, books, shadow, unwritten, latency, applied, journal_offset } = checkpoint;
         PaperDesk {
             orders, pending, books, shadow, unwritten, latency, applied, journal_offset,
-            dir: None, written: HashSet::new(), recorded_reads: HashMap::new(), out: Out::default(),
+            dir: None, written: HashSet::new(), recorded_reads: HashMap::new(), results: HashMap::new(), recorded: BTreeMap::new(),
+            out: Out::default(),
             io_errors: PaperIoErrors::default(), reconcile: false,
         }
     }
@@ -476,6 +556,8 @@ impl PaperDesk {
     pub fn open(&mut self, dir: Option<PathBuf>) {
         self.written.clear();
         self.recorded_reads.clear();
+        self.results.clear();
+        self.recorded.clear();
         if let Some(dir) = &dir {
             // Not cut: the first write cuts it, so the next line never joins the fragment.
             self.reconcile = !self.cut_torn_tail(dir);
@@ -488,7 +570,16 @@ impl PaperDesk {
                         self.recorded_reads.insert(cmd.to_string(), after);
                     }
                 }
+                if let Some((order_id, outcome)) = Outcome::of(&record) {
+                    let known = self.results.entry(order_id).or_default();
+                    // An order ends once: whatever a file says of it after that is not its own.
+                    if !matches!(known.back(), Some(Outcome { what: Recorded::Done(_), .. })) {
+                        known.push_back(outcome);
+                    }
+                }
             }
+            let held: Vec<String> = self.orders.keys().cloned().collect();
+            held.iter().for_each(|order_id| self.take_recorded(order_id));
         }
         // What the checkpoint held unwritten goes out with the next write, unless the file got it before the crash.
         for record in std::mem::take(&mut self.unwritten) {
@@ -498,6 +589,48 @@ impl PaperDesk {
             }
         }
         self.dir = dir;
+    }
+
+    /// The recorded outcomes the held order does not have yet (a checkpoint holds the ones before it).
+    fn take_recorded(&mut self, order_id: &str) {
+        let (Some(order), Some(mut outcomes)) = (self.orders.get(order_id), self.results.remove(order_id)) else { return };
+        outcomes.retain(|o| !order.state.done() && !matches!(o.what, Recorded::Fill { n, .. } if n <= order.fills));
+        if !outcomes.is_empty() {
+            self.recorded.insert(order_id.to_string(), outcomes);
+        }
+    }
+
+    /// Give the held orders their recorded outcomes up to `ts` (all of them for `None`), of the days before `before`
+    /// only when it is named. Their records are in the file: nothing is written again.
+    fn settle_recorded(&mut self, ts: Option<i64>, before: Option<&str>) {
+        if self.recorded.is_empty() {
+            return;
+        }
+        let (orders, pending) = (&mut self.orders, &mut self.pending);
+        self.recorded.retain(|order_id, outcomes| {
+            let Some(order) = orders.get_mut(order_id) else { return false };
+            if before.is_some_and(|date| order.trading_date.as_str() >= date) {
+                return true;
+            }
+            while let Some(outcome) = outcomes.front().filter(|o| ts.is_none_or(|ts| o.at_ns <= ts)) {
+                match &outcome.what {
+                    Recorded::Fill { n, qty } => {
+                        order.filled += qty;
+                        order.fills = *n;
+                    }
+                    Recorded::Done(state) => {
+                        if *state != State::Filled {
+                            order.removed += order.remaining();
+                        }
+                        order.state = *state;
+                        order.ahead = None;
+                        pending.retain(|p| !(matches!(p.command, Command::New { .. }) && p.command.order_id() == order_id));
+                    }
+                }
+                outcomes.pop_front();
+            }
+            !outcomes.is_empty()
+        });
     }
 
     /// Cut results.jsonl back to its last whole line. A fragment (a power loss, a write that failed part-way) holds no
@@ -639,6 +772,7 @@ impl PaperDesk {
                 ahead: None, entered: 0, notices: 0, odd_matching: if *lot == Lot::Odd { *odd_matching } else { OddMatching::Direct },
             });
         }
+        self.take_recorded(command.order_id());
         self.pending.push(Pending { command, after });
     }
 
@@ -651,6 +785,14 @@ impl PaperDesk {
             return;
         }
         self.applied = self.applied.max(position);
+        self.match_event(event, position);
+        // After the event: the command that made a recorded end has then entered as it did (never refused by it).
+        if event.provider == SOURCE && (event.market == MARKET || event.market == ODD_MARKET) {
+            self.settle_recorded(Some(event.exchange_ts_ns), None);
+        }
+    }
+
+    fn match_event(&mut self, event: &MarketEvent, position: u64) {
         let odd = event.market == ODD_MARKET;
         if event.provider != SOURCE || (event.market != MARKET && !odd) {
             return;
@@ -682,39 +824,84 @@ impl PaperDesk {
             // start of the stream until its recorded position, so the controls of the days before it was placed are
             // not its own.
             Payload::SourceStatus { state, .. } => self.coverage_notice(&code, state, event.exchange_ts_ns, false),
-            Payload::Reference { limit_up, limit_down, .. } => {
-                let book = self.book_of(&code, &event.trading_date);
-                book.limit_up = limit_up.or(book.limit_up);
-                book.limit_down = limit_down.or(book.limit_down);
+            Payload::Reference { .. } => {
+                self.book_of(&code, &event.trading_date).reference.absorb(&event.payload);
             }
             Payload::OrderBook { bids, asks, simtrade } => {
                 let book = self.book_of(&code, &event.trading_date);
                 book.bids = levels(bids);
                 book.asks = levels(asks);
-                book.auction = *simtrade;
                 if *simtrade {
+                    book.phase = Phase::Auction;
+                    book.settled_ns = None;
                     self.on_auction_book(&code);
+                } else if !book.in_auction(minute_of(event)) {
+                    book.phase = Phase::Continuous;
+                    book.settled_ns = None;
+                    self.on_book(&code, event.exchange_ts_ns);
+                } else if book.settled_ns.is_none() {
+                    // The first real book of an auction shows what its match left: nothing trades against it before
+                    // the match itself has come.
+                    book.settled_ns = Some(event.exchange_ts_ns);
                 } else {
-                    self.on_book(&code, event);
+                    self.settle_auction(&code, event);
                 }
             }
-            Payload::Trade { price, volume, side, simtrade, no_last_sale, .. } => {
+            Payload::Trade { price, volume, side, simtrade, no_last_sale, auction, after_hours, .. } => {
                 // A print that sets no last sale (an odd lot, an average-price print) fills no paper order: its price
-                // is not where the book traded.
-                if *simtrade || *no_last_sale {
+                // is not where the book traded. Neither does a 盤後定價 one: the paper market is the session's.
+                if *simtrade || *no_last_sale || *after_hours {
                     return;
                 }
-                let auction = self.books.get(&code).is_some_and(|b| b.auction);
-                if auction {
+                if *auction {
                     self.on_auction_match(&code, *price, *volume, event);
-                    if let Some(book) = self.books.get_mut(&code) {
-                        book.auction = false;
-                    }
+                    self.after_auction_match(&code, event);
                 } else {
+                    self.settle_auction(&code, event);
                     self.on_trade(&code, *price, *volume, *side, event);
                 }
             }
             _ => {}
+        }
+    }
+
+    /// Whether `event` tells that a call auction matched nothing, its first real book having come: then trading is
+    /// continuous. A continuous print later than that book does (prints come in order). Anything else does once it is
+    /// later by more than a print can be late (the calendar's late allowance): the books after an auction run ahead of
+    /// its match, those a few milliseconds later than it too.
+    fn settle_auction(&mut self, code: &str, event: &MarketEvent) {
+        let Some(book) = self.books.get_mut(code) else { return };
+        let own_print = matches!(event.payload, Payload::Trade { .. }) && event.market == MARKET && event.code.eq_ignore_ascii_case(code);
+        let late = if own_print { 0 } else { Calendar::bundled().late_allowance_ns };
+        if book.settled_ns.is_none_or(|at| event.exchange_ts_ns <= at + late) {
+            return;
+        }
+        book.phase = Phase::Continuous;
+        book.settled_ns = None;
+        if !book.in_auction(minute_of(event)) {
+            self.on_book(code, event.exchange_ts_ns);
+        }
+    }
+
+    /// After a call auction's match: the closing one was the day's last chance, so what is left of the stock's orders
+    /// expires (C5); after any other trading is continuous, starting with the book that came ahead of the print. A
+    /// match filled in from history afterwards says nothing about where the day stands now.
+    fn after_auction_match(&mut self, code: &str, event: &MarketEvent) {
+        let ts = event.exchange_ts_ns;
+        if day_of(MARKET).closes(minute_of(event)) {
+            let left: Vec<String> = self.working_on(code).filter(|id| self.orders.get(id).is_some_and(|o| !o.queued_odd())).collect();
+            for id in left {
+                self.finish(&id, State::Expired, "收盤未成交", ts);
+            }
+            return;
+        }
+        if event.flags.backfill {
+            return;
+        }
+        let book = self.book_of(code, &event.trading_date);
+        book.phase = Phase::Continuous;
+        if book.settled_ns.take().is_some() && !book.in_auction(minute_of(event)) {
+            self.on_book(code, ts);
         }
     }
 
@@ -756,11 +943,10 @@ impl PaperDesk {
         let key = odd_book_key(code);
         match &event.payload {
             Payload::SourceStatus { state, .. } => self.coverage_notice(code, state, event.exchange_ts_ns, true),
-            Payload::OrderBook { bids, asks, simtrade } => {
+            Payload::OrderBook { bids, asks, .. } => {
                 let book = self.book_of(&key, &event.trading_date);
                 book.bids = levels(bids);
                 book.asks = levels(asks);
-                book.auction = *simtrade;
                 let book = book.clone();
                 for id in self.queued_odd_on(code) {
                     let Some(limit) = self.odd_limit(&id) else { continue };
@@ -921,7 +1107,7 @@ impl PaperDesk {
                 }
                 // Outside the day's official limits the change is refused and the order keeps its price and place.
                 let book = self.books.get(&order.code).filter(|b| b.trading_date == order.trading_date);
-                if book.is_some_and(|b| b.limit_up.is_some_and(|up| price > up) || b.limit_down.is_some_and(|down| price < down)) {
+                if book.is_some_and(|b| b.reference.limit_up.is_some_and(|up| price > up) || b.reference.limit_down.is_some_and(|down| price < down)) {
                     self.refuse(&cmd_id, &order_id, "價格超出漲跌停，改價失敗", ts);
                     return;
                 }
@@ -955,10 +1141,12 @@ impl PaperDesk {
             self.finish(order_id, State::Expired, "委託日已收盤", ts);
             return;
         }
+        self.settle_auction(&order.code, event);
         // Only the order's own day's book: yesterday's closing book is no market for an order of today.
         let book = self.books.get(&order.code).filter(|b| b.trading_date == order.trading_date).cloned()
             .unwrap_or_else(|| Book { trading_date: order.trading_date.clone(), ..Default::default() });
-        let (up, down) = (book.limit_up, book.limit_down);
+        let (up, down) = (book.reference.limit_up, book.reference.limit_down);
+        let auction = book.in_auction(minute_of(event));
         if let (PriceType::Limit, Some(price)) = (order.price_type, order.price) {
             if up.is_some_and(|up| price > up) || down.is_some_and(|down| price < down) {
                 self.finish(order_id, State::Rejected, "價格超出漲跌停", ts);
@@ -985,7 +1173,7 @@ impl PaperDesk {
             }
             return;
         }
-        if book.auction && order.tif != Tif::ROD {
+        if auction && order.tif != Tif::ROD {
             self.finish(order_id, State::Rejected, "集合競價時段只接受 ROD", ts);
             return;
         }
@@ -1002,7 +1190,7 @@ impl PaperDesk {
             // Waits for the day's first book (on_book / on_auction_book place it then).
             return;
         }
-        if book.auction {
+        if auction {
             // Waits for the match (M10); its place at an equal price is what the auction book shows there.
             if order.lot == Lot::Whole {
                 if let Some(price) = order.limit(&book) {
@@ -1101,7 +1289,7 @@ impl PaperDesk {
         orders.into_iter().map(|(_, id)| id)
     }
 
-    fn on_book(&mut self, code: &str, event: &MarketEvent) {
+    fn on_book(&mut self, code: &str, ts: i64) {
         let Some(book) = self.books.get(code).cloned() else { return };
         // What my orders took and the book no longer shows was traded away by others.
         if let Some(shadow) = self.shadow.get_mut(code) {
@@ -1117,7 +1305,7 @@ impl PaperDesk {
             let Some(order) = self.orders.get(&id).cloned() else { continue };
             match order.lot {
                 Lot::Odd if order.queued_odd() => {}
-                Lot::Odd => self.match_odd(&id, &book, event.exchange_ts_ns, "零股（依整股價）"),
+                Lot::Odd => self.match_odd(&id, &book, ts, "零股（依整股價）"),
                 Lot::Whole => {
                     let Some(limit) = order.limit(&book) else { continue };
                     if let Some(o) = self.orders.get_mut(&id) {
@@ -1125,7 +1313,7 @@ impl PaperDesk {
                     }
                     // A book whose opposite side reached a resting order: that volume trades with it at its price.
                     if book.opposite(order.side).first().is_some_and(|l| reaches(order.side, limit, l.0)) {
-                        self.match_marketable(&id, &book, event.exchange_ts_ns, false);
+                        self.match_marketable(&id, &book, ts, false);
                     }
                 }
             }
@@ -1192,8 +1380,8 @@ impl PaperDesk {
         }
     }
 
-    /// A call auction's match (the first real print after 試撮): orders better than the match price fill at it,
-    /// orders at it fill from what the match leaves after the queue ahead, worse ones keep waiting (M10).
+    /// A call auction's match (a print Rust A marked `auction`): orders better than the match price fill at it, orders at
+    /// it fill from what the match leaves after the queue ahead, worse ones keep waiting (M10).
     fn on_auction_match(&mut self, code: &str, price: i64, volume: f64, event: &MarketEvent) {
         let ts = event.exchange_ts_ns;
         let book = self.books.get(code).cloned().unwrap_or_default();
@@ -1216,8 +1404,9 @@ impl PaperDesk {
                     self.fill(&id, qty, price, ts, "集合競價");
                 }
                 Lot::Whole => {
-                    // Unknown place (no auction book showed its price): behind everything the match shows.
-                    let ahead = order.ahead.unwrap_or(volume);
+                    // Unknown place (no auction book showed its price): behind everything the match shows, and still
+                    // unknown after it, until a book shows the price (M3).
+                    let Some(ahead) = order.ahead else { continue };
                     let lots = ((volume - ahead).max(0.0) - used).floor().min(order.remaining_lots());
                     if let Some(o) = self.orders.get_mut(&id) {
                         o.ahead = Some((ahead - volume).max(0.0));
@@ -1232,6 +1421,9 @@ impl PaperDesk {
     }
 
     fn fill(&mut self, order_id: &str, qty: f64, price: i64, ts: i64, reason: &str) {
+        if self.recorded.contains_key(order_id) {
+            return; // what happened to it is on record (settle_recorded)
+        }
         let Some(order) = self.orders.get_mut(order_id) else { return };
         let qty = qty.min(order.remaining());
         if qty <= 0.0 {
@@ -1252,6 +1444,9 @@ impl PaperDesk {
     }
 
     fn finish(&mut self, order_id: &str, state: State, reason: &str, ts: i64) {
+        if self.recorded.contains_key(order_id) {
+            return; // what happened to it is on record (settle_recorded)
+        }
         let Some(order) = self.orders.get_mut(order_id) else { return };
         if order.state.done() {
             return;
@@ -1268,14 +1463,15 @@ impl PaperDesk {
             "reason": reason, "filled": filled, "unfilled": if state == State::Filled { 0.0 } else { remaining }, "exchange_ts_ns": ts}));
     }
 
-    /// The day's close: every order of it still open expires (C5).
+    /// The day's close: an order of it still open once no match can come any more expires (C5). A stock whose closing
+    /// match came has expired them already (after_auction_match); one that matched nothing at the close waits for this.
     /// Read off the clock's own time, in Taipei: the partition a clock is filed under is not always the day its time is
     /// on (Rust A keeps a scope's clock running after its day), and only the time says whether a day has closed.
     fn on_clock(&mut self, clock_ts_ns: i64) {
         let Some((today, minute)) = market_runtime::event::market_local_minute(MARKET, clock_ts_ns) else { return };
         let due: Vec<(String, i64)> = self.orders.values()
-            .filter(|o| !o.state.done() && (o.trading_date < today || (o.trading_date == today && minute >= EXPIRE_MINUTE)))
-            .map(|o| (o.order_id.clone(), expiry_ns(&o.trading_date))).collect();
+            .filter(|o| !o.state.done() && (o.trading_date < today || (o.trading_date == today && minute >= o.expiry_minute())))
+            .map(|o| (o.order_id.clone(), expiry_ns(o))).collect();
         for (id, at) in due {
             self.finish(&id, State::Expired, "收盤未成交", at);
         }
@@ -1287,9 +1483,10 @@ impl PaperDesk {
         if trading_date.is_empty() || self.orders.values().all(|o| o.trading_date.as_str() >= trading_date) {
             return;
         }
+        self.settle_recorded(None, Some(trading_date));
         let due: Vec<(String, i64)> = self.orders.values()
             .filter(|o| !o.state.done() && o.trading_date.as_str() < trading_date)
-            .map(|o| (o.order_id.clone(), expiry_ns(&o.trading_date))).collect();
+            .map(|o| (o.order_id.clone(), expiry_ns(o))).collect();
         for (id, at) in due {
             self.finish(&id, State::Expired, "委託日已收盤", at);
         }
@@ -1350,10 +1547,10 @@ fn state_label(state: State) -> &'static str {
     }
 }
 
-/// When the orders of `trading_date` still open at the close expired: the same in a live pass and a rebuild, whenever
-/// the event that tells of it arrives.
-fn expiry_ns(trading_date: &str) -> i64 {
-    market_runtime::rollover::taipei_minute_ns(trading_date, EXPIRE_MINUTE).unwrap_or(0)
+/// When an order still open once no match could come any more expired: the same in a live pass and a rebuild, whenever
+/// the clock or the later day's event that tells of it arrives.
+fn expiry_ns(order: &Order) -> i64 {
+    market_runtime::rollover::taipei_minute_ns(&order.trading_date, order.expiry_minute()).unwrap_or(0)
 }
 
 /// Bytes after the file's last newline, cut off and synced. No file: nothing to cut.
@@ -1392,13 +1589,24 @@ mod tests {
     use market_runtime::event::EventFlags;
 
     const P: i64 = 10_000; // one dollar
+    const DAY: i64 = 86_400;
+
+    /// Second `s` of the tests' clock, which starts at 10:00 Taipei of 2026-10-16.
+    fn at_ns(s: i64) -> i64 {
+        market_runtime::rollover::taipei_minute_ns("2026-10-16", 600).unwrap() + s * 1_000_000_000
+    }
+
+    /// The second of the tests' clock at `hour`:`minute`:`second` Taipei of that day.
+    fn clock_s(hour: i64, minute: i64, second: i64) -> i64 {
+        (hour - 10) * 3600 + minute * 60 + second
+    }
 
     fn base(code: &str, seq: u64, ts_s: i64, payload: Payload) -> MarketEvent {
         MarketEvent {
             schema_version: 2, event_id: String::new(), durable_sequence: seq, symbol: format!("shioaji:STK:{code}"),
             provider: "shioaji".into(), market: "STK".into(), code: code.into(), session: "DAY".into(), trading_date: "2026-10-16".into(),
-            generation: 1, sequence: seq, exchange_ts_ns: ts_s * 1_000_000_000, arrival_ns: 0,
-            a_received_ns: (ts_s * 1_000_000_000) as u64 + 50_000_000, runtime_epoch: 1, time_quality: "exchange".into(),
+            generation: 1, sequence: seq, exchange_ts_ns: at_ns(ts_s), arrival_ns: 0,
+            a_received_ns: at_ns(ts_s) as u64 + 50_000_000, runtime_epoch: 1, time_quality: "exchange".into(),
             trace_id: String::new(), flags: EventFlags::default(), versions: Default::default(), payload,
         }
     }
@@ -1414,8 +1622,17 @@ mod tests {
             bid_side_total_vol: None, ask_side_total_vol: None, auction: false, after_hours: false, condition: None, no_last_sale: false })
     }
 
+    /// The match of a call auction, as Rust A marks it.
+    fn auction_match(code: &str, seq: u64, ts: i64, price: f64, volume: f64) -> MarketEvent {
+        let mut event = trade(code, seq, ts, price, volume, 1, false);
+        if let Payload::Trade { auction, .. } = &mut event.payload {
+            *auction = true;
+        }
+        event
+    }
+
     fn new(id: &str, side: Side, lot: Lot, price: Option<f64>, qty: f64, tif: Tif, accepted_s: i64) -> Command {
-        Command::New { cmd_id: id.into(), order_id: id.into(), accepted_ns: (accepted_s * 1_000_000_000) as u64,
+        Command::New { cmd_id: id.into(), order_id: id.into(), accepted_ns: at_ns(accepted_s) as u64,
             trading_date: "2026-10-16".into(), code: "2330".into(), side, lot,
             price_type: if price.is_some() { PriceType::Limit } else { PriceType::Market },
             price: price.map(|p| (p * P as f64) as i64), qty, tif, odd_matching: OddMatching::Direct }
@@ -1428,6 +1645,76 @@ mod tests {
 
     fn done(records: &[Value]) -> Vec<String> {
         records.iter().filter(|r| r["type"] == "done").map(|r| r["state"].as_str().unwrap().to_string()).collect()
+    }
+
+    /// The cases 交易模擬's own matching runs too (tests/trade_simulator_matching_contract.mjs): the same orders, the same fills.
+    #[test]
+    fn shared_cases_fill_as_the_simulator_does() {
+        let document: Value = serde_json::from_str(include_str!("../../../tests/fixtures/paper_matching_cases.json")).unwrap();
+        let second = |clock: &Value| {
+            let part: Vec<i64> = clock.as_str().unwrap().split(':').map(|p| p.parse().unwrap()).collect();
+            clock_s(part[0], part[1], part[2])
+        };
+        let side_levels = |side: &Value| -> Vec<(f64, f64)> { side.as_array().unwrap().iter().map(|l| (l[0].as_f64().unwrap(), l[1].as_f64().unwrap())).collect() };
+        for case in document["cases"].as_array().unwrap() {
+            let name = case["name"].as_str().unwrap();
+            let mut d = PaperDesk::default();
+            let mut seq = 1;
+            if let Some(limits) = case["limits"].as_array() {
+                let scaled = |v: &Value| Some((v.as_f64().unwrap() * P as f64) as i64);
+                d.apply(&base("2330", seq, clock_s(8, 0, 0), Payload::Reference { limit_up: scaled(&limits[0]), limit_down: scaled(&limits[1]), prev_close: None,
+                    prev_volume: None, reference_price: None, name: None, reference_source: None, last_trading_day: None }), seq);
+            }
+            for (step, line) in case["steps"].as_array().unwrap().iter().enumerate() {
+                let (kind, ts, flag) = (line[0].as_str().unwrap(), second(&line[1]), |i: usize| line[i].as_str().unwrap_or("").to_string());
+                let (cmd_id, accepted_ns) = (format!("{step}"), at_ns(ts) as u64);
+                seq += 1;
+                match kind {
+                    "book" => d.apply(&book("2330", seq, ts, &side_levels(&line[2]), &side_levels(&line[3]), flag(4) == "trial"), seq),
+                    "trade" => {
+                        let mut event = trade("2330", seq, ts, line[2].as_f64().unwrap(), line[3].as_f64().unwrap(), line[4].as_i64().unwrap() as i8, false);
+                        if let Payload::Trade { auction, no_last_sale, .. } = &mut event.payload {
+                            (*auction, *no_last_sale) = (flag(5) == "auction", flag(5) == "no_last_sale");
+                        }
+                        d.apply(&event, seq);
+                    }
+                    "pass" => d.apply(&book("2454", seq, ts, &[(50.0, 1.0)], &[(50.5, 1.0)], true), seq),
+                    "order" => {
+                        let o = &line[2];
+                        d.receive(new(o["id"].as_str().unwrap(), if o["side"] == "buy" { Side::Buy } else { Side::Sell }, if o["lot"] == "odd" { Lot::Odd } else { Lot::Whole },
+                            o["price"].as_f64(), o["qty"].as_f64().unwrap(), serde_json::from_value(o["tif"].clone()).unwrap(), ts), seq - 1);
+                    }
+                    "cancel" => d.receive(Command::Cancel { cmd_id, order_id: flag(2), accepted_ns }, seq - 1),
+                    "reduce" => d.receive(Command::Reduce { cmd_id, order_id: flag(2), accepted_ns, qty: line[3].as_f64().unwrap() }, seq - 1),
+                    "replace" => d.receive(Command::Replace { cmd_id, order_id: flag(2), accepted_ns, price: (line[3].as_f64().unwrap() * P as f64) as i64 }, seq - 1),
+                    other => panic!("{name}: step {other}"),
+                }
+            }
+            let records = d.take_records();
+            let told = |id: &Value, qty: &Value, price: f64, reason: &Value| format!("{} {} {price} {}", id.as_str().unwrap(), qty.as_f64().unwrap(), reason.as_str().unwrap());
+            let mut filled: Vec<String> = records.iter().filter(|r| r["type"] == "fill").map(|r| told(&r["order_id"], &r["qty"], r["price"].as_f64().unwrap() / P as f64, &r["reason"])).collect();
+            let mut wanted: Vec<String> = case["fills"].as_array().unwrap().iter().map(|f| told(&f[0], &f[1], f[2].as_f64().unwrap(), &f[3])).collect();
+            // Orders that entered with the same event have no order between them.
+            filled.sort();
+            wanted.sort();
+            assert_eq!(filled, wanted, "{name}");
+            let refused: Vec<&Value> = records.iter().filter(|r| r["type"] == "refused").map(|r| &r["order_id"]).collect();
+            assert_eq!(refused, case["refused"].as_array().map(|r| r.iter().collect()).unwrap_or_else(Vec::new), "{name}: refused");
+            for (id, want) in case["orders"].as_object().unwrap() {
+                let order = &d.orders[id];
+                for (key, value) in want.as_object().unwrap() {
+                    let is = match key.as_str() {
+                        "state" => json!(order.state.name()),
+                        "filled" => json!(order.filled),
+                        "remaining" => json!(order.remaining()),
+                        "ahead" => json!(order.ahead),
+                        "price" => json!(order.price.map(|p| p as f64 / P as f64)),
+                        other => panic!("{name}: {other}"),
+                    };
+                    assert!(is == *value || (value.is_number() && is.as_f64() == value.as_f64()), "{name}: {id} {key} is {is}, not {value}");
+                }
+            }
+        }
     }
 
     /// §4 of the design: 260 ahead at 100.0, prints and cancellations work it off, a partial fill, then a print through.
@@ -1519,7 +1806,7 @@ mod tests {
 
     #[test]
     fn an_order_that_expires_is_stamped_with_its_own_day_s_close_on_either_path() {
-        let close = market_runtime::rollover::taipei_minute_ns("2026-10-16", EXPIRE_MINUTE).unwrap();
+        let close = at_ns(clock_s(13, 34, 0));
         let entered = || {
             let mut d = PaperDesk::default();
             d.apply(&book("2330", 1, 100, &[(100.0, 1.0)], &[(100.5, 1.0)], false), 1);
@@ -1529,7 +1816,7 @@ mod tests {
             d
         };
         let mut by_clock = entered();
-        let mut clock = base(CLOCK_CODE, 3, close / 1_000_000_000 + 3600, Payload::Clock { minute: 14 * 60 + 31 });
+        let mut clock = base(CLOCK_CODE, 3, clock_s(14, 34, 0), Payload::Clock { minute: 14 * 60 + 34 });
         clock.code = CLOCK_CODE.into();
         by_clock.apply(&clock, 3);
         let records = by_clock.take_records();
@@ -1537,7 +1824,7 @@ mod tests {
         assert_eq!(records.iter().find(|r| r["type"] == "done").unwrap()["exchange_ts_ns"], close);
 
         let mut by_next_day = entered();
-        let mut next = book("2330", 3, 400_000, &[(100.0, 1.0)], &[(100.5, 1.0)], false);
+        let mut next = book("2330", 3, 3 * DAY, &[(100.0, 1.0)], &[(100.5, 1.0)], false);
         next.trading_date = "2026-10-19".into();
         by_next_day.apply(&next, 3);
         let records = by_next_day.take_records();
@@ -1624,7 +1911,7 @@ mod tests {
         d.apply(&book("2330", 1, 100, &[(99.5, 10.0)], &[(100.0, 2.0)], false), 1);
         let mut official = trade("2330", 1, 100, 0.0, 0.0, 0, false);
         official.payload = Payload::Reference { limit_up: Some(1_090_000), limit_down: Some(900_000), prev_close: None,
-            prev_volume: None, reference_price: None, name: None, reference_source: None };
+            prev_volume: None, reference_price: None, name: None, reference_source: None, last_trading_day: None };
         d.apply(&official, 0);
         d.receive(new("O", Side::Buy, Lot::Odd, Some(99.5), 300.0, Tif::ROD, 100), 1);
         d.receive(new("M", Side::Buy, Lot::Odd, None, 50.0, Tif::ROD, 100), 1);
@@ -1635,8 +1922,9 @@ mod tests {
         assert_eq!(fills(&d.take_records()), vec![(300.0, 99.5, "零股（依整股價）".into())]);
     }
 
+    /// An intraday 緩漲緩跌 auction, whose 試撮 is stored.
     #[test]
-    fn the_opening_auction_fills_better_prices_and_queues_equal_ones() {
+    fn a_call_auction_fills_better_prices_and_queues_equal_ones() {
         let mut d = PaperDesk::default();
         d.apply(&book("2330", 1, 100, &[(100.0, 50.0)], &[(100.5, 30.0)], true), 1);
         d.receive(new("B", Side::Buy, Lot::Whole, Some(101.0), 2000.0, Tif::ROD, 100), 1);
@@ -1647,12 +1935,163 @@ mod tests {
         assert_eq!(d.orders["I"].state, State::Rejected, "only ROD in a call auction");
         assert!(fills(&d.take_records()).is_empty(), "試撮 never fills");
         assert_eq!(d.orders["E"].ahead, Some(0.0), "nobody shown at 100.5 on the bid side");
-        d.apply(&trade("2330", 3, 102, 100.5, 2.0, 0, false), 3);
+        d.apply(&auction_match("2330", 3, 102, 100.5, 2.0), 3);
         let f = fills(&d.take_records());
         assert_eq!(f, vec![(2000.0, 100.5, "集合競價".into()), (2000.0, 100.5, "集合競價".into())]);
         assert_eq!(d.orders["E"].remaining(), 1000.0, "at the match price: only what the match volume leaves");
         assert_eq!(d.orders["W"].filled, 0.0);
-        assert!(!d.books["2330"].auction, "continuous trading after the match");
+        assert_eq!(d.books["2330"].phase, Phase::Continuous, "continuous trading after the match");
+    }
+
+    /// Orders placed before the open. The 試撮 before it is never stored, so the desk sees nothing of the stock until
+    /// 09:00:00: another stock's event brings them to the exchange.
+    fn before_the_open() -> PaperDesk {
+        let mut d = PaperDesk::default();
+        for (id, side, lot, price, qty) in [("B", Side::Buy, Lot::Whole, 101.0, 2000.0), ("S", Side::Sell, Lot::Whole, 100.0, 1000.0),
+                                            ("O", Side::Buy, Lot::Odd, 100.5, 300.0), ("E", Side::Buy, Lot::Whole, 100.5, 1000.0),
+                                            ("W", Side::Buy, Lot::Whole, 100.0, 1000.0)] {
+            d.receive(new(id, side, lot, Some(price), qty, Tif::ROD, clock_s(8, 50, 0)), 1);
+        }
+        d.apply(&book("2454", 2, clock_s(8, 59, 0), &[(50.0, 1.0)], &[(50.5, 1.0)], true), 2);
+        d.take_records();
+        d
+    }
+
+    /// The opening match, 500 lots at 100.5, and the book it left, both of 09:00:00.
+    fn opening_match(seq: u64) -> MarketEvent {
+        auction_match("2330", seq, clock_s(9, 0, 0), 100.5, 500.0)
+    }
+
+    fn opening_book(seq: u64) -> MarketEvent {
+        book("2330", seq, clock_s(9, 0, 0), &[(100.0, 7.0)], &[(100.5, 30.0), (101.0, 9.0)], false)
+    }
+
+    /// M10: the better orders fill at the match price, never at their own.
+    fn opening_fills() -> Vec<(f64, f64, String)> {
+        vec![(2000.0, 100.5, "集合競價".into()), (300.0, 100.5, "集合競價（零股依整股價）".into()), (1000.0, 100.5, "集合競價".into())]
+    }
+
+    fn sorted(mut fills: Vec<(f64, f64, String)>) -> Vec<(f64, f64, String)> {
+        fills.sort_by(|a, b| b.0.total_cmp(&a.0).then(b.2.cmp(&a.2)));
+        fills
+    }
+
+    /// Continuous from the opening book on: its ask at 100.5 fills the order resting there, 100.0 queues behind 7 lots.
+    fn assert_opened(d: &PaperDesk) {
+        assert_eq!((d.orders["E"].state, d.orders["W"].ahead), (State::Filled, Some(7.0)));
+    }
+
+    #[test]
+    fn an_opening_match_without_any_book_fills_at_its_price() {
+        let mut d = before_the_open();
+        d.apply(&opening_match(3), 3);
+        assert_eq!(sorted(fills(&d.take_records())), sorted(opening_fills()));
+        assert_eq!((d.orders["E"].state, d.orders["E"].ahead), (State::Working, None), "its place at the match price is not known");
+    }
+
+    #[test]
+    fn an_opening_match_ahead_of_its_book_fills_at_its_price() {
+        let mut d = before_the_open();
+        d.apply(&opening_match(3), 3);
+        assert_eq!(sorted(fills(&d.take_records())), sorted(opening_fills()));
+        d.apply(&opening_book(4), 4);
+        assert_eq!(fills(&d.take_records()), vec![(1000.0, 100.5, "穿價".into())]);
+        assert_opened(&d);
+    }
+
+    /// 00981A on 2026-12-23: three books came ahead of the match, two of them stamped 10 ms after it.
+    #[test]
+    fn an_opening_match_behind_its_books_fills_at_its_price() {
+        let mut d = before_the_open();
+        d.apply(&opening_book(3), 3);
+        let mut next = opening_book(4);
+        next.exchange_ts_ns += 10_000_000;
+        d.apply(&next, 4);
+        assert!(fills(&d.take_records()).is_empty(), "what the match left trades with nobody before the match comes");
+        d.apply(&opening_match(5), 5);
+        assert_eq!(sorted(fills(&d.take_records())), sorted([opening_fills(), vec![(1000.0, 100.5, "穿價".into())]].concat()));
+        assert_opened(&d);
+    }
+
+    #[test]
+    fn only_rod_is_taken_before_the_opening_match() {
+        let mut d = PaperDesk::default();
+        d.receive(new("I", Side::Buy, Lot::Whole, Some(101.0), 1000.0, Tif::IOC, clock_s(8, 50, 0)), 1);
+        d.apply(&book("2454", 2, clock_s(8, 59, 0), &[(50.0, 1.0)], &[(50.5, 1.0)], true), 2);
+        assert_eq!(d.orders["I"].state, State::Rejected);
+    }
+
+    #[test]
+    fn an_auction_that_matched_nothing_ends_once_its_match_can_no_longer_come() {
+        let mut d = PaperDesk::default();
+        d.receive(new("B", Side::Buy, Lot::Whole, Some(101.0), 1000.0, Tif::ROD, clock_s(8, 50, 0)), 1);
+        let (open, asks) = (clock_s(9, 0, 0), [(101.0, 5.0)]);
+        d.apply(&book("2330", 2, open, &[(100.0, 1.0)], &asks, false), 2);
+        d.apply(&book("2330", 3, open, &[(100.0, 2.0)], &asks, false), 3);
+        assert!(fills(&d.take_records()).is_empty(), "the same moment: the match can still come");
+        d.apply(&book("2330", 4, open + 6, &[(100.0, 2.0)], &asks, false), 4);
+        assert_eq!(fills(&d.take_records()), vec![(1000.0, 101.0, "穿價".into())]);
+
+        // Intraday, ended by the time an order comes: it meets the book like any other.
+        d.apply(&book("2330", 5, 100, &[(100.0, 2.0)], &asks, true), 5);
+        d.apply(&book("2330", 6, 220, &[(100.0, 2.0)], &asks, false), 6);
+        d.receive(new("I", Side::Buy, Lot::Whole, Some(101.0), 1000.0, Tif::IOC, 230), 6);
+        d.apply(&book("2454", 7, 231, &[(50.0, 1.0)], &[(50.5, 1.0)], false), 7);
+        assert_eq!(fills(&d.take_records()), vec![(1000.0, 101.0, "吃單".into())]);
+
+        // A continuous print after the auction's first book says it at once.
+        d.apply(&book("2330", 8, 300, &[(100.0, 2.0)], &asks, true), 8);
+        d.apply(&book("2330", 9, 420, &[(100.0, 2.0)], &asks, false), 9);
+        d.apply(&trade("2330", 10, 421, 100.0, 1.0, -1, false), 10);
+        assert_eq!(d.books["2330"].phase, Phase::Continuous);
+    }
+
+    /// C5 on 2301's 2026-12-16: the closing auction ran on past 13:30 and matched at 13:33. The orders are in it, and what
+    /// it leaves expires then; a normal close expires them at 13:30, and nothing trades with a book after 13:25.
+    #[test]
+    fn an_order_takes_part_in_a_delayed_closing_match_and_what_is_left_expires_with_it() {
+        let working = || {
+            let mut d = PaperDesk::default();
+            d.apply(&book("2330", 1, 100, &[(99.0, 5.0)], &[(102.0, 5.0)], false), 1);
+            for (id, price) in [("B", 101.0), ("W", 99.0)] {
+                d.receive(new(id, Side::Buy, Lot::Whole, Some(price), 1000.0, Tif::ROD, 100), 1);
+            }
+            d.receive(queued("Q", Side::Buy, Some(99.0), 300.0, Tif::ROD, 100), 1);
+            d.apply(&book("2330", 2, 101, &[(99.0, 5.0)], &[(102.0, 5.0)], false), 2);
+            d.apply(&book("2330", 3, clock_s(13, 25, 0), &[(100.0, 5.0)], &[(100.5, 5.0)], true), 3);
+            assert!(fills(&d.take_records()).is_empty());
+            d
+        };
+        let clock = |seq, hour, minute| {
+            let mut clock = base(CLOCK_CODE, seq, clock_s(hour, minute, 5), Payload::Clock { minute: 0 });
+            clock.code = CLOCK_CODE.into();
+            clock
+        };
+        let mut delayed = working();
+        delayed.apply(&clock(4, 13, 31), 4);
+        let records = delayed.take_records();
+        assert_eq!(done(&records), vec!["expired"], "the 盤中零股 session ended at 13:30: {records:?}");
+        assert_eq!(delayed.orders["Q"].state, State::Expired);
+        let at = clock_s(13, 33, 0);
+        delayed.apply(&book("2330", 5, at, &[(99.0, 5.0)], &[(100.5, 30.0)], false), 5);
+        assert!(fills(&delayed.take_records()).is_empty(), "the book ahead of its match");
+        delayed.apply(&auction_match("2330", 6, at, 100.5, 1496.0), 6);
+        let records = delayed.take_records();
+        assert_eq!(fills(&records), vec![(1000.0, 100.5, "集合競價".into())]);
+        let expired = records.iter().find(|r| r["type"] == "done" && r["state"] == "expired").unwrap();
+        assert_eq!((expired["order_id"].as_str(), expired["exchange_ts_ns"].as_i64()), (Some("W"), Some(at_ns(at))));
+
+        let mut normal = working();
+        normal.apply(&auction_match("2330", 4, clock_s(13, 30, 0), 100.5, 900.0), 4);
+        assert_eq!((normal.orders["B"].state, normal.orders["W"].state), (State::Filled, State::Expired));
+
+        // Nothing matched at the close: later books are no market, and the clock ends the day.
+        let mut unmatched = working();
+        unmatched.apply(&book("2330", 4, clock_s(13, 30, 0), &[(99.0, 5.0)], &[(100.5, 5.0)], false), 4);
+        unmatched.apply(&book("2330", 5, clock_s(13, 33, 0), &[(99.0, 5.0)], &[(100.5, 5.0)], false), 5);
+        assert!(fills(&unmatched.take_records()).is_empty());
+        unmatched.apply(&clock(6, 13, 34), 6);
+        assert_eq!((unmatched.orders["B"].state, unmatched.orders["B"].filled), (State::Expired, 0.0));
     }
 
     #[test]
@@ -1662,25 +2101,22 @@ mod tests {
         d.receive(new("A", Side::Buy, Lot::Whole, Some(100.0), 3000.0, Tif::ROD, 100), 1);
         d.receive(new("B", Side::Buy, Lot::Whole, Some(100.0), 3000.0, Tif::ROD, 100), 1);
         d.apply(&book("2330", 2, 101, &[(100.0, 30.0)], &[(100.5, 1.0)], false), 2);
-        d.receive(Command::Reduce { cmd_id: "A:r1".into(), order_id: "A".into(), accepted_ns: 102_000_000_000, qty: 1000.0 }, 2);
-        d.receive(Command::Cancel { cmd_id: "B:c1".into(), order_id: "B".into(), accepted_ns: 102_000_000_000 }, 2);
+        d.receive(Command::Reduce { cmd_id: "A:r1".into(), order_id: "A".into(), accepted_ns: at_ns(102) as u64, qty: 1000.0 }, 2);
+        d.receive(Command::Cancel { cmd_id: "B:c1".into(), order_id: "B".into(), accepted_ns: at_ns(102) as u64 }, 2);
         d.apply(&book("2330", 3, 103, &[(100.0, 30.0)], &[(100.5, 1.0)], false), 3);
         assert_eq!(d.orders["A"].remaining(), 2000.0);
         assert_eq!(d.orders["A"].ahead, Some(30.0), "a reduction keeps the place");
         assert_eq!(d.orders["B"].state, State::Cancelled);
         // A cancel of a finished order fails.
-        d.receive(Command::Cancel { cmd_id: "B:c2".into(), order_id: "B".into(), accepted_ns: 103_000_000_000 }, 3);
+        d.receive(Command::Cancel { cmd_id: "B:c2".into(), order_id: "B".into(), accepted_ns: at_ns(103) as u64 }, 3);
         d.apply(&book("2330", 4, 104, &[(100.0, 30.0)], &[(100.5, 1.0)], false), 4);
         assert!(d.take_records().iter().any(|r| r["type"] == "refused" && r["cmd_id"] == "B:c2"));
-        // 2026-10-16 13:31 Taipei is 05:31 UTC.
-        let at = |minute: i64| (market_runtime::event::days_from_civil(2026, 10, 16) * 86_400 + minute * 60 - 8 * 3600) * 1_000_000_000;
-        let mut clock = base("*", 5, 0, Payload::Clock { minute: EXPIRE_MINUTE });
+        let mut clock = base("*", 5, clock_s(13, 33, 59), Payload::Clock { minute: 813 });
         clock.code = CLOCK_CODE.into();
-        clock.exchange_ts_ns = at(EXPIRE_MINUTE as i64 - 1);
         d.apply(&clock, 5);
-        assert_eq!(d.orders["A"].state, State::Working, "13:30 is not past the close auction yet");
-        // A clock filed under another day but reading this day's 13:31 closes it; its label does not matter.
-        clock.exchange_ts_ns = at(EXPIRE_MINUTE as i64);
+        assert_eq!(d.orders["A"].state, State::Working, "a delayed closing match (13:33) can still come");
+        // A clock filed under another day but reading this day's 13:34 closes it; its label does not matter.
+        clock.exchange_ts_ns = at_ns(clock_s(13, 34, 0));
         clock.trading_date = "2099-01-01".into();
         d.apply(&clock, 6);
         assert_eq!(d.orders["A"].state, State::Expired);
@@ -1707,7 +2143,7 @@ mod tests {
         assert_eq!(d.orders["A"].remaining(), 2000.0);
         d.take_records();
         d.receive(Command::Replace { cmd_id: "A:p1".into(), order_id: "A".into(),
-            accepted_ns: 103_000_000_000, price: (99.5 * P as f64) as i64 }, 3);
+            accepted_ns: at_ns(103) as u64, price: (99.5 * P as f64) as i64 }, 3);
         d.apply(&book("2330", 4, 104, &[(99.5, 20.0)], &[(100.0, 1.0)], false), 4);
         // The same order, its number kept: working at 99.5 with what it had left, at the back of 99.5's queue.
         assert_eq!(d.orders.len(), 1, "no second order");
@@ -1720,17 +2156,17 @@ mod tests {
         assert!(replaced.get("new_order_id").is_none());
         assert!(!records.iter().any(|r| r["type"] == "done"), "the order is not cancelled by its change: {records:?}");
         // A price outside the day's limits is refused and the order stays at 99.5 in its place.
-        d.books.get_mut("2330").unwrap().limit_down = Some((95.0 * P as f64) as i64);
+        d.books.get_mut("2330").unwrap().reference.limit_down = Some((95.0 * P as f64) as i64);
         d.receive(Command::Replace { cmd_id: "A:p2".into(), order_id: "A".into(),
-            accepted_ns: 104_000_000_000, price: (90.0 * P as f64) as i64 }, 4);
+            accepted_ns: at_ns(104) as u64, price: (90.0 * P as f64) as i64 }, 4);
         d.apply(&book("2330", 5, 105, &[(99.5, 20.0)], &[(100.0, 1.0)], false), 5);
         assert!(d.take_records().iter().any(|r| r["type"] == "refused" && r["cmd_id"] == "A:p2"));
         assert_eq!((d.orders["A"].state, d.orders["A"].price), (State::Working, Some((99.5 * P as f64) as i64)));
         // A change that comes after the order finished fails.
-        d.receive(Command::Cancel { cmd_id: "A:c3".into(), order_id: "A".into(), accepted_ns: 106_000_000_000 }, 5);
+        d.receive(Command::Cancel { cmd_id: "A:c3".into(), order_id: "A".into(), accepted_ns: at_ns(106) as u64 }, 5);
         d.apply(&book("2330", 6, 107, &[(99.5, 20.0)], &[(100.0, 1.0)], false), 6);
         d.receive(Command::Replace { cmd_id: "A:p4".into(), order_id: "A".into(),
-            accepted_ns: 107_000_000_000, price: (99.0 * P as f64) as i64 }, 6);
+            accepted_ns: at_ns(107) as u64, price: (99.0 * P as f64) as i64 }, 6);
         d.apply(&book("2330", 7, 108, &[(99.5, 20.0)], &[(100.0, 1.0)], false), 7);
         assert!(d.take_records().iter().any(|r| r["type"] == "refused" && r["cmd_id"] == "A:p4"));
         assert_eq!(d.orders["A"].state, State::Cancelled);
@@ -1830,7 +2266,7 @@ mod tests {
         d.receive(new("I", Side::Buy, Lot::Whole, None, 1000.0, Tif::IOC, 100), 1);
         let mut prev_close_only = trade("2330", 2, 101, 0.0, 0.0, 0, false);
         prev_close_only.payload = Payload::Reference { limit_up: None, limit_down: None, prev_close: Some(1_000_000),    // 昨收 100
-            prev_volume: None, reference_price: None, name: None, reference_source: None };
+            prev_volume: None, reference_price: None, name: None, reference_source: None, last_trading_day: None };
         d.apply(&prev_close_only, 2);
         d.receive(new("R", Side::Buy, Lot::Whole, None, 1000.0, Tif::ROD, 101), 2);
         d.apply(&book("2330", 3, 102, &[(99.5, 10.0)], &[(100.0, 2.0)], false), 3);
@@ -1840,7 +2276,7 @@ mod tests {
         }
         let mut official = trade("2330", 4, 103, 0.0, 0.0, 0, false);
         official.payload = Payload::Reference { limit_up: Some(1_100_000), limit_down: Some(900_000), prev_close: None,
-            prev_volume: None, reference_price: None, name: None, reference_source: None };
+            prev_volume: None, reference_price: None, name: None, reference_source: None, last_trading_day: None };
         d.apply(&official, 4);
         d.receive(new("M", Side::Buy, Lot::Whole, None, 5000.0, Tif::ROD, 104), 4);
         d.apply(&book("2330", 5, 105, &[(99.5, 10.0)], &[(100.0, 2.0)], false), 5);
@@ -1932,6 +2368,46 @@ mod tests {
         assert_eq!(fs::read_to_string(dir.join(RESULTS_FILE)).unwrap(), written, "nothing written twice");
         let _ = fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn a_rebuild_that_matches_differently_keeps_what_is_on_record() {
+        // PO-20261201-0001: filled whole at 10:04; a later rebuild's stream filled less there and wrote a second fill
+        // at 12:57 for an order that had ended.
+        let dir = std::env::temp_dir().join(format!("paper-test-{}-{}", std::process::id(), line!()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let commands = [new("A", Side::Buy, Lot::Whole, Some(100.0), 3000.0, Tif::ROD, 100), new("B", Side::Buy, Lot::Whole, Some(100.0), 3000.0, Tif::ROD, 100)];
+        let journal: String = commands.iter().map(|c| format!("{}\n", serde_json::to_string(c).unwrap())).collect();
+        fs::write(dir.join(ORDERS_FILE), journal).unwrap();
+        // `shown`: what the ask shows when the orders arrive (A takes it first).
+        let run = |shown: f64, upto: usize| {
+            let events = [book("2330", 1, 100, &[(99.0, 5.0)], &[(101.0, 1.0)], false), book("2330", 2, 101, &[(99.0, 5.0)], &[(100.0, shown)], false),
+                          trade("2330", 3, 102, 100.5, 1.0, 1, false), trade("2330", 4, 103, 99.0, 9.0, -1, false)];
+            let mut d = PaperDesk::default();
+            d.open(Some(dir.clone()));
+            d.poll_commands(1);
+            for e in &events[..upto] {
+                d.apply(e, e.durable_sequence);
+            }
+            d.flush();
+            d
+        };
+        let live = run(4.0, 3);
+        assert_eq!((live.orders["A"].state, live.orders["A"].filled), (State::Filled, 3000.0));
+        assert_eq!((live.orders["B"].state, live.orders["B"].filled), (State::Working, 1000.0));
+        let written = lines_of(&dir).len();
+        let rebuilt = run(1.0, 3);
+        assert_eq!((rebuilt.orders["A"].state, rebuilt.orders["A"].filled, rebuilt.orders["B"].filled), (State::Filled, 3000.0, 1000.0));
+        assert_eq!(lines_of(&dir).len(), written, "nothing is written for what already happened");
+        assert!(rebuilt.recorded.is_empty());
+        // Past its records an open order is matched again: only the rest of B fills.
+        let on = run(1.0, 4);
+        assert_eq!((on.orders["B"].state, on.orders["B"].filled), (State::Filled, 3000.0));
+        let new: Vec<Value> = lines_of(&dir).split_off(written);
+        assert_eq!(new.iter().map(|r| (r["id"].as_str().unwrap(), r["qty"].as_f64())).collect::<Vec<_>>(), vec![("B-F2", Some(2000.0)), ("B-D", None)]);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn books_are_of_the_days_being_matched_and_a_reference_starts_its_day() {
         // Codex 1020-R04-05: a book was kept for every stock that ever sent a quote, for good. A new day's book
@@ -1941,15 +2417,15 @@ mod tests {
         d.apply(&book("2454", 2, 100, &[(49.0, 5.0)], &[(50.0, 5.0)], false), 2);
         assert_eq!(d.books.len(), 2);
         // The next day's limits come first (a Reference names its day too): they are not lost to the day's first book.
-        let mut limits = base("2330", 3, 90_000, serde_json::from_value(json!({"kind": "reference", "limit_up": 1_090_000, "limit_down": 900_000})).unwrap());
+        let mut limits = base("2330", 3, 3 * DAY, serde_json::from_value(json!({"kind": "reference", "limit_up": 1_090_000, "limit_down": 900_000})).unwrap());
         limits.trading_date = "2026-10-19".into();
         d.apply(&limits, 3);
         assert_eq!(d.books.keys().collect::<Vec<_>>(), vec!["2330"], "the earlier day's books left");
-        let mut next = book("2330", 4, 90_100, &[(99.0, 5.0)], &[(100.0, 5.0)], false);
+        let mut next = book("2330", 4, 3 * DAY + 100, &[(99.0, 5.0)], &[(100.0, 5.0)], false);
         next.trading_date = "2026-10-19".into();
         d.apply(&next, 4);
         let today = &d.books["2330"];
-        assert_eq!((today.trading_date.as_str(), today.limit_up, today.limit_down), ("2026-10-19", Some(1_090_000), Some(900_000)));
+        assert_eq!((today.trading_date.as_str(), today.reference.limit_up, today.reference.limit_down), ("2026-10-19", Some(1_090_000), Some(900_000)));
     }
 
 

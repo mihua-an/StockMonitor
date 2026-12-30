@@ -102,11 +102,8 @@ function createProductCatalogStore({
       // does not read this catalog at all -- it reads watch_pages.csv. As a hard failure it would
       // take a required startup step down and leave the whole page empty.
       // Search over an empty catalog returns nothing; that is the correct degraded behaviour.
-      const missingSources = Array.isArray(payload?.status?.missing_sources)
-        ? payload.status.missing_sources
-        : [];
-      const degradedOnly = missingSources.length > 0
-        && String(payload?.status?.last_error || "").startsWith("PRODUCT_CATALOG_SOURCES_MISSING");
+      // (A master on disk but empty is missing the same way: the status then names no missing file, only the error.)
+      const degradedOnly = String(payload?.status?.last_error || "").startsWith("PRODUCT_CATALOG_SOURCES_MISSING");
       if (!degradedOnly && (payload?.ok === false || payload?.status?.last_error)) {
         throw new Error(payload?.error || payload?.status?.last_error || "本地 Product Catalog 載入失敗");
       }

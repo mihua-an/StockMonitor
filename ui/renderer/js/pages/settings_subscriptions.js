@@ -1,5 +1,5 @@
 // 設定 → 訂閱管理: what Shioaji and Futu keep subscribed -- 大盤 (加權指數, 台指期's TXFR1 Quote), every product of the
-// product pages and holdings with its 現貨 (明細＋五檔 as one switch)／期貨 and months (台指期、小台指 are products with only months), the 產業指數, and the Futu products -- with the
+// product pages and holdings with its 現貨 (明細＋五檔 as one switch; 訂閱 on a Futu product)／期貨 and months (台指期、小台指 are products with only months), the 產業指數, and the Futu products -- with the
 // quota they take. The same pages and 訂閱偏好 as the 商品頁設定 window (decisions.md 訂閱清單在兩個地方管理):
 // settings_api is their one writer (POST /api/subscriptions/ops), this page sends only what it changed, and every
 // row, quota and sector list it draws is the server's (GET /api/subscriptions, or the answer to the last change). A
@@ -10,13 +10,13 @@ import { apiGet, apiJsonPost } from "../core/api.js";
 import { escapeHtml } from "../core/utility.js";
 import { matchesStock } from "../core/stock_match.js";
 import { morphInto } from "../core/dom_morph.js";
-import { setNote, showToast, syncSegmented } from "../core/settings_ui.js";
+import { chooseSegment, setNote, showToast, syncSegmented } from "../core/settings_ui.js";
 import { createExpandMotion } from "../core/expand_motion.js";
 import { addOrMergeItem, normalizeItem } from "../features/watch_pages/watch_page_draft.js";
 import { opsBatch } from "../features/watch_pages/watch_page_ops.js";
 import {
   contextOf, createDraft, draftOpsOf, laneOf, oddLotsOf, rowKey, rows, sectorOf, setContext, setFuturesOn, setOddLots, setSector,
-  setSpot, spotOn, toggleMonth,
+  setSpot, spotLabel, spotOn, toggleMonth,
 } from "../features/subscriptions/subscription_draft.js";
 
 const $ = (id) => document.getElementById(id);
@@ -93,7 +93,7 @@ function renderQuota() {
   // 退訂中 is what OpenD still holds outside the plan until its one-minute minimum is over.
   const f = quota.futu;
   $("subFutuUsed").textContent = f.used;
-  $("subFutuLimit").textContent = f.known ? f.limit : "—";
+  $("subFutuLimit").textContent = f.known ? f.limit : "--";
   // Only what the number does not say: OpenD not connected, or 退訂中 (the total is not repeated, user 11-14).
   $("subFutuNote").textContent = !f.known ? "OpenD 未連線，額度未知" : f.draining ? `退訂中 ${f.draining}` : "";
   bar($("subFutuBar"), { base: f.base, trade: f.trade, orderbook: f.orderbook, draining: f.draining }, f.known ? f.limit : f.used);
@@ -108,7 +108,7 @@ function monthPills(key, months, chosen) {
     : `<button type="button" class="settings-pill is-accent${chosen.has(m) ? " is-active" : ""}" data-sub-month="${escapeHtml(key)}" data-month="${m}" aria-pressed="${chosen.has(m)}">${monthLabel(m)}</button>`)).join("");
 }
 
-// 明細 and 五檔 are one switch: 現貨, or 訂閱 on an index future (台指期、小台指), whose product is its months.
+// 明細 and 五檔 are one switch, named by spotLabel.
 function spotPill(attrs, lane, label) {
   const on = spotOn(lane);
   return `<button type="button" class="settings-pill${on ? " is-active" : ""}" ${attrs} data-spot aria-pressed="${on}"${lane.locked ? " disabled" : ""}>${label}</button>`;
@@ -151,7 +151,7 @@ function rowHtml(row) {
     + `<span class="settings-item-main"><span class="settings-item-code">${escapeHtml(row.code)}</span><b>${escapeHtml(row.name)}</b>`
     + (unsubscribed ? `<span class="settings-item-value">未訂閱</span>` : "")
     + (futu && drainingCodes().has(row.code) ? `<span class="settings-item-value">1 分鐘後退訂</span>` : "") + `</span>`
-    + `<span class="settings-pills">${futButton}${spotPill(`data-row="${escapeHtml(key)}"`, lane, indexFuture ? "訂閱" : "現貨")}</span>`
+    + `<span class="settings-pills">${futButton}${spotPill(`data-row="${escapeHtml(key)}"`, lane, spotLabel(row))}</span>`
     + `<button type="button" class="settings-icon-btn is-danger" data-remove-row="${escapeHtml(key)}" ${onPages ? 'aria-label="從商品頁移除"' : "disabled"}>✕</button></div>`;
   if (fut && (fut.on || motion.closing(key))) {
     html += `<div class="settings-item-sub" data-sub-key="${escapeHtml(key)}" data-morph-key="sub:${escapeHtml(key)}">`
@@ -307,21 +307,16 @@ function rowByKey(key) {
   return rows(draft).find((row) => rowKey(row) === key);
 }
 
-// The list shown: 台股 (永豐) or 美股與加密貨幣 (富途). 全部開啟 is the 台股 list's.
+// The list shown: 永豐 or 富途. 全部開啟 is the 永豐 list's.
 let shownSource = "shioaji";
 
 function showSource(source) {
   shownSource = source === "futu" ? "futu" : "shioaji";
   const seg = $("subSourceSeg");
-  for (const button of seg?.querySelectorAll("[data-sub-source]") || []) {
-    const active = button.dataset.subSource === shownSource;
-    button.classList.toggle("is-active", active);
-    button.setAttribute("aria-pressed", active ? "true" : "false");
-  }
+  if (seg) chooseSegment(seg, (button) => button.dataset.subSource === shownSource);
   for (const list of document.querySelectorAll("[data-sub-list]")) list.hidden = list.dataset.subList !== shownSource;
   const allOn = $("subStockAllOn");
   if (allOn) allOn.hidden = shownSource !== "shioaji";
-  syncSegmented(seg);
 }
 
 function onClick(event) {

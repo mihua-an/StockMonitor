@@ -1,5 +1,5 @@
 const { makeTempDir } = require("./support/temp_dirs.cjs");
-// 技術分析 reaching back into earlier days, in a real Chromium (run with Electron), the component on a fake service.
+// 歷史回放's 技術分析 reaching back into earlier days, in a real Chromium (run with Electron), the component on a fake service.
 // Checked: all nine timeframes in the one picker; the older pages are asked for while the view is not full and stop at
 // the oldest day; scrolling back brings the next page without moving the view; a live update changes the data only
 // (toolbar and canvas are the same nodes, a scrolled-back view stays); D/W/M end in today's bar; the picker's choice is
@@ -76,7 +76,7 @@ async function scenario(base) {
   const stateAt = (upto) => {
     const trend = [];
     for (let m = 540; m <= upto; m += 1) trend.push(trendPoint(m));
-    return { trend, day: { open: price, high: price + 3, low: price - 3, close: price + 1, volume: 900,
+    return { trend, day: { daily_bar: { open: price, high: price + 3, low: price - 3, close: price + 1, volume: 900 },
       fixed_k: { k3: fixed(3, upto), k5: fixed(5, upto), k15: fixed(15, upto), k30: fixed(30, upto), k60: fixed(60, upto) } } };
   };
   let listener = null;
@@ -86,7 +86,7 @@ async function scenario(base) {
     subscribe: (code, fn) => { listener = fn; fn(stateAt(560)); return () => { listener = null; }; },
   };
   const context = {
-    mode: "live",
+    mode: "replay",
     symbolStore: { getSelectedSymbol: () => "2330", subscribe: () => () => {} },
     dataSource: { invalidate: () => {}, subscribe: () => () => {}, get: () => null },
     services: { technicalAnalysis: service },
@@ -94,17 +94,9 @@ async function scenario(base) {
   const host = document.createElement("section");
   host.style.cssText = "width:860px;height:460px;display:flex;flex-direction:column;background:#101418";
   document.querySelector("main").appendChild(host);
-  // The pane's button opens the detached window on the product on screen.
-  let opened = null;
-  window.desktopAPI = { detachedWindows: { technicalWindow: {} }, openDetachedView: async (descriptor) => { opened = descriptor; } };
   const component = new TechnicalAnalysisComponent();
   component.mount({ host, context });
   await settle();
-  const popout = host.querySelector('[data-role="ta-popout"]');
-  if (!popout) fail("no pop-out button");
-  popout.click();
-  await settle();
-  if (opened?.componentId !== "technicalWindow" || opened.symbol !== "2330") fail(`pop-out: ${JSON.stringify(opened)}`);
 
   const chart = component.chart;
   const picks = [...host.querySelectorAll('[data-role="ta-timeframe"] [data-pick]')].map((node) => node.dataset.pick).join();

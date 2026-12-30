@@ -1,9 +1,5 @@
 /* Tick details: the tick table, new-tick count and return-to-latest. */
 
-.tick-table td {
-  text-align: center;
-}
-
 .tick-details .tick-table-wrap {
   flex:1;
 }

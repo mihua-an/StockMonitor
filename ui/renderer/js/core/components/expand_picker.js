@@ -4,16 +4,27 @@
 // A `hint` [key, label] is one more button shown only while the picker is closed and hidden once it opens: 商品列表's
 // 「期」 beside 「現」, so a product on its spot side still shows it has futures (user 11-08).
 
+import { escapeHtml } from "../utility.js";
+
 const ROOT = "pill-switch expand-picker";
 
 /** The picker's markup, for a component drawn from a string (morphInto). `attrs` go on the group. */
-// `corner`: at the top right of its positioned owner, opening over it (components/expand-picker.css).
-export function expandPickerHtml({ options = [], current = "", hint = null, corner = false } = {}, attrs = "") {
-  const escape = (text) => String(text).replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" })[c]);
-  return `<span class="${ROOT}${corner ? " expand-picker-corner" : ""}" role="group"${attrs ? ` ${attrs}` : ""}>${options.map(([key, label]) => {
+// `place`: "corner", at the top right of its positioned owner, or "start", at its left end -- both open over it
+// (components/expand-picker.css).
+export function expandPickerHtml({ options = [], current = "", hint = null, place = "" } = {}, attrs = "") {
+  return `<span class="${ROOT}${place ? ` expand-picker-${place}` : ""}" role="group"${attrs ? ` ${attrs}` : ""}>${options.map(([key, label]) => {
     const on = String(key) === String(current);
-    return `<button type="button" class="pill-switch-btn${on ? " active" : ""}" data-pick="${escape(key)}" aria-pressed="${on}">${escape(label)}</button>`;
-  }).join("")}${hint ? `<button type="button" class="pill-switch-btn is-hint" data-pick="${escape(hint[0])}" aria-pressed="false">${escape(hint[1])}</button>` : ""}</span>`;
+    return `<button type="button" class="pill-switch-btn${on ? " active" : ""}" data-pick="${escapeHtml(key)}" aria-pressed="${on}">${escapeHtml(label)}</button>`;
+  }).join("")}${hint ? `<button type="button" class="pill-switch-btn is-hint" data-pick="${escapeHtml(hint[0])}" aria-pressed="false">${escapeHtml(hint[1])}</button>` : ""}</span>`;
+}
+
+/** Marks the option `key` as the chosen one. */
+export function markPicked(group, key) {
+  for (const button of group?.querySelectorAll("[data-pick]") || []) {
+    const active = button.dataset.pick === String(key);
+    button.classList.toggle("active", active);
+    button.setAttribute("aria-pressed", String(active));
+  }
 }
 
 /** The picker as elements, for a table cell built from data (core/cell_patch.js). */

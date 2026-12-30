@@ -11,6 +11,7 @@
 
     {"prefix": "/api/history/", "service_id": "app_api"},
     {"prefix": "/api/replay/", "service_id": "app_api"},
+    {"prefix": "/api/trade-simulator/", "service_id": "app_api"},
 
     {"prefix": "/api/model/", "service_id": "realtime_api"},
     {"prefix": "/api/training/", "service_id": "realtime_api"},

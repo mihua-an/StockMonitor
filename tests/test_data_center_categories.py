@@ -68,6 +68,19 @@ def test_each_category_reads_the_materialization_of_its_session(tmp_path):
     assert [s["materialization"]["state"] for s in by_id["futures"]["sessions"]] == ["succeeded", "running"]
 
 
+def test_a_date_the_ledger_forgot_is_done_when_its_partitions_were_written(tmp_path):
+    # The ledger keeps the newest closes only: every older date's 狀態 and 完成時間 read 「--」.
+    rows = [{**part("STK", "2330", "tick", 5, 10), "generated_at": 1_798_008_349}, {**part("STK", "6488", "tick", 5, 10), "generated_at": 1_798_008_300},
+            {**part("FUT", "TXFR1", "quote", 5, 10, "NIGHT"), "generated_at": 1_798_146_000}]
+    statuses = {("FUT", "NIGHT"): {"state": "failed_retryable", "next_attempt_at": 9.0}}
+    center = DataCenterService(FakeCatalog(rows), stock_markets=lambda: {"2330": "tse", "6488": "otc"}, day_complete=lambda date: None,
+                               materialization_status=lambda market, date, session="": statuses.get((market, session), {"state": "none"}))
+    by_id = {item["id"]: item for item in center.date_categories(DATE)["categories"]}
+    assert by_id["tse"]["materialization"] == {"state": "succeeded", "updated_at": 1_798_008_349}
+    assert by_id["otc"]["materialization"]["updated_at"] == 1_798_008_300
+    assert by_id["futures"]["sessions"][0]["materialization"]["state"] == "failed_retryable", "the ledger's while it is at it"
+
+
 def test_the_date_list_carries_each_days_completeness(tmp_path):
     # 完整 is the day's daily-summary verdict, passed through as it is: None (no summary) is unknown, never complete.
     rows = service(tmp_path, complete={DATE: True}).dates()["items"]

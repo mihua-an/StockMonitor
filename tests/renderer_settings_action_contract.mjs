@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import fs from "node:fs";
-import { inFlight, runSingleFlight, userFacingMessage } from "../ui/renderer/js/core/user_action.js";
+import { failureReason, inFlight, runSingleFlight, userFacingMessage, withReason } from "../ui/renderer/js/core/user_action.js";
 
 function deferred() {
   let resolve;
@@ -42,7 +42,8 @@ const technical = new Error("ECONNREFUSED 127.0.0.1:8000 internal path");
 const logged = [];
 assert.equal(
   userFacingMessage(technical, "設定儲存失敗，請稍後再試", { context: "TEST", logger: { error: (...args) => logged.push(args) } }),
-  "設定儲存失敗，請稍後再試",
+  "設定儲存失敗，請稍後再試（原因：ECONNREFUSED 127.0.0.1:8000 internal path）",
+  "the message says why it failed",
 );
 assert.equal(logged.length, 1, "technical error must remain available to diagnostics");
 assert.equal(logged[0][1], technical);
@@ -51,6 +52,17 @@ assert.equal(logged[0][0], "[TEST] Error: ECONNREFUSED 127.0.0.1:8000 internal p
 const timedOut = [];
 userFacingMessage(new DOMException("signal timed out", "TimeoutError"), "x", { context: "SYNC", logger: { error: (...args) => timedOut.push(args) } });
 assert.equal(timedOut[0][0], "[SYNC] TimeoutError: signal timed out");
+
+// What a reason reads as: the usual transport failures in words, one line, bounded, and never empty.
+assert.equal(failureReason(new DOMException("Request timed out", "AbortError")), "逾時沒有回應");
+assert.equal(failureReason(new DOMException("signal timed out", "TimeoutError")), "逾時沒有回應");
+assert.equal(failureReason(new TypeError("Failed to fetch")), "連不上服務");
+assert.equal(failureReason("GAS\n  unreachable"), "GAS unreachable", "an answered failure's own text");
+assert.equal(failureReason("x".repeat(500)).length, 161);
+assert.equal(failureReason(undefined), "沒有回報原因");
+assert.equal(withReason("同步失敗", "HTTP 503"), "同步失敗（原因：HTTP 503）");
+// A message written for the user says why itself: nothing is added to it.
+assert.equal(userFacingMessage(Object.assign(new Error("E_CONFLICT"), { userMessage: "其他視窗已保存" }), "x", { logger: null }), "其他視窗已保存");
 
 // The 設定 categories with buttons (the page itself only switches categories).
 const settings = ["settings_shioaji_credentials.js", "settings_actual_account.js", "settings_display.js"]

@@ -2,13 +2,15 @@
 // Pure HTML from the /api/training/models payload (api/training_application.py: models() with today()).
 import { escapeHtml } from "../../core/utility.js";
 import { numberOrNull } from "../../core/numbers.js";
-import { slotLabel } from "../../core/model_predictions.js";
+import { slotLabel, SWING_NAME } from "../../core/model_predictions.js";
 import { bytesText } from "../../core/diagnostics_format.js";
+import { segmentButtonsHtml } from "../../core/settings_ui.js";
 import { formatSpan, compactCount, clockTime, int, stepCard, progressBar, figure, runningFigures, logRow, logGroup, logList, logEmpty,
   phasePip, phaseRemaining } from "../../core/job_status_view.js";
 
-const DIRECTION = { up: "上漲", down: "下跌" };
 const KIND = { logistic: "Logistic", lightgbm: "LightGBM" };
+// What a winner must beat to go live (online_training/promotion.py).
+const BASELINE = { volatility: "只看波動", constant: "常數基準" };
 const PHASE = {
   LEDGER_DAMAGED: "訓練紀錄檔損毀，自動訓練停止（見錯誤紀錄）",
   HOLIDAY: "今天休市",
@@ -16,7 +18,9 @@ const PHASE = {
   IN_SESSION: "盤中收集資料中，收盤資料封存完成後自動訓練",
   WAITING_SEAL: "已收盤，等待資料封存，完成後自動訓練",
   WAITING_TRAINING: "資料已封存，即將開始訓練",
-  RETRY_WAIT: "上次訓練失敗，等待重試",
+  RETRY_WAIT: "等待重試",
+  GAVE_UP: "自動訓練多次未完成，不再重試；可按重新訓練",
+  SETTINGS_UNREADABLE: "訓練資料設定讀不到，自動訓練無法開始（見錯誤紀錄）",
   TRAINING: "訓練中",
   TRAINED: "今天已完成訓練",
 };
@@ -30,7 +34,7 @@ const f4 = (v) => (numberOrNull(v) === null ? "--" : numberOrNull(v).toFixed(4))
 const aucBar = (auc) => {
   const v = numberOrNull(auc);
   const width = v === null ? 0 : Math.max(0, Math.min(100, (v - 0.5) * 200));
-  return `<div class="mc-auc-bar"><i style="width:${width.toFixed(1)}%"></i></div>`;
+  return `<div class="job-bar mc-auc-bar"><i class="mc-auc-fill" style="width:${width.toFixed(1)}%"></i></div>`;
 };
 /** A slot's key in the page's open set (每個預測的兩種模型). */
 export const slotKey = (slot) => `${slot.direction}-${slot.horizon_minutes}`;
@@ -59,10 +63,13 @@ const shortDate = (date) => String(date || "").slice(5).replace("-", "/");
 // A run of trading dates as "10/20–10/22" (one date alone as itself).
 const dateRange = (dates) => (dates.length > 1 ? `${shortDate(dates[0])}–${shortDate(dates.at(-1))}` : shortDate(dates[0]));
 
+// How far a model's fit is (its fits or trees), while it runs.
+const fitCount = (detail) => (Array.isArray(detail.fit) && detail.fit[0] < detail.fit[1] ? `（${detail.fit[0]}/${detail.fit[1]}）` : "");
+
 /** One 執行紀錄 line: the data the job (online_training/job.py `log`) worked on at that step, and what it became.
  * `window` is the job's trading dates (the split names which of them train, validate and test). */
 export function logStepText(entry, window = []) {
-  const [kind, arg, model] = String(entry?.step || "").split(" ");
+  const [kind, arg, model, judged] = String(entry?.step || "").split(" ");
   const detail = entry?.detail || {};
   const dates = Array.isArray(window) ? window : [];
   switch (kind) {
@@ -75,14 +82,24 @@ export function logStepText(entry, window = []) {
       return `${shortDate(arg)} 特徵檔`;
     case "dataset": return dates.length ? `${dateRange(dates)} 特徵檔 → 資料集` : "各日特徵檔 → 資料集";
     case "split":
-      if (detail.kind === "by_date" && dates.length >= 3) {
-        return `資料集 → 訓練 ${dateRange(dates.slice(0, -2))}、驗證 ${shortDate(dates.at(-2))}、測試 ${shortDate(dates.at(-1))}`;
+      if (detail.kind === "by_date" && detail.dates) {
+        // Each part's dates: its first, its last and how many (the incomplete ones between them are the test's).
+        const part = ([first, last, count]) => (count > 1 ? `${dateRange([first, last])} 共 ${int(count)} 天` : shortDate(first));
+        const step = detail.every_minutes?.train;
+        const parts = [["訓練", "train"], ["驗證", "validation"], ["測試", "test"]].filter(([, key]) => detail.dates[key])
+          .map(([name, key]) => `${name} ${part(detail.dates[key])}${key === "train" && step ? `（每 ${int(step)} 分鐘一筆）` : ""}`);
+        return `資料集 → ${parts.join("、")}`;
       }
-      if (detail.kind) return "資料集 → 依時間 訓練 70%、驗證 15%、測試 15%";
+      if (detail.kind) return "資料集 → 依時間分成訓練、驗證、測試";
+      if (detail.read) return `讀取特徵檔 ${int(detail.read[0])}/${int(detail.read[1])} 天`;
       return "資料集 → 訓練、驗證、測試";
-    case "train": return model ? `${slotLabel(arg)} 訓練集 → ${KIND[model] || model} 模型` : `${slotLabel(arg)} 標籤`;
-    case "promote": return "各時段勝出的模型 → 一起上線";
-    case "publish": return "訓練報告、過期資料";
+    case "train":
+      if (detail.reused === true) return `${slotLabel(arg)} 沿用上次中斷前已完成的模型`;
+      if (!model) return `${slotLabel(arg)} 標籤`;
+      // `judged`: an earlier date the go-live decision has no figures for yet, with the dates before it as training.
+      return `${slotLabel(arg)} ${judged ? `補算 ${shortDate(judged)} 的驗證` : "訓練集"} → ${KIND[model] || BASELINE[model] || model} 模型${fitCount(detail)}`;
+    case "promote": return "各時段勝出的模型 → 過關的一起上線";
+    case "publish": return "訓練報告";
     default: return String(entry?.step || "--");
   }
 }
@@ -91,23 +108,24 @@ export function logStepText(entry, window = []) {
 const END = {
   SUCCEEDED: ["done", "✓", "完成"],
   FAILED: ["error", "✕", "失敗"],
+  TIMED_OUT: ["error", "✕", "逾時（沒有進度，已停止）"],
   INTERRUPTED: ["warn", "!", "中斷"],
   NOT_READY: ["warn", "!", "資料未就緒"],
 };
 
 const STEP_NAMES = ["檢查", "計算特徵與標籤", "訓練模型", "上線"];
 
-// A date's phases in order (online_training/dataset.py _DatePhases): B's export, then the shard read into the dataset.
-const EXPORT_PHASES = ["verify", "replay", "labels", "write", "load"];
+// A date's phases in order (online_training/dataset.py _DatePhases): B's export.
+const EXPORT_PHASES = ["verify", "replay", "labels", "write"];
 
 /** The pip-style lines under a date being computed: its phases (done ✓, current ▸), then the current phase's bar,
- * percent, done/total, rate, time spent and time left. A shard already stored has only `load`. */
+ * percent, done/total, rate, time spent and time left. A shard already stored has none. */
 export function exportProgress(detail) {
   const progress = detail?.export;
   const phase = EXPORT_PHASES.includes(progress?.phase) ? progress.phase : null;
   if (!phase) return "";
   const figures = progress.phases?.[phase] || {};
-  return phasePip(detail.reused === true ? ["load"] : EXPORT_PHASES, phase, figures, phaseRemaining(figures));
+  return phasePip(EXPORT_PHASES, phase, figures, phaseRemaining(figures));
 }
 
 /** What a computed date became, once done: the events replayed → the samples written. */
@@ -222,11 +240,14 @@ export function renderSummary(payload) {
   const startedAt = job.state === "SUCCEEDED" ? job.started_at : null;
   const took = startedAt && finished ? (new Date(finished) - new Date(startedAt)) / 1000 : null;
   const dataset = payload?.dataset || {};
-  const failedText = { FAILED: "失敗", INTERRUPTED: "中斷（訓練程序已結束，未完成）" }[job.state];
+  const failedText = { FAILED: "失敗", TIMED_OUT: "逾時（沒有進度，已停止）", INTERRUPTED: "中斷（訓練程序已結束，未完成）" }[job.state];
   const failed = failedText ? figure("上次結果", failedText, "error") : "";
   return failed + figure("訓練資料", `${int(dataset.samples)} 筆 · ${int(dataset.codes)} 檔 · ${(dataset.trading_dates || []).length} 個交易日`)
     + figure("完成時間", `${localDateTime(finished)}${took ? `（耗時 ${formatSpan(took)}）` : ""}`);
 }
+
+// How the newest automatic attempt that did not train its date ended (today.py `unfinished`).
+const ATTEMPT_END = { TIMED_OUT: "逾時", FAILED: "失敗", INTERRUPTED: "中斷" };
 
 /** 今天的狀態; `secondsLeft` is the countdown the page keeps ticking from seconds_until_next_run. */
 export function renderToday(today, secondsLeft) {
@@ -237,19 +258,24 @@ export function renderToday(today, secondsLeft) {
   const own = today.today_data;
   // Only 完整 days are trained on; the incomplete days among them are test data only (資料中心's 完整).
   const testOnly = (window.test_only_dates || []).length;
-  const data = `訓練用最近 ${(window.trained_dates || []).length} 個完整交易日${testOnly ? `＋測試 ${testOnly} 個不完整日` : ""}`
+  // Without a window (the ledger or the settings could not be read) there is no count to show, never 0 days.
+  const data = !today.window ? "--" : `訓練用 ${(window.trained_dates || []).length} 個完整交易日${testOnly ? `＋測試 ${testOnly} 個不完整日` : ""}`
     + ` · ${compactCount(window.events)} 筆 · ${bytesText(window.bytes) ?? "--"}`
     + (own ? `（今天 ${compactCount(own.events)} 筆 · ${int(own.instruments)} 檔 · ${bytesText(own.bytes) ?? "--"}）` : "");
+  const unfinished = today.unfinished;
+  const last = unfinished && today.phase !== "TRAINING"
+    ? figure(`${escapeHtml(shortDate(unfinished.trading_date))} 自動訓練`, escapeHtml(`${ATTEMPT_END[unfinished.state] || "未完成"}${numberOrNull(unfinished.attempts) ? `，已試 ${int(unfinished.attempts)} 次` : ""}`), "error")
+    : "";
   const next = today.next_run_at
     ? figure("距離重試", formatSpan(secondsLeft ?? today.seconds_until_next_run), "mc-countdown")
     : "";
   return figure(`今天 ${escapeHtml(String(today.trading_date || "").slice(5).replace("-", "/"))}（週${weekday ?? ""}）`, escapeHtml(PHASE[today.phase] || today.phase))
-    + figure("目前資料", data) + next;
+    + last + figure("目前資料", data) + next;
 }
 
 // Where today stands on 收盤 -> 收盤整理 -> 模型訓練 -> 上線, by the training's own phase of the day (today.py).
 const PIPELINE = ["收盤", "收盤整理", "模型訓練", "上線"];
-const PIPELINE_AT = { BEFORE_OPEN: 0, IN_SESSION: 0, WAITING_SEAL: 1, WAITING_TRAINING: 2, RETRY_WAIT: 2, TRAINING: 2, TRAINED: 4 };
+const PIPELINE_AT = { BEFORE_OPEN: 0, IN_SESSION: 0, WAITING_SEAL: 1, WAITING_TRAINING: 2, RETRY_WAIT: 2, GAVE_UP: 2, TRAINING: 2, TRAINED: 4 };
 
 /** 今天's steps; a holiday (or a damaged ledger) stands on none. */
 export function renderPipeline(today) {
@@ -263,15 +289,17 @@ export function renderPipeline(today) {
 // Why a slot has no live model (registry.py status `champion_state`): none yet is not a damaged record.
 const LIVE_STATE = {
   NONE: "無模型",
-  // The run's winner did not beat the constant baseline and the slot had no model to keep (trainer.py).
+  // The run's winner did not go live and the slot had no model to keep (promotion.py).
+  TOO_FEW_DAYS: "無模型 · 驗證天數不足",
   BELOW_BASELINE: "無模型 · 沒贏過常數基準",
+  BELOW_VOLATILITY: "無模型 · 沒贏過只看波動",
   MODEL_UNUSABLE: "模型無法使用",
   CHAMPIONS_DAMAGED: "上線紀錄損毀",
   CHAMPIONS_IO_ERROR: "上線紀錄讀取失敗",
 };
 
-// Why a live model stayed: the latest run's winner did not go live (registry.py status `kept`).
-const KEPT = { BELOW_BASELINE: "這次訓練勝出的模型沒贏過常數基準，沿用上一個模型" };
+// Why a winner did not go live (promotion.py): the slot keeps its model (`kept`), or has none and says so as its state.
+const HELD = new Set(["TOO_FEW_DAYS", "BELOW_BASELINE", "BELOW_VOLATILITY"]);
 
 /** 上線模型: one number tile per slot of `direction` (all slots when none is given), shortest horizon first. */
 export function renderLiveCards(slots, direction = null) {
@@ -281,7 +309,7 @@ export function renderLiveCards(slots, direction = null) {
       ? " · <span>沿用上一個</span>" : "";
     const kind = state === "OK"
       ? `<div class="settings-badge mc-live-kind">${kindName(slot.kind)}${kept}</div>`
-      : `<div class="settings-badge mc-live-kind${state === "NONE" || state === "BELOW_BASELINE" ? "" : " mc-weak"}">${escapeHtml(LIVE_STATE[state] || state)}</div>`;
+      : `<div class="settings-badge mc-live-kind${state === "NONE" || HELD.has(state) ? "" : " mc-weak"}">${escapeHtml(LIVE_STATE[state] || state)}</div>`;
     const auc = numberOrNull(slot.validation_auc);
     return `<div class="settings-tile" data-morph-key="live-${escapeHtml(slotKey(slot))}">
       <div class="settings-tile-label">${slotName(slot)}</div>
@@ -295,32 +323,25 @@ export function renderLiveCards(slots, direction = null) {
 // Why a slot's latest run shows no candidates (training_application.py `_slot_candidates`).
 const RUN_STATE = { RUN_MISSING: "訓練紀錄不存在", RUN_DAMAGED: "訓練紀錄損毀", RUN_IO_ERROR: "訓練紀錄讀取失敗" };
 
-export function rejectedText(rejected) {
-  if (!rejected) return "";
-  const rows = Number(rejected.rows), over = Number(rejected.rows_over);
-  const ratio = Number.isFinite(Number(rejected.ratio_over)) ? `（${(Number(rejected.ratio_over) * 100).toFixed(3)}%）` : "";
-  const tolerance = Number(rejected.tolerance);
-  const tolText = Number.isFinite(tolerance) && tolerance > 0 && tolerance < 1e-3 ? tolerance.toExponential().replace(/\.0+e/, "e") : String(rejected.tolerance);
-  return `匯出誤差超過 ${tolText}：${Number.isFinite(over) ? over : "?"} / ${Number.isFinite(rows) ? rows : "?"} 列${ratio}`;
-}
-
-/** 每個預測的兩種模型: 上漲 and 下跌 side by side, one row per prediction with the winner's AUC and LogLoss; the row
- * opens to both models and the constant baseline. `isOpen(key)` says which rows are open (or still closing): their
+/** 每個預測的兩種模型: 向上波動 and 向下波動 side by side, one row per prediction with the winner's AUC and LogLoss; the row
+ * opens to both models and the two baselines, on the validation day and as the mean the go-live decision reads. `isOpen(key)` says which rows are open (or still closing): their
  * detail is drawn shown, the others' drawn hidden (expand_motion.js plays the change). */
 export function renderPairCards(slots, { isOpen = () => false } = {}) {
   const card = (slot) => {
     const valid = slot.candidates.filter((c) => !c.rejected);
     const bestAuc = Math.max(...valid.map((c) => Number(c.validation_auc) || 0));
-    const bestLoss = Math.min(...valid.map((c) => (Number.isFinite(Number(c.validation_log_loss)) ? Number(c.validation_log_loss) : Infinity)));
+    const least = (key) => Math.min(...valid.map((c) => numberOrNull(c[key]) ?? Infinity));
+    const bestLoss = least("validation_log_loss"), bestMean = least("mean_log_loss");
     const rows = slot.candidates.map((c) => c.rejected
       ? `<div class="mc-pair-row rejected"><span class="mc-pair-kind">${kindName(c.kind)}</span><span class="mc-pair-note">匯出檢查未通過</span></div>`
       : `<div class="mc-pair-row${c.winner ? " win" : ""}"><span class="mc-pair-kind">${kindName(c.kind)}${c.winner ? " ★" : ""}</span>
           <span class="${Number(c.validation_auc) === bestAuc ? "mc-best" : ""}">${f3(c.validation_auc)}</span>
-          <span class="${Number(c.validation_log_loss) === bestLoss ? "mc-best" : ""}">${f4(c.validation_log_loss)}</span></div>`).join("")
-      // The constant a winner must beat to go live (the training positive ratio for every row): no AUC of its own.
-      + (slot.candidates.length && slot.baseline_log_loss != null
-        ? `<div class="mc-pair-row baseline"><span class="mc-pair-kind">常數基準</span><span>--</span><span>${f4(slot.baseline_log_loss)}</span></div>`
-        : "");
+          <span class="${numberOrNull(c.validation_log_loss) === bestLoss ? "mc-best" : ""}">${f4(c.validation_log_loss)}</span>
+          <span class="${numberOrNull(c.mean_log_loss) === bestMean ? "mc-best" : ""}">${f4(c.mean_log_loss)}</span></div>`).join("")
+      + (slot.candidates.length ? slot.baselines || [] : []).map((b) => `<div class="mc-pair-row baseline"><span class="mc-pair-kind">${BASELINE[b.kind]}</span>`
+        + `<span>--</span><span>${f4(b.validation_log_loss)}</span><span>${f4(b.mean_log_loss)}</span></div>`).join("");
+    const days = slot.judged_days;
+    const meanHead = days && days.judged < days.needed ? `平均（${int(days.judged)}/${int(days.needed)} 天）` : `${int(days?.needed ?? 5)} 天平均`;
     const error = slot.candidates_error;
     const empty = error
       ? `<div class="mc-pair-note mc-weak">${escapeHtml(RUN_STATE[error.kind] || error.kind)}</div>`
@@ -329,17 +350,17 @@ export function renderPairCards(slots, { isOpen = () => false } = {}) {
     const open = isOpen(key);
     const winner = slot.candidates.find((c) => c.winner && !c.rejected);
     const summary = winner
-      ? `<span class="settings-item-value">${kindName(winner.kind)} 勝出</span></span><span class="mc-pair-figure">AUC <b>${f3(winner.validation_auc)}</b></span>`
+      ? `<span class="settings-item-value">${kindName(winner.kind)} 勝出${slot.kept || HELD.has(slot.champion_state) ? " · 沒過關" : ""}</span></span><span class="mc-pair-figure">AUC <b>${f3(winner.validation_auc)}</b></span>`
         + `<span class="mc-pair-figure">LogLoss <b>${f4(winner.validation_log_loss)}</b></span>`
       : "</span>";
     return `<button type="button" class="settings-item is-clickable mc-pair" data-pair-slot="${escapeHtml(key)}" aria-expanded="${open}">`
       + `<span class="record-expand-chevron" aria-hidden="true">›</span><span class="settings-item-main"><b>${slotName(slot)}</b>${summary}</button>`
       + `<div class="mc-pair-detail" data-morph-key="pair-detail-${escapeHtml(key)}"${open ? "" : " hidden"}><div class="mc-pair-list">`
-      + `<div class="mc-pair-row head"><span></span><span>AUC</span><span>LogLoss</span></div>${rows || empty}</div></div>`;
+      + `<div class="mc-pair-row head"><span></span><span>AUC</span><span>LogLoss</span><span>${meanHead}</span></div>${rows || empty}</div></div>`;
   };
   return ["up", "down"].map((direction) => {
     const items = sortedSlots(slots, direction);
-    return items.length ? `<div><div class="settings-group-title"><span>${DIRECTION[direction]}</span></div>`
+    return items.length ? `<div><div class="settings-group-title"><span>${SWING_NAME[direction]}</span></div>`
       + `<div class="settings-group">${items.map(card).join("")}</div></div>` : "";
   }).join("");
 }
@@ -360,10 +381,10 @@ export function importanceHorizons(slots, selected) {
 /** The horizon buttons above the two 特徵權重 cards. */
 export function renderImportanceHorizons(slots, selected) {
   const { minutes, shown } = importanceHorizons(slots, selected);
-  return minutes.map((m) => `<button type="button" class="settings-seg-btn mc-imp-horizon${m === shown ? " is-active" : ""}" data-horizon="${m}">${m} 分</button>`).join("");
+  return segmentButtonsHtml(minutes.map((m) => [m, `${m} 分`]), shown, (m) => `data-horizon="${m}"`);
 }
 
-/** 特徵權重: one card for 上漲 and one for 下跌 at the shown horizon, each the live model's top features by |weight|
+/** 特徵權重: one card for 向上波動 and one for 向下波動 at the shown horizon, each the live model's top features by |weight|
  * (api/training_application.py top_importance). Logistic weights are signed (+ raises the probability); LightGBM's
  * gain has no sign. A model trained before the manifest carried it shows that it has none. */
 export function renderImportanceCards(slots, selected) {
@@ -371,7 +392,7 @@ export function renderImportanceCards(slots, selected) {
   return ["up", "down"].map((direction) => {
     const slot = (slots || []).find((s) => s.direction === direction && Number(s.horizon_minutes) === shown);
     const imp = slot?.feature_importance;
-    const title = `<div class="mc-imp-title"><span>${escapeHtml(shown === null ? DIRECTION[direction] : slotLabel(`${shown}m_${direction}`))}</span>`
+    const title = `<div class="mc-imp-title"><span>${escapeHtml(shown === null ? SWING_NAME[direction] : slotLabel(`${shown}m_${direction}`))}</span>`
       + (imp ? `<span class="mc-imp-method">${kindName(imp.kind)} · ${escapeHtml(IMPORTANCE_METHOD[imp.method] || imp.method || "")}</span>` : "")
       + "</div>";
     if (!imp?.top?.length) {

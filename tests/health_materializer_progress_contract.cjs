@@ -51,16 +51,16 @@ async function main() {
     ["running", "STK", "DAY", null], "the job is listed as soon as it starts");
 
   // A line split across chunks, a CRLF line, and a diagnostic line between progress lines.
-  const scan = line("scan", 3, 3);
-  child.stderr.emit("data", Buffer.from(line("scan", 0, 0) + scan.slice(0, 20)));
-  child.stderr.emit("data", Buffer.from(scan.slice(20).replace("\n", "\r\n") + "[analysis_runtime] a warning\n"));
-  child.stderr.emit("data", Buffer.from(line("read", 0, 1000)));
+  const read = line("read", 1000, 1000);
+  child.stderr.emit("data", Buffer.from(line("read", 0, 1000) + read.slice(0, 20)));
+  child.stderr.emit("data", Buffer.from(read.slice(20).replace("\n", "\r\n") + "[analysis_runtime] a warning\n"));
+  child.stderr.emit("data", Buffer.from(line("write", 0, 76)));
   file = progressFile();
-  assert.strictEqual(file.jobs.jobA.phase, "read", "a phase change is written at once");
-  assert.deepStrictEqual([file.jobs.jobA.phases.scan.done, file.jobs.jobA.phases.scan.total], [3, 3]);
+  assert.strictEqual(file.jobs.jobA.phase, "write", "a phase change is written at once");
+  assert.deepStrictEqual([file.jobs.jobA.phases.read.done, file.jobs.jobA.phases.read.total], [1000, 1000]);
   assert.ok(file.jobs.jobA.phases.read.started_at, "each phase keeps when it began");
 
-  child.stderr.emit("data", Buffer.from(line("read", 1000, 1000) + line("write", 0, 76)));
+  child.stderr.emit("data", Buffer.from(line("write", 40, 76)));
   child.stdout.emit("data", Buffer.from(`${JSON.stringify({ ok: false, status: "retryable", error: "boom" })}\n`));
   child.emit("exit", 1);
   file = progressFile();
